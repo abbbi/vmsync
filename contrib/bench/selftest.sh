@@ -2102,6 +2102,16 @@ s28_virsh_uri() {
 		;;
 	start) S28_STATE=running ;;
 	detach-disk) return "$S28_DETACH_RC" ;;
+	domblklist)
+		# virsh --details' own four-column table, header and rule included, so
+		# domain_disk_devs' awk is driven by the shape it really parses: the
+		# header's second field is "Device" and the rule has only one field, and
+		# both must fall out of `$2 == "disk" && $3 != ""` on their own.
+		printf ' Type   Device   Target   Source\n'
+		printf -- ' ---------------------------------------\n'
+		printf ' file   disk     vda      /src/vda.qcow2\n'
+		[ "$S28_LIVE" = yes ] && printf ' file   disk     %s       /src/planted\n' "$IGNORE_DISK_PLANTED"
+		;;
 	esac
 	return 0
 }
@@ -2157,11 +2167,14 @@ s28_clear() {
 	: >"$s28_calls"
 	if ignore_disk_clear_live_leftover; then printf 'cleared'; else printf 'declined'; fi
 }
-# The leftover, read the way the real function reads it: from the LIVE document.
-source_nonqcow_devs() {
-	[ "$S28_LIVE" = yes ] && printf 'vdz\n'
-	return 0
-}
+# The leftover is read through the REAL chain, not stubbed past it. What the
+# restore has to get right is that it asks a question about the DEV and not
+# about the format: stage 28 plants a raw disk and a qcow2 one over its life,
+# and the format-aware reader it used to call reports a qcow2 plant as detached
+# the moment it is attached. Stubbing source_dev_attached would hide exactly
+# that, so the stub goes one level down, at virsh.
+eval "$(extract "$BENCH" source_dev_attached)"
+eval "$(extract "$BENCH" domain_disk_devs)"
 graceful_shutdown() {
 	SHUTDOWN_WAITED=7
 	[ "$S28_GRACEFUL" = yes ] || return 1
@@ -2170,6 +2183,24 @@ graceful_shutdown() {
 	return 0
 }
 s28_did() { grep -c "^$1" "$s28_calls"; }
+
+# --- source_dev_attached: a question about the dev, not about the format ----
+#
+# Driven directly as well as through the restore, because the restore only ever
+# asks it about the one dev it planted -- which cannot show that the reader
+# matches a WHOLE dev. Without -x, a stage planting at `vd` would read the
+# fixture's own `vda` as its plant and detach somebody else's disk.
+s28_attached() {
+	S28_LIVE="$1" IGNORE_DISK_PLANTED="$2"
+	if source_dev_attached "$3"; then printf 'attached'; else printf 'gone'; fi
+}
+check "a planted qcow2 disk reads as attached" attached "$(s28_attached yes vdy vdy)"
+check "and a raw one reads the same way, through the same reader" attached "$(s28_attached yes vdz vdz)"
+check "the fixture's own disk is seen whether or not anything is planted" attached \
+	"$(s28_attached no vdz vda)"
+check "a dev the domain does not carry reads as gone" gone "$(s28_attached yes vdz vdq)"
+check "and a dev that is merely a prefix of a real one is not a match" gone \
+	"$(s28_attached yes vdz vd)"
 
 check "without the knob it declines" declined "$(s28_clear no no yes)"
 check "and stops nothing" 0 "$(s28_did destroy)"
@@ -2209,6 +2240,16 @@ s28_virsh_uri_keep() {
 	dumpxml) printf '<domain></domain>' ;;
 	destroy) S28_STATE=shutoff ;;
 	start) S28_STATE=running ;;
+	# The disk this stub is named for: it survives the stop, which is the one
+	# case the clear has to report as a failure rather than a success. Printed
+	# unconditionally, unlike the other stub's, because nothing here is allowed
+	# to make it go away.
+	domblklist)
+		printf ' Type   Device   Target   Source\n'
+		printf -- ' ---------------------------------------\n'
+		printf ' file   disk     vda      /src/vda.qcow2\n'
+		printf ' file   disk     %s       /src/planted\n' "$IGNORE_DISK_PLANTED"
+		;;
 	esac
 	return 0
 }
@@ -2281,8 +2322,11 @@ check "the gate runs before anything is planted" yes \
 # the disk back" without going to the log.
 check "a source that is not running stands down on its own branch" 1 \
 	"$(s28_code "$stage28" | grep -c 'if \[ "\$plant_rc" = 2 \]; then')"
+# Anchored on the closing quote: the stage has a SECOND not-running row, for the
+# state it re-reads after the aside phase, and a bare match would count both and
+# so pass with either one deleted.
 check "and says so in the row" 1 \
-	"$(s28_code "$stage28" | grep -c 'SKIP source domain not running')"
+	"$(s28_code "$stage28" | grep -c 'SKIP source domain not running"')"
 check "while an undetachable one says that instead" 1 \
 	"$(s28_code "$stage28" | grep -c 'SKIP the fixture cannot give a planted disk back')"
 check "the teardown tries a stop before it gives up" 1 \
@@ -2314,7 +2358,7 @@ check "and the withdrawal check reads both fields too" 1 \
 check "the ignore run asserts dropped_disks stays empty" 1 \
 	"$(s28_code "$stage28" | grep -c 'and records nothing in dropped_disks')"
 
-unset -f virsh_uri source_nonqcow_devs graceful_shutdown s28_virsh_uri s28_virsh_uri_keep s28_plantable s28_clear s28_did s28_teardown s28_stuck_clear s28_code s28_line ignore_disk_plantable ignore_disk_clear_live_leftover ignore_disk_restore dom_state domain_agent_channel
+unset -f virsh_uri source_dev_attached domain_disk_devs s28_attached graceful_shutdown s28_virsh_uri s28_virsh_uri_keep s28_plantable s28_clear s28_did s28_teardown s28_stuck_clear s28_code s28_line ignore_disk_plantable ignore_disk_clear_live_leftover ignore_disk_restore dom_state domain_agent_channel
 unset SOURCE_URI SOURCE_DOMAIN SOURCE_HOST SOURCE_LOCAL PROBE_MAY_STOP_SOURCE
 
 
@@ -2415,6 +2459,172 @@ check "and the machine-type hint is still there for its own case" 1 \
 
 unset -f virsh_uri source_pcie_ports_full s28_ports
 unset SOURCE_URI SOURCE_DOMAIN s28_pci_xml s28_attach
+
+
+echo
+echo "=== stage 28g: the aside is proved on a disk the bench planted ==="
+
+# WHAT THIS SECTION IS FOR. 28g used to borrow a PRE-EXISTING qcow2 disk of the
+# fixture to prove the aside claim, and on the first rig that actually had a
+# second qcow2 disk it failed twice -- once because stage 20 leaves displaced
+# sets of the fixture's own disks behind, so the exact aside count was already
+# wrong before 28g made its own, and once because the excluded disk was still
+# attached when 28f ran its flagless sync, which vmsync refuses for a disk whose
+# replica is gone from under the ordinary name.
+#
+# Both are gone the moment the phase plants its own disk instead, and neither
+# comes back by accident: the ordering and the teardown that make them
+# impossible are pinned to the source text below, because a run on hardware
+# cannot tell a phase that was reordered back from one that never moved.
+s28g="$(extract "$BENCH" ignore_disk_aside_phase)"
+stage28g="$(extract "$BENCH" stage_ignore_disk)"
+restore28g="$(extract "$BENCH" ignore_disk_restore)"
+s28g_code() { printf '%s' "$1" | grep -v '^[[:space:]]*#'; }
+s28g_line() { s28g_code "$1" | grep -n -- "$2" | sed -n '1s/:.*//p'; }
+s28g_before() {
+	local a b
+	a="$(s28g_line "$1" "$2")"
+	b="$(s28g_line "$1" "$3")"
+	if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then printf 'yes'; else printf 'no'; fi
+}
+
+# --- the plant is the bench's own disk, at its own name ---------------------
+check "the phase plants a qcow2 disk rather than naming one of the fixture's" 1 \
+	"$(s28g_code "$s28g" | grep -c 'attach-disk .* --subdriver qcow2 --persistent')"
+check "and nothing in it reads a second disk off the source" 0 \
+	"$(s28g_code "$s28g" | grep -c 'source_qcow_devs | sed -n 2p')"
+check "the file it creates is qcow2, because a raw one is never replicated" 1 \
+	"$(s28g_code "$s28g" | grep -c "qemu-img create -f qcow2 '\$qfile' 8M")"
+# target_aside_count globs on the base name, so a base that prefixed the other
+# plant's would count that disk's displaced sets as this one's. Both names are
+# READ from the source rather than restated here: two names written out in this
+# file would agree with each other for ever and with bench.sh never.
+s28g_raw="$(s28g_code "$stage28g" | sed -n 's|.*IGNORE_DISK_FILE="\$src_disk_dir/\([^"]*\)".*|\1|p')"
+s28g_qcow="$(s28g_code "$s28g" | sed -n 's|.*qfile="\$src_disk_dir/\([^"]*\)".*|\1|p')"
+check "both planted file names are found in the source" yes \
+	"$([ -n "$s28g_raw" ] && [ -n "$s28g_qcow" ] && echo yes || echo no)"
+check "the two planted files share no base-name prefix" no \
+	"$(case "$s28g_raw" in "$s28g_qcow"*) echo yes ;; *) echo no ;; esac)"
+check "nor the other way round" no \
+	"$(case "$s28g_qcow" in "$s28g_raw"*) echo yes ;; *) echo no ;; esac)"
+
+# --- the adopt is a reinit, and it is checked ------------------------------
+#
+# An incremental run stats every replicated disk on the target and refuses the
+# whole run for one whose replica file is missing, which a disk attached after
+# the pair was built always is. A plain sync here would be refused, so the
+# phase would report a failure that is a fact about vmsync's contract rather
+# than about the aside.
+check "the disk is taken into the pair with a reinit" 1 \
+	"$(s28g_code "$s28g" | grep -c 'bench_sync "\$sc" aside-adopt -reinit')"
+check "and the reinit's own outcome is asserted, not assumed" 1 \
+	"$(s28g_code "$s28g" | grep -c 'a reinit takes the newly attached disk into the pair')"
+check "the replica file is proved to exist before anything displaces it" 1 \
+	"$(s28g_code "$s28g" | grep -c 'the adopted disk has a replica file of its own')"
+check "and that proof comes before the excluding run" yes \
+	"$(s28g_before "$s28g" 'a replica file of its own' 'aside -ignore-disk=')"
+
+# --- the count baseline ----------------------------------------------------
+#
+# The reinit renames every existing replica aside on its way through, so the
+# "exactly one aside" assertion at the end would see those too.
+check "the reinit's own displaced sets are swept" 1 \
+	"$(s28g_code "$s28g" | grep -c '^	*sweep_replaced_disks$')"
+check "the sweep runs after the reinit that makes them" yes \
+	"$(s28g_before "$s28g" 'aside-adopt -reinit' 'sweep_replaced_disks')"
+check "and before the exclusion whose aside it must not remove" yes \
+	"$(s28g_before "$s28g" 'sweep_replaced_disks' 'aside -ignore-disk=')"
+
+# --- the claims themselves, carried over whole -----------------------------
+check "the orphan under the ordinary name is still asserted" 1 \
+	"$(s28g_code "$s28g" | grep -c 'no longer sits under the ordinary disk name')"
+check "the aside's existence is still asserted" 1 \
+	"$(s28g_code "$s28g" | grep -c 'renamed aside rather than deleted')"
+check "the run that makes it still has to report it" 1 \
+	"$(s28g_code "$s28g" | grep -c 'reports it as a displaced set')"
+check "a later run still has to attribute it" 1 \
+	"$(s28g_code "$s28g" | grep -c 'still attributes the set to this replica')"
+check "and the exact-count claim survives the move" 1 \
+	"$(s28g_code "$s28g" | grep -c 'makes no second aside of the same disk')"
+# The engine refuses a run whose -ignore-disk names a dev the source does not
+# declare, so the attribution claim is unaskable once the disk is detached.
+check "the attribution claim is asked before the disk goes back" yes \
+	"$(s28g_before "$s28g" 'aside-again -ignore-disk=' 'ignore_disk_restore')"
+
+# --- the teardown, which nothing else in the harness can do for it ----------
+#
+# Once the disk is detached the aside is unattributable for good: the engine
+# matches a displaced set against the replica's own disk paths, and sweep_replaced_disks
+# builds its glob from those same paths -- so after the exclusion has pointed
+# that entry at the SOURCE's path, no sweep in this file can reach it either.
+check "the phase removes its own aside on the target" 1 \
+	"$(s28g_code "$s28g" | grep -c "rm -f '\${TARGET_DISK_PATH}/\${qbase}' \${TARGET_DISK_PATH}/\${qbase}.vmsync-replaced-\*")"
+check "and the disk goes back through the one restore the stage shares" 1 \
+	"$(s28g_code "$s28g" | grep -c '^	ignore_disk_restore$')"
+# Both at the function's own indent, outside every `if [ "$ok" = 0 ]` block: a
+# phase that stood down after planting still has a disk attached and a file on
+# two hosts, and the next thing the stage does needs that root port back.
+check "the teardown is not gated on the checks having passed" 1 \
+	"$(s28g_code "$s28g" | grep -c '^	run_shell_on "\$TARGET_HOST" no "rm -f ')"
+
+# --- where the phase sits in the stage -------------------------------------
+check "the stage calls the phase" 1 \
+	"$(s28g_code "$stage28g" | grep -c 'ignore_disk_aside_phase "\$sc" "\$src_disk_dir"')"
+check "and calls it before it plants the raw disk" yes \
+	"$(s28g_before "$stage28g" 'ignore_disk_aside_phase' 'qemu-img create -f raw')"
+check "so the flagless sync that ends the stage comes after it" yes \
+	"$(s28g_before "$stage28g" 'ignore_disk_aside_phase' 'bench_sync "\$sc" lifted')"
+check "the trap is armed before the phase, so its plant is restored too" yes \
+	"$(s28g_before "$stage28g" "trap 'ignore_disk_restore || true' RETURN EXIT" 'ignore_disk_aside_phase')"
+# The phase's restore may stop and start the source. A --persistent attach to a
+# SHUT-OFF domain succeeds and vmsync refuses an inactive source before it looks
+# at any disk, so without this re-read 28a's refusal would be a refusal of the
+# domain's state.
+check "the source's state is re-read between the two plants" 1 \
+	"$(s28g_code "$stage28g" | grep -c 'plant_state="\$(dom_state "\$SOURCE_URI" "\$SOURCE_DOMAIN"')"
+check "and that re-read comes after the phase" yes \
+	"$(s28g_before "$stage28g" 'ignore_disk_aside_phase' 'plant_state=')"
+check "and before the raw plant it guards" yes \
+	"$(s28g_before "$stage28g" 'plant_state=' 'qemu-img create -f raw')"
+check "its stand-down keeps RETURN armed, so a stuck disk is still tried" 1 \
+	"$(s28g_code "$stage28g" | grep -c 'SKIP source domain not running after the aside phase')"
+
+# --- the restore asks about the dev, not about the format ------------------
+#
+# The one shared piece, and the reason a qcow2 plant was impossible before: the
+# restore verified its detach with a reader that excludes qcow2 by construction,
+# so a qcow2 disk read as detached the instant it was attached -- reporting a
+# clean fixture, deleting the backing file of a disk the live domain still had
+# open, and leaving every later stage's sync refused with nothing naming why.
+check "the restore verifies the detach format-agnostically" 2 \
+	"$(s28g_code "$restore28g" | grep -c 'source_dev_attached "\$IGNORE_DISK_PLANTED"')"
+check "and asks the format-aware reader nowhere" 0 \
+	"$(s28g_code "$restore28g" | grep -c 'source_nonqcow_devs')"
+check "its stand-down row no longer calls the planted disk raw" 0 \
+	"$(s28g_code "$restore28g" | grep -c 'planted raw disk')"
+
+# --- the phase's own stand-downs -------------------------------------------
+#
+# Both target readers compose their path from TARGET_DISK_PATH. Empty, they glob
+# at the filesystem root, where "no longer under the ordinary name" passes for a
+# reason that has nothing to do with vmsync -- and stage 28 has no precondition
+# on it, unlike stage 19.
+check "it stands down without TARGET_DISK_PATH" 1 \
+	"$(s28g_code "$s28g" | grep -c 'SKIP needs TARGET_DISK_PATH')"
+check "and that stand-down comes before it creates anything" yes \
+	"$(s28g_before "$s28g" 'SKIP needs TARGET_DISK_PATH' 'qemu-img create')"
+check "it stands down rather than planting over an existing dev" 1 \
+	"$(s28g_code "$s28g" | grep -c 'SKIP \$qdev is taken')"
+check "and asks that question format-agnostically too" 1 \
+	"$(s28g_code "$s28g" | grep -c 'if source_dev_attached "\$qdev"; then')"
+# `return 0` throughout: every check in this phase is about the aside, and none
+# of them is a precondition for the refusal the stage is named after. A phase
+# that returned from the STAGE would take 28a..28f down with it.
+check "no stand-down in the phase can end the stage" 0 \
+	"$(s28g_code "$s28g" | grep -c 'return 1')"
+
+unset -f s28g_code s28g_line s28g_before
+unset s28g stage28g restore28g s28g_raw s28g_qcow
 
 
 echo

@@ -13367,7 +13367,7 @@ ignore_disk_clear_live_leftover() {
 	if [ "$state" != running ]; then
 		warn "could not restart $SOURCE_DOMAIN after clearing $IGNORE_DISK_PLANTED (state=$state) -- start it by hand ('virsh -c $SOURCE_URI start $SOURCE_DOMAIN')"
 	fi
-	if source_nonqcow_devs | grep_q -x "$IGNORE_DISK_PLANTED"; then
+	if source_dev_attached "$IGNORE_DISK_PLANTED"; then
 		return 1
 	fi
 	return 0
@@ -13380,23 +13380,23 @@ ignore_disk_restore() {
 	# the unplug needs no outage, and this only runs when the detach above left
 	# something behind. It declines on its own when it is not permitted or when
 	# the leftover is one a restart would not clear.
-	if source_nonqcow_devs | grep_q -x "$IGNORE_DISK_PLANTED"; then
+	if source_dev_attached "$IGNORE_DISK_PLANTED"; then
 		ignore_disk_clear_live_leftover || true
 	fi
 	# Verified, not assumed. A detach that silently failed leaves the fixture
 	# unsyncable for every stage after this one.
-	if source_nonqcow_devs | grep_q -x "$IGNORE_DISK_PLANTED"; then
+	if source_dev_attached "$IGNORE_DISK_PLANTED"; then
 		# The remedy depends on WHICH document still carries it, and getting
 		# that wrong wastes the reader's time: a detach the guest never
 		# acknowledged removes the config entry and leaves the live one, so
 		# `--persistent` then fails with "no disk found whose source or target
-		# is vdz" against a domain that visibly still has it.
+		# is that dev" against a domain that visibly still has it.
 		local still_persistent="--live"
 		if virsh_uri "$SOURCE_URI" dumpxml --inactive "$SOURCE_DOMAIN" 2>/dev/null | grep_q "dev='$IGNORE_DISK_PLANTED'"; then
 			still_persistent="--persistent"
 		fi
-		warn "stage 28 could NOT detach the raw disk it planted: $SOURCE_DOMAIN still carries $IGNORE_DISK_PLANTED in its $([ "$still_persistent" = --live ] && printf 'LIVE definition only' || printf 'definition'), so EVERY later sync in this run will be REFUSED for it -- vmsync reads the live XML. The usual cause is a guest that did not acknowledge the PCI hot-unplug, which needs a running OS with virtio drivers; a fixture with no guest never will. Remove it with 'virsh -c $SOURCE_URI detach-disk $SOURCE_DOMAIN $IGNORE_DISK_PLANTED $still_persistent' (or restart the domain, which clears a live-only leftover) and delete ${IGNORE_DISK_FILE:-the planted file} on $SOURCE_HOST."
-		results_row "$CSV" ignore-disk cleanup "" "" "" "" "" "" "FAIL the planted raw disk is still attached"
+		warn "stage 28 could NOT detach the disk it planted: $SOURCE_DOMAIN still carries $IGNORE_DISK_PLANTED in its $([ "$still_persistent" = --live ] && printf 'LIVE definition only' || printf 'definition'), so EVERY later sync in this run will be REFUSED for it -- vmsync reads the live XML. The usual cause is a guest that did not acknowledge the PCI hot-unplug, which needs a running OS with virtio drivers; a fixture with no guest never will. Remove it with 'virsh -c $SOURCE_URI detach-disk $SOURCE_DOMAIN $IGNORE_DISK_PLANTED $still_persistent' (or restart the domain, which clears a live-only leftover) and delete ${IGNORE_DISK_FILE:-the planted file} on $SOURCE_HOST."
+		results_row "$CSV" ignore-disk cleanup "" "" "" "" "" "" "FAIL the planted disk is still attached"
 	else
 		run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '${IGNORE_DISK_FILE}'" >/dev/null 2>&1 || true
 		IGNORE_DISK_PLANTED=""
@@ -13435,6 +13435,26 @@ source_nonqcow_devs() {
 	virsh_uri "$SOURCE_URI" dumpxml "$SOURCE_DOMAIN" 2>/dev/null |
 		{ xmllint --xpath "//disk[not(@device='cdrom')][not(driver/@type='qcow2')]/target/@dev" - 2>/dev/null || true; } |
 		tr ' ' '\n' | sed -n 's/.*dev="\([^"]*\)".*/\1/p'
+}
+
+# source_dev_attached DEV -> 0 when the source domain still carries a disk at
+# that target dev, whatever its format.
+#
+# What ignore_disk_restore and ignore_disk_clear_live_leftover ask, and the
+# reason they do not ask source_nonqcow_devs: stage 28 plants TWO disks over
+# its life, a raw one and a qcow2 one, and source_nonqcow_devs excludes qcow2
+# by construction. Asked of it, a qcow2 plant reads as detached the moment it
+# is attached -- so the restore would report a clean fixture, delete the
+# backing file of a disk the live domain still had open, and leave every later
+# stage's sync refused with nothing naming the cause.
+#
+# The question a restore has is "is this dev still there", which is about the
+# dev and not about the format, so this is the narrower question as well as
+# the correct one. domblklist reads the ACTIVE definition of a running domain,
+# which is the document vmsync refuses from and therefore the only one that
+# decides whether the fixture is usable again.
+source_dev_attached() {
+	domain_disk_devs "$SOURCE_URI" "$SOURCE_DOMAIN" | grep_q -x "$1"
 }
 
 # source_pcie_ports_full -> 0 when every pcie-root-port on the source already
@@ -13512,6 +13532,184 @@ target_aside_count() {
 	run_shell_on "$TARGET_HOST" no "ls -d ${TARGET_DISK_PATH}/$1.vmsync-replaced-* 2>/dev/null | wc -l" 2>/dev/null | tr -d '[:space:]'
 }
 
+# ignore_disk_aside_phase SCENARIO SRC_DISK_DIR -- 28g: the replica file of a
+# disk that stops being copied.
+#
+# A pair that replicated a disk and then excludes it leaves a full-size file on
+# the DR host that no later run asks about: every per-disk step iterates the
+# disks being copied, and the leftover reporting recognises a displaced set only
+# by the `<base>.vmsync-replaced-<unix>` shape, which a file still under the
+# ordinary disk name does not have.
+#
+# ON A DISK THIS PHASE PLANTS, never one the fixture already had. Excluding
+# somebody's own disk renames its replica aside and writes the next checkpoints
+# without a bitmap for it (CreateCheckpoint takes the FILTERED disk list), so
+# the only way back is a full re-copy -- a thing no test may do to a disk it was
+# merely given. The planted disk is the bench's to break, and deleting it
+# afterwards costs the fixture nothing.
+#
+# BEFORE the raw plant, for two reasons that both come from the fixture. There
+# is one spare pcie-root-port on the rigs this runs on, so the two plants cannot
+# coexist; and an excluded disk that is still attached when a FLAGLESS sync runs
+# rejoins the replicated set with no replica file under the ordinary name, which
+# vmsync refuses ("this replica's disk for ... is missing from the target"). 28f
+# ends the stage with exactly that flagless sync, so this phase has to be done
+# and detached before it, not after.
+#
+# It stands down instead of returning from the stage: every check here is about
+# the aside, and none of them is a precondition for the refusal the stage is
+# named after.
+ignore_disk_aside_phase() {
+	local sc="$1" src_disk_dir="$2"
+	local ok err qdev=vdy qfile qbase
+
+	# TARGET_DISK_PATH IS NOT OPTIONAL HERE, and the lesser reason is that both
+	# target readers below compose their path from it: empty, they glob at the
+	# filesystem root, where "no longer under the ordinary name" passes for a
+	# reason that is not about vmsync at all.
+	#
+	# The reason that makes it a refusal rather than a nicety is the -reinit
+	# this phase has to run. With no TARGET_DISK_PATH the replica's disk
+	# resolves to the SOURCE's own file, and a reinit deletes it -- so a phase
+	# that went ahead would destroy the fixture it is testing. Stage 19 refuses
+	# the same configuration for the same reason; stage 28 has no precondition
+	# on it, so this one is the phase's own.
+	if [ -z "${TARGET_DISK_PATH:-}" ]; then
+		log "   SKIP 28g: no TARGET_DISK_PATH, so the replica's disk directory is not known and every check below would be asked of the filesystem root"
+		results_row "$CSV" "$sc" aside "" "" "" "" "" "" "SKIP needs TARGET_DISK_PATH"
+		return 0
+	fi
+	if source_dev_attached "$qdev"; then
+		log "   SKIP 28g: $SOURCE_DOMAIN already has a disk at $qdev, which is the name this phase plants under"
+		results_row "$CSV" "$sc" aside "" "" "" "" "" "" "SKIP $qdev is taken"
+		return 0
+	fi
+
+	qfile="$src_disk_dir/vmsync-bench-aside-disk.qcow2"
+	qbase="$(basename "$qfile")"
+	# A name no fixture disk can share, and none that is a prefix of another:
+	# target_aside_count globs on it, so a base that prefixed a fixture disk's
+	# would count that disk's displaced sets as this one's.
+	if ! err="$(run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "qemu-img create -f qcow2 '$qfile' 8M" 2>&1)"; then
+		err="$(printf '%s' "$err" | tr '\n' ' ')"
+		log "   SKIP 28g: could not create $qfile on $SOURCE_HOST: $err"
+		results_row "$CSV" "$sc" aside "" "" "" "" "" "" "SKIP could not create the qcow2 file: $err"
+		return 0
+	fi
+	# --subdriver qcow2 is what puts <driver type='qcow2'/> in the definition,
+	# which is the only thing that makes vmsync treat the disk as replicable --
+	# and source_qcow_devs read the same attribute, so the assertion below is
+	# asked of the document the engine reads.
+	#
+	# No PCIe-port hint on this failure, unlike the raw plant's: by the time
+	# this runs nothing has been planted yet, so a full set of root ports is
+	# still the raw plant's to report, from the one place that explains it.
+	if ! err="$(virsh_uri "$SOURCE_URI" attach-disk "$SOURCE_DOMAIN" "$qfile" "$qdev" --subdriver qcow2 --persistent 2>&1)"; then
+		err="$(printf '%s' "$err" | tr '\n' ' ')"
+		log "   SKIP 28g: could not attach $qfile to $SOURCE_DOMAIN as $qdev: $err"
+		results_row "$CSV" "$sc" aside "" "" "" "" "" "" "SKIP could not attach the qcow2 disk: $err"
+		run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$qfile'" >/dev/null 2>&1 || true
+		return 0
+	fi
+	# The same two globals the raw plant uses, so the stage's trap restores this
+	# disk too: it keys on IGNORE_DISK_PLANTED and stands down when nothing is
+	# planted, which is what lets one handler serve two plants in turn.
+	IGNORE_DISK_PLANTED="$qdev"
+	IGNORE_DISK_FILE="$qfile"
+	log "   the fixture now carries a qcow2 $qdev at $qfile on $SOURCE_HOST"
+
+	if source_qcow_devs | grep_q -x "$qdev"; then ok=0; else ok=1; fi
+	fo_check "$sc" "the planted qcow2 disk is one vmsync will replicate" "$ok" \
+		"$qdev is not among the source's qcow2 disks after the attach, so nothing below would be testing a disk that was ever being copied"
+
+	if [ "$ok" = 0 ]; then
+		# A REINIT, not an ordinary sync, and this is the engine's own remedy
+		# rather than a convenience: an incremental run stats every replicated
+		# disk on the target and a disk attached after the pair was built has no
+		# replica file, so the run is refused with "an incremental sync cannot
+		# recreate a base image". -reinit is the only thing that drops the chain
+		# and copies every disk from scratch, the new one included.
+		bench_sync "$sc" aside-adopt -reinit
+		if bench_sync_ok; then ok=0; else ok=1; fi
+		fo_check "$sc" "a reinit takes the newly attached disk into the pair" "$ok" \
+			"exit=$RUN_RC on the -reinit that has to create $qbase on the target. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+
+		if [ "$ok" = 0 ]; then
+			# The reinit renamed every EXISTING replica disk aside on its way
+			# through -- rename is the default replaced-disk action -- so the
+			# count assertion at the end of this phase would see those as well.
+			# This is the call site sweep_replaced_disks' own doc describes, and
+			# the last moment it can reach them: once the planted disk is
+			# excluded its replica entry names the SOURCE's path, and the sweep
+			# builds its glob from the replica's own disk paths.
+			sweep_replaced_disks
+
+			if target_file_exists "$qbase"; then ok=0; else ok=1; fi
+			fo_check "$sc" "the adopted disk has a replica file of its own" "$ok" \
+				"no $qbase in the replica's disk directory on $TARGET_HOST, so there is nothing for the exclusion below to displace and every check after this one would pass on an absence"
+		fi
+	fi
+
+	if [ "$ok" = 0 ]; then
+		bench_sync "$sc" aside -ignore-disk="$qdev"
+		if bench_sync_ok; then ok=0; else ok=1; fi
+		fo_check "$sc" "a sync excluding a previously replicated disk succeeds" "$ok" \
+			"exit=$RUN_RC with -ignore-disk=$qdev. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	fi
+
+	if [ "$ok" = 0 ]; then
+		# The ordinary name must be GONE and an aside must exist: a file left
+		# under the ordinary name is the orphan this closes, and no aside at all
+		# means nothing was displaced.
+		if target_file_exists "$qbase"; then ok=1; else ok=0; fi
+		fo_check "$sc" "its replica file no longer sits under the ordinary disk name" "$ok" \
+			"$qbase is still in the replica's disk directory on $TARGET_HOST, which is the unreported full-size orphan this check exists for"
+
+		if target_file_exists "${qbase}.vmsync-replaced-"'*'; then ok=0; else ok=1; fi
+		fo_check "$sc" "it was renamed aside rather than deleted" "$ok" \
+			"no ${qbase}.vmsync-replaced-* on $TARGET_HOST -- it is the last replica of a disk somebody has just said they manage another way, so it must go where an operator can still find it"
+
+		# REPORTED, and on this run rather than the next: an aside nothing names
+		# is the same orphan under a different spelling.
+		if grep_q "displaced sets beside the replica" "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "and the run that made it reports it as a displaced set" "$ok" \
+			"$RUN_LOG does not report a displaced set on the run that created one"
+
+		# AND ON EVERY LATER RUN. The sweep attributes a set by a base name the
+		# replica owns, and after the rename that base is in neither the
+		# definition nor the disk list -- so a set reported once and then lost is
+		# one -reclaim-leftovers-after can never reap.
+		#
+		# While the disk is still ATTACHED and the flag still names it: the
+		# engine refuses a run whose -ignore-disk names a dev the source does not
+		# declare, so this claim cannot be asked after the teardown below.
+		bench_sync "$sc" aside-again -ignore-disk="$qdev"
+		if grep_q "displaced sets beside the replica" "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "a later run still attributes the set to this replica" "$ok" \
+			"the next run no longer reports the displaced set, so nothing will ever reclaim it. $(log_reason "$RUN_LOG")"
+
+		# And no SECOND aside: the ordinary name is gone, so there is nothing
+		# left to displace and every run must not make another.
+		if [ "$(target_aside_count "$qbase")" = 1 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "and makes no second aside of the same disk" "$ok" \
+			"there are $(target_aside_count "$qbase") asides of $qbase; a run that displaces an already-displaced disk would make one per run"
+	fi
+
+	# Every path out, including the stood-down ones: the disk goes back and the
+	# files it left go with it.
+	#
+	# The target side is removed HERE and by nothing else. Once the disk is
+	# detached the aside is unattributable for good -- the engine matches a
+	# displaced set against the replica's own disk paths, and this disk is in
+	# neither the source's definition nor the flags any more -- so no run, no
+	# -reinit and no -reclaim-leftovers-after will ever report or reap it. The
+	# ordinary name is swept too, for the paths above that stood down before the
+	# exclusion renamed it.
+	ignore_disk_restore
+	run_shell_on "$TARGET_HOST" no "rm -f '${TARGET_DISK_PATH}/${qbase}' ${TARGET_DISK_PATH}/${qbase}.vmsync-replaced-*" >/dev/null 2>&1 || true
+	return 0
+}
+
 stage_ignore_disk() {
 	log "=== Stage 28: a disk vmsync cannot replicate is refused, not skipped ==="
 	local sc=ignore-disk ok out dev="vdz" meta dropped_rec
@@ -13579,7 +13777,9 @@ stage_ignore_disk() {
 		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP no source disk directory"
 		return 0
 	fi
-	IGNORE_DISK_FILE="$src_disk_dir/vmsync-bench-ignore-disk.raw"
+	# Armed before the FIRST plant and left armed for the second: both are
+	# restored by this one handler, which keys on IGNORE_DISK_PLANTED.
+	#
 	# `|| true` because errexit is live inside a trap body: the dispatcher's
 	# `stage_ignore_disk || stage_rc=$?` suppresses it for the stage, not for
 	# this, so one fallible line in ignore_disk_restore would end the whole run
@@ -13587,6 +13787,32 @@ stage_ignore_disk() {
 	# is a 28-stage run reporting no verdict at all. The body already verifies
 	# its own outcome rather than trusting any single command's status.
 	trap 'ignore_disk_restore || true' RETURN EXIT
+
+	# 28g first, on its own planted qcow2 disk. Its own doc says why it cannot
+	# wait until after the raw one: the fixture has one spare root port, and the
+	# flagless sync 28f ends the stage with is refused while an excluded disk is
+	# still attached.
+	ignore_disk_aside_phase "$sc" "$src_disk_dir"
+
+	# Re-read after it, because its restore is allowed to stop and start the
+	# source to clear a live-only leftover. A --persistent attach to a SHUT-OFF
+	# domain SUCCEEDS, and vmsync refuses an inactive source before it looks at
+	# any disk -- so without this the refusal 28a asserts would be a refusal of
+	# the domain's state, passing for a reason that has nothing to do with the
+	# raw disk the stage is named after.
+	local plant_state
+	plant_state="$(dom_state "$SOURCE_URI" "$SOURCE_DOMAIN" 2>/dev/null || true)"
+	if [ "$plant_state" != running ]; then
+		warn "SKIP stage 28: $SOURCE_DOMAIN is '$plant_state' after the aside phase, and every refusal below needs a running source -- vmsync refuses an inactive one before it looks at any disk. Start it by hand ('virsh -c $SOURCE_URI start $SOURCE_DOMAIN') and run the stage again."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP source domain not running after the aside phase"
+		# EXIT only, like the stand-downs below it: RETURN stays armed so a disk
+		# the aside phase could not give back is still tried once more on the way
+		# out, and stands down by itself when there is nothing planted.
+		trap - EXIT
+		return 0
+	fi
+
+	IGNORE_DISK_FILE="$src_disk_dir/vmsync-bench-ignore-disk.raw"
 	local attach_err
 	if ! attach_err="$(run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "qemu-img create -f raw '$IGNORE_DISK_FILE' 8M" 2>&1)"; then
 		# qemu-img's own words in the ROW and not only in the warn, for the
@@ -13844,66 +14070,6 @@ stage_ignore_disk() {
 			if [ "$dropped_rec" = "$dev" ] && [ -z "$meta" ]; then ok=0; else ok=1; fi
 			fo_check "$sc" "and left the last successful run's record intact" "$ok" \
 				"after a refused run, dropped_disks reads '$dropped_rec' (want '$dev') and ignored_disks reads '$meta' (want empty). The record is as of the last SUCCESSFUL sync, and a run that was refused must not be able to retract it"
-		fi
-	fi
-
-	# --- 28g: the replica file of a disk that stops being copied ------------
-	#
-	# A pair that replicated a disk and then excludes it leaves a full-size
-	# file on the DR host that no later run asks about: every per-disk step
-	# iterates the disks being copied, and the leftover reporting recognises a
-	# displaced set only by the `<base>.vmsync-replaced-<unix>` shape, which a
-	# file still under the ordinary disk name does not have.
-	#
-	# Done with a QCOW2 disk, not the planted raw one: the raw disk was never
-	# replicated, so there is no replica file of it to displace. This is the
-	# case where the disk WAS being copied, which is the only one that leaves
-	# an orphan. It needs a second qcow2 disk, so it stands down without one
-	# rather than reporting a pass it did not earn.
-	local second_dev second_base
-	second_dev="$(source_qcow_devs | sed -n 2p)"
-	if [ -z "$second_dev" ]; then
-		log "   SKIP 28g: $SOURCE_DOMAIN has only one qcow2 disk, so no disk can stop being copied while the pair still syncs"
-		results_row "$CSV" "$sc" aside "" "" "" "" "" "" "SKIP needs a second qcow2 disk"
-	else
-		second_base="$(basename "$(source_disk_path "$second_dev")")"
-		bench_sync "$sc" aside -ignore-disk="$dev" -ignore-disk="$second_dev"
-		if bench_sync_ok; then ok=0; else ok=1; fi
-		fo_check "$sc" "a sync excluding a previously replicated disk succeeds" "$ok" \
-			"exit=$RUN_RC with -ignore-disk=$second_dev. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
-
-		if [ "$ok" = 0 ]; then
-			# The ordinary name must be GONE and an aside must exist: a file
-			# left under the ordinary name is the orphan this closes, and no
-			# aside at all means nothing was displaced.
-			if target_file_exists "$second_base"; then ok=1; else ok=0; fi
-			fo_check "$sc" "its replica file no longer sits under the ordinary disk name" "$ok" \
-				"$second_base is still in the replica's disk directory on $TARGET_HOST, which is the unreported full-size orphan this check exists for"
-
-			if target_file_exists "${second_base}.vmsync-replaced-"'*'; then ok=0; else ok=1; fi
-			fo_check "$sc" "it was renamed aside rather than deleted" "$ok" \
-				"no ${second_base}.vmsync-replaced-* on $TARGET_HOST -- it is the last replica of a disk somebody has just said they manage another way, so it must go where an operator can still find it"
-
-			# REPORTED, and on this run rather than the next: an aside nothing
-			# names is the same orphan under a different spelling.
-			if grep_q "displaced sets beside the replica" "$RUN_LOG"; then ok=0; else ok=1; fi
-			fo_check "$sc" "and the run that made it reports it as a displaced set" "$ok" \
-				"$RUN_LOG does not report a displaced set on the run that created one"
-
-			# AND ON EVERY LATER RUN. The sweep attributes a set by a base name
-			# the replica owns, and after the rename that base is in neither the
-			# definition nor the disk list -- so a set reported once and then
-			# lost is one -reclaim-leftovers-after can never reap.
-			bench_sync "$sc" aside-again -ignore-disk="$dev" -ignore-disk="$second_dev"
-			if grep_q "displaced sets beside the replica" "$RUN_LOG"; then ok=0; else ok=1; fi
-			fo_check "$sc" "a later run still attributes the set to this replica" "$ok" \
-				"the next run no longer reports the displaced set, so nothing will ever reclaim it. $(log_reason "$RUN_LOG")"
-
-			# And no SECOND aside: the ordinary name is gone, so there is
-			# nothing left to displace and every run must not make another.
-			if [ "$(target_aside_count "$second_base")" = 1 ]; then ok=0; else ok=1; fi
-			fo_check "$sc" "and makes no second aside of the same disk" "$ok" \
-				"there are $(target_aside_count "$second_base") asides of $second_base; a run that displaces an already-displaced disk would make one per run"
 		fi
 	fi
 
