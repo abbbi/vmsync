@@ -8526,6 +8526,47 @@ stage_interrupted_reinit() {
 		# nothing the second time.
 		kill_orphaned_target_exports
 		abort_orphaned_source_backup
+
+		# Displaced sets are REPORTED here and never removed, which is the
+		# opposite of what a cleanup usually does and is the only correct
+		# behaviour for this stage. Every path that reaches this with one still
+		# present -- a baseline that failed, a fault that did not fire, a
+		# missing replica_incomplete record, a heal that died after its rename,
+		# or a Ctrl+C anywhere between the fault and the mv-back -- is a path
+		# where that set is the complete replica and the ordinary disk names
+		# hold part-written bases. Removing it would destroy the pair; saying
+		# nothing is how the next stage inherits a broken one with no cause
+		# named anywhere. The three sweeps in the body are the only three
+		# moments where a set is provably litter, and they are already there.
+		#
+		# Counted without claiming authorship: this reads the replica's disk
+		# directory, so it cannot tell this stage's sets from another's, and a
+		# count is all the operator needs to know something is there.
+		if [ -n "${TARGET_DISK_PATH:-}" ]; then
+			# `|| ir_left=0` because this is an ASSIGNMENT, whose status is
+			# the substitution's, and under pipefail an ssh that cannot reach
+			# the target returns 255 through it. This function also runs from
+			# the EXIT trap, where errexit is live -- so without the fallback a
+			# target that has gone away would abort the cleanup here, BEFORE
+			# the promotion is cleared, which is the one thing it must always
+			# do. target_aside_count has the same pipeline and does not need
+			# this, because its callers read it inside `[ ... ]`, where a failed
+			# substitution is just an empty string.
+			local ir_left
+			ir_left="$(run_shell_on "$TARGET_HOST" no "ls -d ${TARGET_DISK_PATH}/*.vmsync-replaced-* 2>/dev/null | wc -l" 2>/dev/null | tr -d '[:space:]')" || ir_left=0
+			if [ "${ir_left:-0}" -gt 0 ]; then
+				warn "stage 16 is on its way out and there are ${ir_left} displaced disk image(s) in $TARGET_DISK_PATH on $TARGET_HOST. On the paths that reach here with any, they are the COMPLETE replica and the files under the ordinary disk names are half-written -- so do not delete them. Put them back with 'mv -f <disk>.vmsync-replaced-<stamp> <disk>' on $TARGET_HOST, or re-run a full sync with -reinit, which rebuilds the bases and makes them disposable."
+				# INFO in both fields, like the one other informational row in
+				# this file: stage_verdict grades on a FAIL/PASS/SKIP/N-A
+				# prefix, and this is not a check -- the paths that reach here
+				# have already recorded the failure or the skip that is the
+				# real finding. Grading it as any of the four would either
+				# invent a failure or inflate the skip count; what it is for is
+				# surviving in report.md, which an ungraded row does.
+				results_row "$CSV" interrupted-reinit cleanup INFO "" "" "" "" "" "INFO ${ir_left} displaced disk image(s) left on the target -- the complete replica; do not delete"
+			fi
+		fi
+
 		[ "$IR_PROMOTED" = yes ] || return 0
 		if clear_target_promotion; then
 			log "stage 16: the target is back to role=target"
@@ -8911,7 +8952,20 @@ stage_interrupted_reinit() {
 
 	# The aside set this stage's own heal left behind: full-size copies that
 	# nothing reaps, on a filesystem the following stages still need.
-	sweep_replaced_disks
+	#
+	# ONLY IF THAT HEAL SUCCEEDED, and the gate is the whole point. A -reinit
+	# renames each replica disk aside BEFORE writing its new base, so a heal
+	# that died after the rename leaves that set as the only complete copy of
+	# the replica -- the very copy the mv-back above restored and then proved
+	# exact, now sitting beside part-written bases with nothing after this line
+	# to rebuild them. Swept unconditionally, this line deleted it: the one
+	# thing this stage must never do, on the one path where it mattered.
+	#
+	# What is left when the heal failed is reported instead, by
+	# interrupted_reinit_cleanup, which runs on every way out of this stage.
+	if [ "$heal_sync_rc" = 0 ]; then
+		sweep_replaced_disks
+	fi
 
 	if [ "$FAILOVER_FAILURES" -eq 0 ]; then
 		log "=== Stage 16: every interrupted-rebuild assertion passed ==="
@@ -9253,10 +9307,26 @@ stage_leftovers() {
 	stage_needs_target_shutoff "$CSV" "$sc" "stage leftovers" || return 0
 
 	# rename for the whole stage, restored on every exit path below.
+	# The sweep in the trap is for the EARLY returns only, and it is safe there
+	# for a reason worth stating: both of them -- the rebuild that failed and
+	# the aside count that came out wrong -- record their own fo_check before
+	# returning, so nothing downstream still needs the files. Everywhere else
+	# in this stage a set is the subject of an assertion rather than litter, and
+	# there is no `return` at all between the sweep at the start of 19f and the
+	# end of the body, so the trap cannot fire in the middle of one.
+	#
+	# It does not replace the per-replica removal at the end of the body: that
+	# one reads the `replicas` list this stage captured, which survives a
+	# `repaired` sync that failed, while sweep_replaced_disks re-derives the
+	# paths from the target's definition and would find nothing if that sync
+	# left it unreadable. The trap is the backstop, not the primary.
+	#
+	# `|| true` because errexit is live inside a trap body and the dispatcher's
+	# `stage_leftovers || stage_rc=$?` does not reach it.
 	local saved_action="$REPLACED_DISK_ACTION"
 	REPLACED_DISK_ACTION=rename
 	# shellcheck disable=SC2064
-	trap "REPLACED_DISK_ACTION='$saved_action'" RETURN
+	trap "REPLACED_DISK_ACTION='$saved_action'; sweep_replaced_disks || true" RETURN
 
 	# Resolved from the target's own definition, never built from the domain
 	# name. vmsync names a replica's disks after the SOURCE disk's basename, so
@@ -9596,9 +9666,11 @@ stage_reinit_order() {
 	local fo_ok=0
 
 	if [ "$DRY_RUN" = yes ]; then
-		# rename, like stages 16 and 19: this stage asserts that NOTHING was
-		# displaced, so a dry run printing the harness's usual `delete` would
-		# advertise a command line that cannot test what the stage tests.
+		# rename, like stages 16 and 19, and for the reason the real path below
+		# gives in full: `delete` would have a reinit whose refusal did not hold
+		# remove the replica's disks outright. A dry run printing the harness's
+		# usual `delete` would advertise a command line this stage never runs.
+		# Nothing is swept here, because a dry run displaces nothing.
 		RO_SAVED_REPLACED_DISK_ACTION="$REPLACED_DISK_ACTION"
 		REPLACED_DISK_ACTION=rename
 		bench_sync "$sc" baseline -reinit
@@ -9625,10 +9697,27 @@ stage_reinit_order() {
 	fi
 	stage_needs_target_shutoff "$CSV" "$sc" "stage reinit-order" || return 0
 
+	# rename, whatever the harness is configured for, and it is a SAFETY NET
+	# rather than something this stage reads. Every assertion below is about a
+	# refusal holding; if one does not hold, `delete` would have the reinit
+	# remove the replica's disks outright -- destroying both the thing the stage
+	# is checking was not destroyed and the fixture every later stage inherits.
+	# Under `rename` the same failure leaves them beside the replica, recoverable
+	# and visible.
+	#
+	# The cost is that this stage's two SUCCESSFUL reinits each displace a
+	# full-size set per disk, and that is what the sweeps close: one after the
+	# baseline, so a set does not sit on the target through a boot and two more
+	# reinits, and one on the way out, which is in the trap because the three
+	# early returns below all come after the baseline has displaced one.
+	#
+	# `|| true` on the sweep because errexit is live inside a trap body and the
+	# dispatcher's `stage_reinit_order || stage_rc=$?` does not reach it -- one
+	# fallible line there would end the whole run before any verdict is written.
 	local saved_action="$REPLACED_DISK_ACTION"
 	REPLACED_DISK_ACTION=rename
 	# shellcheck disable=SC2064
-	trap "REPLACED_DISK_ACTION='$saved_action'" RETURN
+	trap "REPLACED_DISK_ACTION='$saved_action'; sweep_replaced_disks || true" RETURN
 
 	# target_persistence -> sets TARGET_PERSIST to "yes", "no" or "unknown",
 	# and TARGET_PERSIST_WHY to virsh's own words when the answer is unknown.
@@ -9698,6 +9787,12 @@ stage_reinit_order() {
 		fo_check "$sc" "-reinit over a running target is refused" 1 "the baseline sync itself failed, see $RUN_LOG$(bench_sync_hint)"
 		return 0
 	}
+	# Under the rename above this reinit has just set a full-size copy of every
+	# replica disk aside. Swept here rather than only on the way out so it does
+	# not sit on the target through the paused boot and the three reinits that
+	# follow: at 3x the replica, a long run fills the filesystem and fails some
+	# later stage for a cause nobody connects back to this one.
+	sweep_replaced_disks
 
 	local cpts_before
 	cpts_before="$(vmsync_checkpoint_count "$SOURCE_URI" "$SOURCE_DOMAIN")"

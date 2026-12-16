@@ -2037,6 +2037,292 @@ unset SOURCE_URI SOURCE_DOMAIN
 warn() { :; }
 
 echo
+echo "=== stages 16 and 19: which displaced sets may be swept, and which may not ==="
+
+# WHAT THIS SECTION IS FOR. Both stages force -replaced-disk-action=rename and
+# both already sweep on their ordinary paths, so neither had stage 20's
+# accumulate-for-ever defect. Reading every exit found the opposite defect in
+# stage 16 and a narrow version of stage 20's in stage 19:
+#
+#   - stage 16's closing sweep was UNCONDITIONAL. A -reinit renames each replica
+#     disk aside before writing its new base, so a heal that died after the
+#     rename leaves that set as the only complete copy of the replica -- the one
+#     the mv-back restored and proved exact -- beside part-written bases, with
+#     nothing after that line to rebuild them. The sweep deleted it.
+#   - stage 19 leaked a set on two early returns, because its RETURN trap
+#     restored the knob and nothing else.
+#
+# And the thing that makes this dangerous to "tidy": on most of the exits that
+# leave a set behind, the set IS the complete replica. A sweep added at any of
+# them destroys the pair while looking like cleanup, so the checks below pin
+# where a sweep must NOT be as firmly as where it must.
+#
+# The dry-run branch is cut out of both, for the reason stage 20's section
+# gives: it repeats the stage's sync calls at a deeper indent, so bare counts
+# and first-match line numbers measure it instead of the real path.
+s1619_real() {
+	extract "$BENCH" "$1" | awk '
+		/^\tif \[ "\$DRY_RUN" = yes \]; then/ { skip = 1 }
+		skip && /^\tfi$/ { skip = 0; next }
+		!skip { print }
+	'
+}
+stage16="$(s1619_real stage_interrupted_reinit)"
+stage19="$(s1619_real stage_leftovers)"
+s1619_code() { printf '%s' "$1" | grep -v '^[[:space:]]*#'; }
+s1619_line() { s1619_code "$1" | grep -n -- "$2" | sed -n '1s/:.*//p'; }
+s1619_between() {
+	# How many times PATTERN appears strictly between FROM and TO. Used to
+	# assert that a sweep is ABSENT from a span, which is the only way to pin
+	# "do not tidy this".
+	local text="$1" from="$2" to="$3" pat="$4" a b
+	a="$(s1619_line "$text" "$from")"
+	b="$(s1619_line "$text" "$to")"
+	if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then printf 'bad-span'; return; fi
+	s1619_code "$text" | sed -n "$((a + 1)),$((b - 1))p" | grep -c -- "$pat"
+}
+
+# --- stage 16: the closing sweep is gated on the heal having succeeded ------
+# ANCHORED on the line end: the same test is also written as a one-liner that
+# continues with `fo_ok=0; else ...`, for the assertion that the heal succeeded,
+# and an unanchored pattern finds that one first -- which would count 2 here and
+# would have the ordering check below compare against the wrong line.
+s16_gate_line='if \[ "\$heal_sync_rc" = 0 \]; then$'
+check "the closing sweep is gated, not unconditional" 1 \
+	"$(s1619_code "$stage16" | grep -c -- "$s16_gate_line")"
+check "and the heal's exit status is captured before it" yes \
+	"$([ "$(s1619_line "$stage16" 'heal_sync_rc="\$RUN_RC"')" -lt "$(s1619_line "$stage16" "$s16_gate_line")" ] && echo yes || echo no)"
+check "the gate wraps the sweep and nothing else" 1 \
+	"$(s1619_code "$stage16" | grep -A1 -- "$s16_gate_line" | grep -c '^[[:space:]]*sweep_replaced_disks$')"
+# The gate retyped and driven, because the stage is 470 lines and cannot be
+# called -- the same split stage 28's teardown test uses: pin the text above,
+# prove the behaviour here.
+s16_swept="$WORK/s16.swept"
+s16_fake_sweep() { printf 'swept\n' >>"$s16_swept"; }
+s16_gate() {
+	: >"$s16_swept"
+	local heal_sync_rc="$1"
+	if [ "$heal_sync_rc" = 0 ]; then
+		s16_fake_sweep
+	fi
+	wc -l <"$s16_swept" | tr -d '[:space:]'
+}
+check "a heal that succeeded has its own aside set swept" 1 "$(s16_gate 0)"
+check "a heal that failed keeps it, being the only complete replica" 0 "$(s16_gate 1)"
+check "and a heal killed by a signal keeps it too" 0 "$(s16_gate 137)"
+
+# --- stage 16: where a sweep must NOT be -----------------------------------
+#
+# Between the fault and the mv-back the aside set is the complete replica, and
+# that span carries the count assertions, the refusal's stamp check and the
+# displacement proof. A sweep anywhere in it destroys both the evidence and the
+# documented recovery, and the failures would be reported against vmsync.
+check "nothing sweeps between the injected fault and the mv-back" 0 \
+	"$(s1619_between "$stage16" 'fault -reinit' "mv -f '\${path}.vmsync-replaced-\${stamp}'" 'sweep_replaced_disks')"
+# The cleanup runs on EVERY way out, including a die or a Ctrl+C taken inside
+# that span, so a sweep there would fire exactly when the set is irreplaceable.
+check "the stage's cleanup reports displaced sets and never removes them" 0 \
+	"$(s1619_code "$stage16" | sed -n '/interrupted_reinit_cleanup() {/,/^\t}$/p' | grep -c 'sweep_replaced_disks')"
+check "and it does say so, with a count" 1 \
+	"$(s1619_code "$stage16" | grep -c 'displaced disk image(s) in \$TARGET_DISK_PATH')"
+check "naming the recovery rather than only the problem" 1 \
+	"$(s1619_code "$stage16" | grep -c 'vmsync-replaced-<stamp>')"
+check "and it reaches report.md, not just the operator's scrollback" 1 \
+	"$(s1619_code "$stage16" | grep -c 'INFO \${ir_left} displaced disk image(s) left on the target')"
+# Ungraded on purpose: stage_verdict counts a FAIL/PASS/SKIP/N-A prefix, and the
+# paths that reach here have already recorded the real finding. Grading this one
+# would invent a failure or inflate the skip count.
+check "and it is recorded as informational, not as a check" 1 \
+	"$(s1619_code "$stage16" | grep -c 'results_row "\$CSV" interrupted-reinit cleanup INFO')"
+# Guarded, because both the count and the message compose a path from it.
+check "the count is not attempted without TARGET_DISK_PATH" 1 \
+	"$(s1619_code "$stage16" | grep -c 'if \[ -n "\${TARGET_DISK_PATH:-}" \]; then')"
+# An ASSIGNMENT, so its status is the substitution's, and under pipefail an
+# unreachable target returns 255 through it. This cleanup also runs from the
+# EXIT trap where errexit is live, so without the fallback a target that has
+# gone away aborts it before the promotion is cleared -- and a promoted target
+# refuses every sync in the estate, not just this harness's later stages.
+check "a target it cannot reach cannot abort the cleanup" 1 \
+	"$(s1619_code "$stage16" | grep -c '|| ir_left=0$')"
+s16_count_fatal() {
+	# $1 yes = with the fallback, no = without. Driven rather than only pinned,
+	# because which of the two lines survives a failing ssh is the whole point.
+	(
+		set -eo pipefail
+		failing_ssh() { return 255; }
+		inner() {
+			local n
+			if [ "$1" = yes ]; then
+				n="$(failing_ssh | tr -d '[:space:]')" || n=0
+			else
+				n="$(failing_ssh | tr -d '[:space:]')"
+			fi
+			printf 'reached-the-promotion-clear'
+		}
+		inner "$1"
+	)
+}
+check "with the fallback the cleanup runs on to clear the promotion" \
+	reached-the-promotion-clear "$(s16_count_fatal yes 2>/dev/null)"
+check "and without it a dead target stops it short" "" "$(s16_count_fatal no 2>/dev/null)"
+
+# --- stage 19: the trap sweeps, and the body's own cleanup stays ------------
+check "stage 19's trap sweeps as well as restoring the knob" 1 \
+	"$(s1619_code "$stage19" | grep -c "trap \"REPLACED_DISK_ACTION='\$saved_action'; sweep_replaced_disks || true\" RETURN")"
+# Not replaced by the trap: this one reads the replicas list the stage captured,
+# which survives a closing sync that failed, where re-deriving the paths from
+# the target's definition may find nothing.
+check "and the per-replica removal at the end of the body is still there" 1 \
+	"$(s1619_code "$stage19" | grep -c "rm -f '\${rp}'.vmsync-replaced-\*")"
+check "including the aside restore-point stores, which the helper cannot reach" 1 \
+	"$(s1619_code "$stage19" | grep -c "rm -rf '\$rp_parent'/.replaced-vm-")"
+# THE INVARIANT THAT MAKES THE TRAP SAFE. Every early return in this stage
+# records its own fo_check first, and there is no return at all inside 19f --
+# where the aged set is the documented operator recovery while replica_incomplete
+# is set. A return added there would make the trap fire mid-assertion and delete
+# the files three of its checks read.
+# UNANCHORED, deliberately. This file writes most of its exits as
+# `cmd || return 0` or inside a single-line `{ fo_check ...; return 0; }`, so a
+# line-initial pattern matches almost none of them -- it let a planted
+# `[ -n "$TARGET_HOST" ] || return 0` through this very check. The real span
+# contains the word nowhere, so there is nothing to exempt.
+check "no return of any form sits between 19f's sweep and the body's cleanup" 0 \
+	"$(s1619_between "$stage19" 'incomplete -reinit' "rm -f '\${rp}'.vmsync-replaced-\*" 'return ')"
+
+unset -f s1619_real s1619_code s1619_line s1619_between s16_fake_sweep s16_gate s16_count_fatal
+unset stage16 stage19 s16_swept s16_gate_line
+
+
+echo
+echo "=== stage 20: the rename it forces, and the copies it must not leave ==="
+
+# WHAT THIS SECTION IS FOR. Stage 20 forces -replaced-disk-action=rename for its
+# whole body, as a safety net rather than as something it reads: every assertion
+# in it is about a refusal holding, and under `delete` a refusal that did not
+# hold would have the reinit remove the replica's disks outright -- destroying
+# both the thing the stage checks was not destroyed and the fixture every later
+# stage inherits.
+#
+# The cost went unpaid. Two of its reinits are expected to SUCCEED, each
+# displacing a full-size copy of every replica disk, and nothing removed them --
+# so the copies accumulated on the target and the first exact-aside-count
+# assertion downstream failed against stage 20's leftovers rather than against
+# anything vmsync had done.
+#
+# The trap is driven with the REAL trap line and the old one, because what it
+# has to get right is firing on the stage's early returns -- and a pin on the
+# source text cannot tell which of the two lines does that.
+#
+# THE DRY-RUN BRANCH IS CUT OUT FIRST, and that is not tidiness. It repeats
+# every sync call this stage makes, at a deeper indent, so a bare count or a
+# first-match line number taken over the whole function measures against the
+# branch that runs nothing -- which is how "the sweep comes after the baseline"
+# first passed here while comparing the dry run's baseline against the real
+# path's sweep.
+stage20="$(extract "$BENCH" stage_reinit_order | awk '
+	/^\tif \[ "\$DRY_RUN" = yes \]; then/ { skip = 1 }
+	skip && /^\tfi$/ { skip = 0; next }
+	!skip { print }
+')"
+s20_code() { printf '%s' "$1" | grep -v '^[[:space:]]*#'; }
+s20_line() { s20_code "$1" | grep -n -- "$2" | sed -n '1s/:.*//p'; }
+s20_before() {
+	local a b
+	a="$(s20_line "$stage20" "$1")"
+	b="$(s20_line "$stage20" "$2")"
+	if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then printf 'yes'; else printf 'no'; fi
+}
+
+# --- what the stage's own text has to say ----------------------------------
+check "the stage still forces rename for its body" 1 \
+	"$(s20_code "$stage20" | grep -c '^	REPLACED_DISK_ACTION=rename$')"
+check "the trap sweeps as well as restoring the knob" 1 \
+	"$(s20_code "$stage20" | grep -c "trap \"REPLACED_DISK_ACTION='\$saved_action'; sweep_replaced_disks || true\" RETURN")"
+check "the baseline's own displaced set is swept too" 1 \
+	"$(s20_code "$stage20" | grep -c '^	sweep_replaced_disks$')"
+# ANCHORED, both ends. The trap line carries the words sweep_replaced_disks too
+# and sits well above the body's call, so an unanchored pattern finds the trap
+# and every ordering check below reads as satisfied whatever the body does --
+# which is how two of them first passed here.
+s20_body_sweep='^[[:space:]]*sweep_replaced_disks$'
+# Before the paused boot, so a full-size set per disk does not sit on the target
+# through it and the three reinits after it.
+check "and swept before the replica is booted" yes \
+	"$(s20_before "$s20_body_sweep" 'start "\$TARGET_DOMAIN" --paused')"
+check "the sweep comes after the baseline that makes the set" yes \
+	"$(s20_before 'bench_sync "\$sc" baseline -reinit' "$s20_body_sweep")"
+# The last reinit is the one the trap exists for: it runs after every assertion,
+# so there is no body statement left to sweep it.
+check "the closing reinit is still there for the trap to clean up after" 1 \
+	"$(s20_code "$stage20" | grep -c 'bench_sync "\$sc" repaired -reinit')"
+check "and nothing sweeps after it in the body" no \
+	"$(s20_before 'bench_sync "\$sc" repaired -reinit' "$s20_body_sweep")"
+
+# --- the trap has to fire on every way out ---------------------------------
+#
+# Stage 20 returns early in three places AFTER the baseline has displaced a set:
+# a baseline that failed, a source with no checkpoints to protect, and the end.
+# A sweep written into the body alone would cover only the last.
+s20_swept="$WORK/s20.swept"
+s20_fake_sweep() { printf 'swept\n' >>"$s20_swept"; }
+s20_trap_body() {
+	# $1 yes = the fixed trap line, no = the old one. $2 = which return to take.
+	local saved_action=delete
+	REPLACED_DISK_ACTION=rename
+	if [ "$1" = yes ]; then
+		# shellcheck disable=SC2064
+		trap "REPLACED_DISK_ACTION='$saved_action'; s20_fake_sweep || true" RETURN
+	else
+		# shellcheck disable=SC2064
+		trap "REPLACED_DISK_ACTION='$saved_action'" RETURN
+	fi
+	s20_fake_sweep
+	[ "$2" = baseline-failed ] && return 0
+	[ "$2" = no-checkpoints ] && return 0
+	return 0
+}
+s20_exits() {
+	: >"$s20_swept"
+	s20_trap_body "$1" "$2" >/dev/null 2>&1 || true
+	wc -l <"$s20_swept" | tr -d '[:space:]'
+}
+
+check "the fixed trap sweeps on a failed baseline" 2 "$(s20_exits yes baseline-failed)"
+check "and on a source with no checkpoints to protect" 2 "$(s20_exits yes no-checkpoints)"
+check "and at the end of a stage that ran to completion" 2 "$(s20_exits yes end)"
+check "the old trap line left every one of them behind" 1 "$(s20_exits no baseline-failed)"
+check "including the ordinary end" 1 "$(s20_exits no end)"
+check "and it restores the knob either way" delete "$(s20_exits yes end >/dev/null; printf '%s' "$REPLACED_DISK_ACTION")"
+
+# --- and it must not be able to end the run ---------------------------------
+#
+# errexit is live inside a trap body and the dispatcher's `|| stage_rc=$?` does
+# not reach it. This is the shape that once ended a 42-minute run from stage
+# 28's teardown before any verdict was written.
+s20_sweep_fatal() {
+	(
+		set -e
+		failing_sweep() { return 1; }
+		inner() {
+			if [ "$1" = yes ]; then
+				trap 'failing_sweep || true' RETURN
+			else
+				trap 'failing_sweep' RETURN
+			fi
+			return 0
+		}
+		inner "$1"
+		printf 'survived'
+	)
+}
+check "a failing sweep in the trap cannot end the run" survived "$(s20_sweep_fatal yes 2>/dev/null)"
+check "and without the guard it would" "" "$(s20_sweep_fatal no 2>/dev/null)"
+
+unset -f s20_code s20_line s20_before s20_fake_sweep s20_trap_body s20_exits s20_sweep_fatal
+unset stage20 s20_swept s20_body_sweep REPLACED_DISK_ACTION
+
+
+echo
 echo "=== stage 28: the disk it plants, and giving it back ==="
 
 # THE RUN THIS SECTION COMES FROM. A --stages all run on an agentless fixture
