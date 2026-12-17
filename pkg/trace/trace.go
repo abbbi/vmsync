@@ -54,6 +54,63 @@ func DueForProgress(lastLog, now time.Time, done bool) bool {
 	return done || now.Sub(lastLog) >= ProgressInterval
 }
 
+// ProgressRate renders the throughput field of a progress line: the rate over
+// the interval since the previous line, or -- on the line that completes a pass
+// -- the whole-pass average, labelled as one.
+//
+// Here beside ProgressInterval and for the same reason that one gives. The two
+// sides of a digest exchange report in turn, vmsync hashing the source and
+// vmsync-bridge-helper the target, and a reader comparing them needs MiB/s to
+// mean one thing. Two copies would be two chances to drift, and a drift here is
+// not visible in the output: both copies print a well-formed rate.
+//
+// THE INTERVAL IS THE POINT. An average flattens everything that has already
+// happened: a link that was fast for an hour and has been crawling for the last
+// ten minutes still reports a healthy number, which is precisely the reading an
+// operator watching a long transfer must not be given. The cadence above is
+// what makes the interval meaningful rather than jittery -- a minute of work
+// per line, not a second's worth of sampling noise. The helper's own liveness
+// line makes the same argument by omission: it carries no MiB/s at all, because
+// the rate since the start of a pass is not the rate now.
+//
+// THE COMPLETION LINE IS THE EXCEPTION, and it has to be. DueForProgress fires
+// on done whenever that falls, so the last line can land milliseconds after a
+// periodic one -- an interval holding almost no time and almost no bytes, which
+// reports something arbitrary, or 0.00 MiB/s on a pass that just succeeded.
+// That line is also the one an operator keeps, so it carries the average and
+// says "average" in words: a reader must never have to work out which of the
+// two kinds of number they are looking at. When done is set, lastLine and
+// bytesAtLastLine are not read at all.
+//
+// bytesAtLastLine is the caller's half of the contract, and the one way to get
+// this wrong. It has to be advanced in step with the lastLog the caller passes
+// as lastLine; advance one without the other and the next line silently covers
+// two intervals, which is invisible in the output -- it reads as a rate like
+// any other. pkg/nbdsync/progresswiring_test.go holds vmsync's three reporters
+// to that, because a closure over a copy loop's locals has no seam a unit test
+// can reach.
+//
+// The subtraction rests on bytesSoFar being monotonic, which every counter
+// feeding it is: each one only ever grows, and bytesAtLastLine is only ever a
+// previous value of that same counter. A counter that could go backwards would
+// underflow this to an enormous rate rather than a negative one, so a future
+// reporter that can rewind needs a floor here, not a sign check.
+func ProgressRate(bytesSoFar, bytesAtLastLine uint64, start, lastLine, now time.Time, done bool) string {
+	window, moved := now.Sub(lastLine), bytesSoFar-bytesAtLastLine
+	if done {
+		window, moved = now.Sub(start), bytesSoFar
+	}
+	seconds := window.Seconds()
+	if seconds <= 0 {
+		seconds = 0.001
+	}
+	rate := fmt.Sprintf("%.2f MiB/s", (float64(moved)/(1024.0*1024.0))/seconds)
+	if done {
+		rate += " average"
+	}
+	return rate
+}
+
 // QuietWatch is the give-up half of a reported phase. DueForProgress decides
 // when the WORKING side speaks; this decides how long the WAITING side keeps
 // listening to nothing. Both halves live here so that the cadence and the

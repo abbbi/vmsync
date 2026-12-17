@@ -518,6 +518,14 @@ func TestRunChecksumReportsProgressSeparatelyFromTheResponse(t *testing.T) {
 	if strings.Contains(line, "checksum:") {
 		t.Errorf("progress carries its own prefix; vmsync adds one, and two read as a stutter: %q", line)
 	}
+	// THE COMPLETION LINE IS AN AVERAGE, and says so, through the real path
+	// rather than through formatDigestLine alone. Every other line quotes the
+	// rate over its own interval; this is the one an operator keeps, and the
+	// label is all that tells the two apart. A pass this short emits only this
+	// line, which is exactly why the assertion fits here.
+	if !strings.Contains(line, "MiB/s average") {
+		t.Errorf("the completion line does not report a labelled average: %q", line)
+	}
 }
 
 // TestRunChecksumWithoutProgressWriterIsSilent keeps the writer optional: the
@@ -617,6 +625,13 @@ func TestRunChecksumReportsLivenessWhileBlockedOnARead(t *testing.T) {
 	if line := progress.String(); !strings.Contains(line, "still reading the block at 0+") {
 		t.Errorf("liveness line does not name the block being read: %q", line)
 	}
+	// Both ages, through the real path: the block's own, which is what the
+	// sentence measures, and the pass's beside it. snapshot stamps the first
+	// under the same lock as the offset, so the age cannot belong to a block
+	// the line does not name.
+	if line := progress.String(); !strings.Contains(line, "(pass ") {
+		t.Errorf("liveness line reports only one age, so the block's and the pass's cannot be told apart: %q", line)
+	}
 
 	releaseOnce()
 	if err := <-done; err != nil {
@@ -624,6 +639,51 @@ func TestRunChecksumReportsLivenessWhileBlockedOnARead(t *testing.T) {
 	}
 	if line := progress.String(); !strings.Contains(line, "100.00%") {
 		t.Errorf("a pass that finished did not report completion: %q", line)
+	}
+}
+
+// TestSnapshotAgesTheBlockItNames pins the half of the liveness line that no
+// formatting test can reach: that the age belongs to the block in flight and
+// restarts with each one.
+//
+// The distinguishing case is the second reading(): a pass that has been running
+// a while and has just handed the reader a new block must report a fresh age,
+// not an accumulating one. Handing the line the age of the PASS instead is what
+// it used to do, and what made every new block on an old pass read as a stall.
+func TestSnapshotAgesTheBlockItNames(t *testing.T) {
+	var p digestProgress
+
+	// Before any read there is no block, so there is nothing to age. Length is
+	// what reports that, because the planner drops zero-length ranges and one
+	// therefore never reaches the reader.
+	if s := p.snapshot(); s.Length != 0 || s.BlockAge != 0 {
+		t.Errorf("a pass that has read nothing reports Length=%d BlockAge=%s; want 0 and 0, "+
+			"or the line ages a block nobody is reading", s.Length, s.BlockAge)
+	}
+
+	p.reading(4096, 8192)
+	time.Sleep(30 * time.Millisecond)
+	first := p.snapshot()
+	if first.Offset != 4096 || first.Length != 8192 {
+		t.Fatalf("snapshot lost the block: offset=%d length=%d", first.Offset, first.Length)
+	}
+	if first.BlockAge <= 0 {
+		t.Errorf("a block outstanding for 30ms reports BlockAge=%s; a liveness line cannot say "+
+			"how long a read has been stuck if the age never advances", first.BlockAge)
+	}
+
+	// The next block starts its own clock. Asserted as "younger than the one
+	// before" rather than against a threshold, so a loaded machine cannot fail
+	// it: 30ms separates them and the new age is microseconds.
+	p.reading(16384, 4096)
+	second := p.snapshot()
+	if second.BlockAge >= first.BlockAge {
+		t.Errorf("a new block reports BlockAge=%s, not younger than the previous block's %s: "+
+			"the age is accumulating across blocks, which is the pass's age wearing the block's name",
+			second.BlockAge, first.BlockAge)
+	}
+	if second.Offset != 16384 {
+		t.Errorf("snapshot named block %d after reading(16384, 4096)", second.Offset)
 	}
 }
 
@@ -704,26 +764,65 @@ func TestDigestBeatPrefersAStopOverAPendingTick(t *testing.T) {
 // the line into its own log unchanged, and the bench greps it too: the
 // liveness line had to be a new shape BESIDE it, never a reshaping of it.
 func TestFormatDigestLineKeepsTheProgressFormVerbatim(t *testing.T) {
-	moved := formatDigestLine("vm-vdb", digestState{HashedBytes: 50, TotalBytes: 100, Offset: 1, Length: 2, Moved: true}, time.Second)
+	moved := formatDigestLine("vm-vdb", digestState{HashedBytes: 50, TotalBytes: 100, Offset: 1, Length: 2, Moved: true}, time.Second, "12.50 MiB/s")
 	if !strings.HasPrefix(moved, "digest progress (vm-vdb)  50.00% (50/100 bytes) ") {
 		t.Errorf("progress line changed shape: %q", moved)
 	}
 	if strings.Contains(moved, "still reading") {
 		t.Errorf("progress line leaked the liveness wording: %q", moved)
 	}
+	// The rate is the caller's, rendered by trace.ProgressRate, and reaches the
+	// line as given. Recomputing one here from HashedBytes and the pass age is
+	// exactly what this helper used to do, and is the average this change
+	// replaced with the interval.
+	if !strings.HasSuffix(moved, " 12.50 MiB/s\n") {
+		t.Errorf("progress line does not end with the rate it was handed: %q", moved)
+	}
 
-	still := formatDigestLine("vm-vdb", digestState{HashedBytes: 50, TotalBytes: 100, Offset: 4096, Length: 8192}, 90*time.Second)
+	// The completion line is the caller's doing too: it passes done to
+	// trace.ProgressRate, which labels the average. This function must carry
+	// that through rather than having an opinion about it.
+	final := formatDigestLine("vm-vdb", digestState{HashedBytes: 100, TotalBytes: 100, Moved: true}, time.Minute, "1.67 MiB/s average")
+	if !strings.HasSuffix(final, " 1.67 MiB/s average\n") {
+		t.Errorf("completion line lost the average label: %q", final)
+	}
+
+	// The two durations are deliberately different, and that is the assertion:
+	// 12s is how long THIS block has been outstanding, 1m30s how long the pass
+	// has run. Handed the pass age for both -- which is what this line used to
+	// print -- every fresh block on an hour-old pass reads as an hour-long
+	// stall. Swapped, the line fails here rather than merely looking odd.
+	still := formatDigestLine("vm-vdb", digestState{
+		HashedBytes: 50, TotalBytes: 100, Offset: 4096, Length: 8192,
+		BlockAge: 12 * time.Second,
+	}, 90*time.Second, "99.00 MiB/s")
 	if !strings.Contains(still, "digest alive (vm-vdb)") {
 		t.Errorf("liveness line is not recognisable as one: %q", still)
 	}
-	if !strings.Contains(still, "still reading the block at 4096+8192 after 1m30s") {
-		t.Errorf("liveness line does not say which block, or for how long: %q", still)
+	if !strings.Contains(still, "still reading the block at 4096+8192 after 12s (pass 1m30s)") {
+		t.Errorf("liveness line does not age the block it names, with the pass age beside it: %q", still)
+	}
+
+	// A pass stuck before its first read names no block and ages none: a zero
+	// Length is what says so, because the planner drops zero-length ranges so
+	// one never reaches the reader. "the block at 0+0 after 0s" would be a
+	// worse answer than saying nothing has started.
+	nothing := formatDigestLine("vm-vdb", digestState{TotalBytes: 100}, 30*time.Second, "0.00 MiB/s")
+	if !strings.Contains(nothing, "no block read started yet after 30s") {
+		t.Errorf("a pass stuck before its first read does not say so: %q", nothing)
+	}
+	if strings.Contains(nothing, "the block at 0+0") {
+		t.Errorf("a pass with no block in flight named one anyway: %q", nothing)
 	}
 	// No MiB/s on a liveness line: the rate since the start of the pass is
 	// not the rate now, and printing one beside "nothing moved this tick"
-	// invites exactly the wrong reading.
+	// invites exactly the wrong reading. Asserted against a line that was
+	// HANDED a rate, so it pins the discard rather than an absent input.
 	if strings.Contains(still, "MiB/s") {
 		t.Errorf("liveness line quotes a throughput it cannot know: %q", still)
+	}
+	if strings.Contains(still, "99.00") {
+		t.Errorf("liveness line printed the rate it was handed: %q", still)
 	}
 }
 

@@ -193,11 +193,29 @@ func runChecksum(ctx context.Context, cfg checksumConfig, in io.Reader, out io.W
 		beatDone := make(chan struct{})
 		var beating sync.WaitGroup
 		beating.Add(1)
+		// The window each progress line reports, owned here as a pair. Only the
+		// beat goroutine touches them -- digestBeat calls emit from its own
+		// loop, and nothing else does -- so no lock is needed.
+		//
+		// digestBeat tracks a byte count of its own, for the Moved flag. That is
+		// not this, and the apparent duplication is deliberate: Moved answers
+		// "did anything move since the last line", these answer "what interval
+		// is this line". Having the beat own one half and this closure the
+		// other is what would let the pair drift, which is the one failure
+		// trace.ProgressRate cannot be protected from by its own tests.
+		//
+		// Advanced on EVERY line, liveness ones included. A tick that moved
+		// nothing still ends an interval; leaving the mark where it was would
+		// make the next progress line cover both ticks and halve its rate.
+		lastLine, lastBytes := start, uint64(0)
 		go func() {
 			defer beating.Done()
 			defer ticker.Stop()
 			digestBeat(beatDone, ticker.C, prog.snapshot, func(s digestState) {
-				fmt.Fprint(cfg.Progress, formatDigestLine(cfg.Export, s, time.Since(start)))
+				now := time.Now()
+				rate := trace.ProgressRate(s.HashedBytes, lastBytes, start, lastLine, now, false)
+				fmt.Fprint(cfg.Progress, formatDigestLine(cfg.Export, s, now.Sub(start), rate))
+				lastLine, lastBytes = now, s.HashedBytes
 			})
 		}()
 		var once sync.Once
@@ -230,9 +248,17 @@ func runChecksum(ctx context.Context, cfg checksumConfig, in io.Reader, out io.W
 	// line that says the target's half finished rather than merely stopped.
 	stopBeat()
 	if cfg.Progress != nil {
-		done := prog.snapshot()
-		done.Moved = true
-		fmt.Fprint(cfg.Progress, formatDigestLine(cfg.Export, done, time.Since(start)))
+		final := prog.snapshot()
+		final.Moved = true
+		now := time.Now()
+		// done=true, so the whole pass rather than the last interval -- and
+		// trace.ProgressRate then reads neither of the two arguments before it,
+		// which is why start and 0 stand there rather than the beat's own marks.
+		// Reaching across for those would be safe (stopBeat has waited for that
+		// goroutine) and would change nothing, so it would be complexity bought
+		// for no answer.
+		rate := trace.ProgressRate(final.HashedBytes, 0, start, start, now, true)
+		fmt.Fprint(cfg.Progress, formatDigestLine(cfg.Export, final, now.Sub(start), rate))
 	}
 
 	return blockdigest.WriteResponse(out, header, blocks)
@@ -248,8 +274,21 @@ type digestState struct {
 	// makes an alive line worth printing: the same block named twice in a
 	// row is a pass that is up but not advancing, which no byte count can
 	// show because the byte count is only credited when a block completes.
+	//
+	// A zero Length means no read has started yet, and is a sound sentinel
+	// because a zero-length range never reaches the reader -- the planner
+	// drops those, which TestRunChecksumZeroLengthRangesPlanNothing pins.
+	// Offset cannot serve: 0 is a real offset, and the first block's.
 	Offset uint64
 	Length uint64
+	// BlockAge is how long THAT block has been outstanding, taken in the same
+	// snapshot as the offset it belongs to. It is the number the liveness line
+	// needs: an operator reading "still reading the block at X after ..." is
+	// asking how long this read has been stuck, and the age of the whole pass
+	// answers a different question -- on a pass that has been running an hour
+	// and has just begun a new block, it reads as an hour-long stall.
+	// Zero whenever Length is zero, because then there is no block to age.
+	BlockAge time.Duration
 	// Moved is set by the beat, not by the pass: it reports whether
 	// HashedBytes has changed since the last line this beat emitted.
 	Moved bool
@@ -266,6 +305,10 @@ type digestProgress struct {
 	hashedBytes uint64
 	offset      uint64
 	length      uint64
+	// When the block named by offset/length was handed to the reader. Stamped
+	// with it and under the same lock, so the age snapshot reports is the age
+	// of the block it names rather than of whichever one came before.
+	readingSince time.Time
 }
 
 // reading records the block about to be read, before the read blocks.
@@ -273,6 +316,7 @@ func (p *digestProgress) reading(offset, length uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.offset, p.length = offset, length
+	p.readingSince = time.Now()
 }
 
 // hashed credits a completed block.
@@ -285,12 +329,20 @@ func (p *digestProgress) hashed(n uint64) {
 func (p *digestProgress) snapshot() digestState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return digestState{
+	s := digestState{
 		HashedBytes: p.hashedBytes,
 		TotalBytes:  p.totalBytes,
 		Offset:      p.offset,
 		Length:      p.length,
 	}
+	// Under the same lock as the offset it ages, so the two cannot describe
+	// different blocks. Left at zero when no read has started, which Length
+	// already reports -- there is no block to age, and a 0s age beside a block
+	// nobody is reading would read as one that had only just begun.
+	if p.length > 0 {
+		s.BlockAge = time.Since(p.readingSince)
+	}
+	return s
 }
 
 // digestBeat emits one line per tick for as long as the pass runs: progress
@@ -364,21 +416,39 @@ func beatStopped(stop <-chan struct{}) bool {
 // it, so the time on a line is the time the WAITING side saw it rather than
 // two clocks that may disagree. And no "checksum:" prefix -- vmsync adds its
 // own, and two read as a stutter.
-func formatDigestLine(export string, s digestState, elapsed time.Duration) string {
+//
+// rate arrives already rendered, by trace.ProgressRate, and is used on the
+// progress form only -- the liveness form deliberately quotes no throughput at
+// all, because the pass has moved nothing this tick and any number beside
+// "still reading" invites the wrong reading. It is rendered by the CALLER
+// because which line is the completion one is the caller's knowledge, not this
+// function's: the beat emits periodic lines and digestFile writes the final one
+// after the beat has stopped. passAge serves the liveness form only, where it
+// is context beside the block's own age rather than a substitute for it -- see
+// digestState.BlockAge for why the two must not be confused.
+func formatDigestLine(export string, s digestState, passAge time.Duration, rate string) string {
 	percent := 100.0
 	if s.TotalBytes > 0 {
 		percent = (float64(s.HashedBytes) / float64(s.TotalBytes)) * 100.0
 	}
 	if !s.Moved {
-		return fmt.Sprintf("digest alive (%s)  %.2f%% (%d/%d bytes), still reading the block at %d+%d after %s\n",
+		// A pass stuck before its first read has no block to name or age, and
+		// saying "the block at 0+0 after 0s" of one would be a worse answer
+		// than saying plainly that nothing has started.
+		if s.Length == 0 {
+			return fmt.Sprintf("digest alive (%s)  %.2f%% (%d/%d bytes), no block read started yet after %s\n",
+				export, percent, s.HashedBytes, s.TotalBytes, passAge.Round(time.Second))
+		}
+		// THE BLOCK'S OWN AGE FIRST, because that is what the sentence around
+		// it claims to be measuring: "still reading the block at X after 12s"
+		// is a statement about that read, and handing it the pass age made a
+		// pass that had been running an hour report every fresh block as an
+		// hour-long stall. The pass age follows in brackets, so the line still
+		// says how far into the run this is.
+		return fmt.Sprintf("digest alive (%s)  %.2f%% (%d/%d bytes), still reading the block at %d+%d after %s (pass %s)\n",
 			export, percent, s.HashedBytes, s.TotalBytes, s.Offset, s.Length,
-			elapsed.Round(time.Second))
+			s.BlockAge.Round(time.Second), passAge.Round(time.Second))
 	}
-	seconds := elapsed.Seconds()
-	if seconds <= 0 {
-		seconds = 0.001
-	}
-	mibPerSec := (float64(s.HashedBytes) / (1024.0 * 1024.0)) / seconds
-	return fmt.Sprintf("digest progress (%s)  %.2f%% (%d/%d bytes) %.2f MiB/s\n",
-		export, percent, s.HashedBytes, s.TotalBytes, mibPerSec)
+	return fmt.Sprintf("digest progress (%s)  %.2f%% (%d/%d bytes) %s\n",
+		export, percent, s.HashedBytes, s.TotalBytes, rate)
 }

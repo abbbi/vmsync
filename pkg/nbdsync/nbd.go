@@ -671,6 +671,10 @@ func CopyExtentsTCP(ctx context.Context, srcHost string, srcPort int, srcExport 
 
 	start := time.Now()
 	lastLog := start
+	// The byte count as of the last progress line, so the rate each line quotes
+	// is the rate over that line's own interval. Paired with lastLog and moved
+	// with it; see logProgress below for why the two must not drift apart.
+	var lastBytes uint64
 	lastProgress := start
 
 	// Pipeline reads and writes instead of doing them strictly one at a time:
@@ -705,20 +709,19 @@ func CopyExtentsTCP(ctx context.Context, srcHost string, srcPort int, srcExport 
 
 	logProgress := func() {
 		now := time.Now()
-		if !dueForProgressLog(lastLog, now, writtenBytes == totalBytes) {
+		done := writtenBytes == totalBytes
+		if !dueForProgressLog(lastLog, now, done) {
 			return
-		}
-		elapsed := now.Sub(start).Seconds()
-		if elapsed <= 0 {
-			elapsed = 0.001
 		}
 		percent := 100.0
 		if totalBytes > 0 {
 			percent = (float64(writtenBytes) / float64(totalBytes)) * 100.0
 		}
-		mibPerSec := (float64(writtenBytes) / (1024.0 * 1024.0)) / elapsed
-		trace.Info(fmt.Sprintf("nbd: copy progress (%s)  %.2f%% (%d/%d bytes) %.2f MiB/s", srcExport, percent, writtenBytes, totalBytes, mibPerSec))
-		lastLog = now
+		rate := trace.ProgressRate(writtenBytes, lastBytes, start, lastLog, now, done)
+		trace.Info(fmt.Sprintf("nbd: copy progress (%s)  %.2f%% (%d/%d bytes) %s", srcExport, percent, writtenBytes, totalBytes, rate))
+		// Together, always: trace.ProgressRate's doc says what a half-advanced pair
+		// does to every line after it.
+		lastLog, lastBytes = now, writtenBytes
 	}
 
 	// copyErr carries an abort reason out of the loop below instead of
@@ -1397,22 +1400,21 @@ func HashRangesTCP(ctx context.Context, host string, port int, export string, pl
 	// what makes a merely slow one legible while it happens.
 	totalBytes := blockdigest.TotalBytes(plan)
 	lastLog := start
+	// Moves with lastLog; see trace.ProgressRate.
+	var lastBytes uint64
 	logProgress := func() {
 		now := time.Now()
-		if !dueForProgressLog(lastLog, now, hashedBytes == totalBytes) {
+		done := hashedBytes == totalBytes
+		if !dueForProgressLog(lastLog, now, done) {
 			return
-		}
-		elapsed := now.Sub(start).Seconds()
-		if elapsed <= 0 {
-			elapsed = 0.001
 		}
 		percent := 100.0
 		if totalBytes > 0 {
 			percent = (float64(hashedBytes) / float64(totalBytes)) * 100.0
 		}
-		mibPerSec := (float64(hashedBytes) / (1024.0 * 1024.0)) / elapsed
-		trace.Info(fmt.Sprintf("nbd: digest progress (%s)  %.2f%% (%d/%d bytes) %.2f MiB/s", export, percent, hashedBytes, totalBytes, mibPerSec))
-		lastLog = now
+		rate := trace.ProgressRate(hashedBytes, lastBytes, start, lastLog, now, done)
+		trace.Info(fmt.Sprintf("nbd: digest progress (%s)  %.2f%% (%d/%d bytes) %s", export, percent, hashedBytes, totalBytes, rate))
+		lastLog, lastBytes = now, hashedBytes
 	}
 
 	// Same reason compareTCP and CopyExtentsTCP carry their abort reason out
@@ -1700,6 +1702,8 @@ func compareTCP(ctx context.Context, aHost string, aPort int, aExport string, bH
 	lastProgress := start
 	lastLog := start
 	var comparedBytes uint64
+	// Moves with lastLog; see logCompareProgress below.
+	var lastBytes uint64
 	var compareErr error
 
 	// A full-image compare reads every byte of both sides and can run for
@@ -1713,29 +1717,29 @@ func compareTCP(ctx context.Context, aHost string, aPort int, aExport string, bH
 	// reports and can be compared against it directly. Mismatches so far are
 	// included when collecting, because "still going, and already 200 ranges
 	// differ" is worth knowing an hour before the verdict.
+	// The pair is advanced ONCE, after both branches, where the earlier shape
+	// had a `lastLog = now` in each. Two assignments of something that must
+	// move together is the shape where one of them eventually does not: miss it
+	// in the collectMismatches branch and every later line on a
+	// mismatch-collecting run silently covers two intervals.
 	logCompareProgress := func(done bool) {
 		now := time.Now()
 		if !dueForProgressLog(lastLog, now, done) {
 			return
 		}
-		elapsed := now.Sub(start).Seconds()
-		if elapsed <= 0 {
-			elapsed = 0.001
-		}
 		percent := 100.0
 		if size > 0 {
 			percent = (float64(comparedBytes) / float64(size)) * 100.0
 		}
-		mibPerSec := (float64(comparedBytes) / (1024.0 * 1024.0)) / elapsed
+		rate := trace.ProgressRate(comparedBytes, lastBytes, start, lastLog, now, done)
 		if collectMismatches {
-			trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %.2f MiB/s, %d mismatching range(s) so far",
-				aExport, percent, comparedBytes, size, mibPerSec, len(mismatches)))
-			lastLog = now
-			return
+			trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %s, %d mismatching range(s) so far",
+				aExport, percent, comparedBytes, size, rate, len(mismatches)))
+		} else {
+			trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %s",
+				aExport, percent, comparedBytes, size, rate))
 		}
-		trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %.2f MiB/s",
-			aExport, percent, comparedBytes, size, mibPerSec))
-		lastLog = now
+		lastLog, lastBytes = now, comparedBytes
 	}
 
 compareLoop:

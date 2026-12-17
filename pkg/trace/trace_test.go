@@ -18,6 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package trace
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,5 +167,127 @@ func TestQuietWatchToleratesNoRemark(t *testing.T) {
 	close(tick)
 	if !QuietWatch(make(chan struct{}), tick, func(time.Time) time.Duration { return time.Hour }, time.Second, time.Minute, nil) {
 		t.Error("a silence past the bound did not trip it when remark was nil")
+	}
+}
+
+// TestProgressRateIsThisLinesIntervalNotThePassAverage pins the question each
+// progress line answers. Every reporter in both binaries shares this function,
+// so one MiB/s cannot mean the interval on vmsync's copy line and the average
+// on the helper's digest line in the same log.
+//
+// The case that earns the test is "a slow minute after a fast one". An average
+// reports a healthy number there, and that is the one reading an operator
+// watching a long copy must not be given -- it is the shape of a link that has
+// stopped performing while the log still says it is fine. Driven as pure
+// arithmetic over fixed timestamps, the way the QuietWatch tests above are: no
+// clock to fake and no real minutes to wait.
+func TestProgressRateIsThisLinesIntervalNotThePassAverage(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const mib = 1024 * 1024
+
+	cases := []struct {
+		name            string
+		bytesSoFar      uint64
+		bytesAtLastLine uint64
+		start           time.Time
+		lastLine        time.Time
+		now             time.Time
+		done            bool
+		want            string
+	}{
+		{
+			// 60 MiB in the first minute, and lastLine == start, so the first
+			// line reads the same either way -- which is what makes the
+			// interval safe to adopt with no special case for line one.
+			name:       "the first line is the first interval and the average at once",
+			bytesSoFar: 60 * mib,
+			start:      base,
+			lastLine:   base,
+			now:        base.Add(time.Minute),
+			want:       "1.00 MiB/s",
+		},
+		{
+			// THE CASE THIS CHANGE EXISTS FOR. 60 MiB in minute one, 6 MiB in
+			// minute two. The average is 0.55 MiB/s and still looks like a
+			// working link; the interval says the truth.
+			name:            "a slow minute after a fast one reports the slow minute",
+			bytesSoFar:      66 * mib,
+			bytesAtLastLine: 60 * mib,
+			start:           base,
+			lastLine:        base.Add(time.Minute),
+			now:             base.Add(2 * time.Minute),
+			want:            "0.10 MiB/s",
+		},
+		{
+			name:            "and a fast minute after a slow one is not dragged down by it",
+			bytesSoFar:      66 * mib,
+			bytesAtLastLine: 6 * mib,
+			start:           base,
+			lastLine:        base.Add(time.Minute),
+			now:             base.Add(2 * time.Minute),
+			want:            "1.00 MiB/s",
+		},
+		{
+			name:            "the completion line is the whole pass, labelled",
+			bytesSoFar:      120 * mib,
+			bytesAtLastLine: 60 * mib,
+			start:           base,
+			lastLine:        base.Add(time.Minute),
+			now:             base.Add(2 * time.Minute),
+			done:            true,
+			want:            "1.00 MiB/s average",
+		},
+		{
+			// THE REASON THE COMPLETION LINE IS EXCEPTED. dueForProgressLog
+			// fires on done whenever it falls, so the last line can land a
+			// moment after a periodic one with nothing in between. As an
+			// interval that is 0.00 MiB/s on a pass that just succeeded.
+			name:            "a pass completing just after a periodic line still reports its average",
+			bytesSoFar:      120 * mib,
+			bytesAtLastLine: 120 * mib,
+			start:           base,
+			lastLine:        base.Add(2 * time.Minute),
+			now:             base.Add(2*time.Minute + 10*time.Millisecond),
+			done:            true,
+			want:            "1.00 MiB/s average",
+		},
+		{
+			// The same instant without done, to show the guard above is the
+			// thing doing the work rather than some accident of rounding.
+			name:            "which as an interval would read as a stall",
+			bytesSoFar:      120 * mib,
+			bytesAtLastLine: 120 * mib,
+			start:           base,
+			lastLine:        base.Add(2 * time.Minute),
+			now:             base.Add(2*time.Minute + 10*time.Millisecond),
+			want:            "0.00 MiB/s",
+		},
+		{
+			// A clock that did not advance, or went backwards: no division by
+			// zero, no +Inf in an operator's log.
+			name:            "a window of no time at all does not divide by zero",
+			bytesSoFar:      mib,
+			bytesAtLastLine: 0,
+			start:           base,
+			lastLine:        base.Add(time.Minute),
+			now:             base.Add(time.Minute),
+			want:            "1000.00 MiB/s",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ProgressRate(tc.bytesSoFar, tc.bytesAtLastLine, tc.start, tc.lastLine, tc.now, tc.done)
+			if got != tc.want {
+				t.Errorf("ProgressRate(%d, %d, start, lastLine=%v, now=%v, done=%v) = %q, want %q",
+					tc.bytesSoFar, tc.bytesAtLastLine, tc.lastLine.Sub(tc.start), tc.now.Sub(tc.start), tc.done, got, tc.want)
+			}
+			// "average" is the only thing telling the two kinds of number
+			// apart, so it must appear on exactly the line that is one.
+			if strings.Contains(got, "average") != tc.done {
+				t.Errorf("ProgressRate(done=%v) = %q: the average label must appear on the completion line and nowhere else",
+					tc.done, got)
+			}
+		})
 	}
 }
