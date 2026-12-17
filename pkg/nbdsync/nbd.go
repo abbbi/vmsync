@@ -707,21 +707,33 @@ func CopyExtentsTCP(ctx context.Context, srcHost string, srcPort int, srcExport 
 	nextChunk := 0
 	reading, writing := 0, 0
 
-	logProgress := func() {
-		now := time.Now()
-		done := writtenBytes == totalBytes
-		if !dueForProgressLog(lastLog, now, done) {
+	// at and done are the caller's, not derived here, and that is the whole
+	// point of the shape. The completion line used to be triggered from inside
+	// the copy loop by writtenBytes == totalBytes, which fires when the last
+	// chunk is CREDITED -- before the drain and before dst.Flush, the call that
+	// makes 9 GB durable on the target. The average it printed was therefore
+	// measured over a shorter span than the "nbd copy complete" line below it,
+	// and the two disagreed by the flush: 201.65 against 199.93 MiB/s on one
+	// real run. Two lines, one instant apart, both claiming to be the average of
+	// the same copy.
+	//
+	// So the completion line is emitted once, after the flush, from the same
+	// time.Time that line uses. Throughput that stops at the last credited chunk
+	// is optimistic by exactly the time it took to make the data safe, which for
+	// a DR tool is the part that counts.
+	logProgress := func(at time.Time, done bool) {
+		if !dueForProgressLog(lastLog, at, done) {
 			return
 		}
 		percent := 100.0
 		if totalBytes > 0 {
 			percent = (float64(writtenBytes) / float64(totalBytes)) * 100.0
 		}
-		rate := trace.ProgressRate(writtenBytes, lastBytes, start, lastLog, now, done)
+		rate := trace.ProgressRate(writtenBytes, lastBytes, start, lastLog, at, done)
 		trace.Info(fmt.Sprintf("nbd: copy progress (%s)  %.2f%% (%d/%d bytes) %s", srcExport, percent, writtenBytes, totalBytes, rate))
 		// Together, always: trace.ProgressRate's doc says what a half-advanced pair
 		// does to every line after it.
-		lastLog, lastBytes = now, writtenBytes
+		lastLog, lastBytes = at, writtenBytes
 	}
 
 	// copyErr carries an abort reason out of the loop below instead of
@@ -894,7 +906,10 @@ copyLoop:
 			slots[i].buf.Free()
 			slots[i].state = slotFree
 			writtenBytes += slots[i].length
-			logProgress()
+			// Periodic only. The completion line is emitted after the flush,
+			// from the instant "nbd copy complete" measures to -- see
+			// logProgress' own comment.
+			logProgress(time.Now(), false)
 		}
 	}
 
@@ -993,7 +1008,14 @@ copyLoop:
 		sort.Slice(digests, func(i, j int) bool { return digests[i].Offset < digests[j].Offset })
 	}
 
-	elapsed := time.Since(start)
+	// ONE INSTANT for both completion lines. The progress line and this one are
+	// the same measurement of the same copy, so they are taken from the same
+	// time.Time rather than from two time.Now() calls a flush apart -- which is
+	// what had them printing averages that disagreed.
+	end := time.Now()
+	logProgress(end, true)
+
+	elapsed := end.Sub(start)
 	avgMibPerSec := 0.0
 	if elapsed.Seconds() > 0 {
 		avgMibPerSec = (float64(writtenBytes) / (1024.0 * 1024.0)) / elapsed.Seconds()
@@ -1402,19 +1424,21 @@ func HashRangesTCP(ctx context.Context, host string, port int, export string, pl
 	lastLog := start
 	// Moves with lastLog; see trace.ProgressRate.
 	var lastBytes uint64
-	logProgress := func() {
-		now := time.Now()
-		done := hashedBytes == totalBytes
-		if !dueForProgressLog(lastLog, now, done) {
+	// at and done come from the caller, so the completion line and the "nbd
+	// digest complete" line below are one measurement rather than two taken
+	// moments apart -- see CopyExtentsTCP's logProgress for what two of them
+	// did to a real log.
+	logProgress := func(at time.Time, done bool) {
+		if !dueForProgressLog(lastLog, at, done) {
 			return
 		}
 		percent := 100.0
 		if totalBytes > 0 {
 			percent = (float64(hashedBytes) / float64(totalBytes)) * 100.0
 		}
-		rate := trace.ProgressRate(hashedBytes, lastBytes, start, lastLog, now, done)
+		rate := trace.ProgressRate(hashedBytes, lastBytes, start, lastLog, at, done)
 		trace.Info(fmt.Sprintf("nbd: digest progress (%s)  %.2f%% (%d/%d bytes) %s", export, percent, hashedBytes, totalBytes, rate))
-		lastLog, lastBytes = now, hashedBytes
+		lastLog, lastBytes = at, hashedBytes
 	}
 
 	// Same reason compareTCP and CopyExtentsTCP carry their abort reason out
@@ -1511,7 +1535,9 @@ digestLoop:
 			hashedBytes += slots[i].length
 			slots[i].buf.Free()
 			slots[i].state = slotFree
-			logProgress()
+			// Periodic only; the completion line is emitted once below, from
+			// the instant "nbd digest complete" measures to.
+			logProgress(time.Now(), false)
 		}
 	}
 
@@ -1564,7 +1590,12 @@ digestLoop:
 
 	// No sort: every completion wrote to its own plan index, so digests is
 	// already in plan order by construction.
-	elapsed := time.Since(start)
+	//
+	// One instant for both completion lines, as in CopyExtentsTCP.
+	end := time.Now()
+	logProgress(end, true)
+
+	elapsed := end.Sub(start)
 	mibPerSec := 0.0
 	if elapsed.Seconds() > 0 {
 		mibPerSec = (float64(hashedBytes) / (1024.0 * 1024.0)) / elapsed.Seconds()
@@ -1722,16 +1753,21 @@ func compareTCP(ctx context.Context, aHost string, aPort int, aExport string, bH
 	// move together is the shape where one of them eventually does not: miss it
 	// in the collectMismatches branch and every later line on a
 	// mismatch-collecting run silently covers two intervals.
-	logCompareProgress := func(done bool) {
-		now := time.Now()
-		if !dueForProgressLog(lastLog, now, done) {
+	// at from the caller, like the other two reporters, so the completion line
+	// and "nbd compare complete" are taken from one instant. That line quotes no
+	// rate of its own, so nothing here disagreed with anything -- but a percent
+	// and an elapsed measured a moment apart describe slightly different passes,
+	// and three reporters that work the same way are one thing to understand
+	// rather than three.
+	logCompareProgress := func(at time.Time, done bool) {
+		if !dueForProgressLog(lastLog, at, done) {
 			return
 		}
 		percent := 100.0
 		if size > 0 {
 			percent = (float64(comparedBytes) / float64(size)) * 100.0
 		}
-		rate := trace.ProgressRate(comparedBytes, lastBytes, start, lastLog, now, done)
+		rate := trace.ProgressRate(comparedBytes, lastBytes, start, lastLog, at, done)
 		if collectMismatches {
 			trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %s, %d mismatching range(s) so far",
 				aExport, percent, comparedBytes, size, rate, len(mismatches)))
@@ -1739,7 +1775,7 @@ func compareTCP(ctx context.Context, aHost string, aPort int, aExport string, bH
 			trace.Info(fmt.Sprintf("nbd: compare progress (%s)  %.2f%% (%d/%d bytes) %s",
 				aExport, percent, comparedBytes, size, rate))
 		}
-		lastLog, lastBytes = now, comparedBytes
+		lastLog, lastBytes = at, comparedBytes
 	}
 
 compareLoop:
@@ -1920,7 +1956,9 @@ compareLoop:
 				}
 				mismatches = append(mismatches, subRanges...)
 			}
-			logCompareProgress(comparedBytes == size)
+			// Periodic only; the completion line is emitted once below, from
+			// the instant "nbd compare complete" measures to.
+			logCompareProgress(time.Now(), false)
 		}
 	}
 
@@ -2010,8 +2048,12 @@ compareLoop:
 	// skipped, and reporting the image size here made the line read as an
 	// impossible throughput (10 GiB in 14ms). image_bytes keeps the logical
 	// size visible so the ratio between the two is the skip's payoff.
+	//
+	// One instant for both completion lines, as in CopyExtentsTCP.
+	end := time.Now()
+	logCompareProgress(end, true)
 	trace.Info("nbd compare complete", "device", aExport, "bytes", size-skippedBytes, "image_bytes", size,
-		"mismatches", len(mismatches), "elapsed", time.Since(start).Round(time.Millisecond).String())
+		"mismatches", len(mismatches), "elapsed", end.Sub(start).Round(time.Millisecond).String())
 	return mismatches, nil
 }
 

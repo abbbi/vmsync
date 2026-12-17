@@ -156,6 +156,93 @@ func TestEveryProgressRateCallPassesTheByteMark(t *testing.T) {
 	}
 }
 
+// TestEveryCompletionLineSharesOneInstantWithItsStructuredSibling pins the fix
+// for two lines that disagreed in a real log:
+//
+//	nbd: copy progress (vda)  100.00% (9909501952/9909501952 bytes) 201.65 MiB/s average
+//	nbd copy complete written_bytes=9909501952 device=vda elapsed=47.268s avg_mib_per_sec=199.93
+//
+// Same copy, same start, 1.7 MiB/s apart -- because the progress line was
+// triggered from inside the copy loop by writtenBytes == totalBytes, which fires
+// when the last chunk is credited, while the line under it measured to after the
+// drain and dst.Flush. The gap was the flush: the call that makes the data
+// durable on the target, which is the part a DR tool most wants counted.
+//
+// The fix is one time.Time per pass, so both lines describe the same instant.
+// Neither half of it is reachable by a unit test -- these reporters are closures
+// over functions that need live *nbd.Libnbd handles -- so both are pinned here.
+func TestEveryCompletionLineSharesOneInstantWithItsStructuredSibling(t *testing.T) {
+	file := progressWiringFile(t)
+
+	// Each reporter is called twice: periodically with done=false from its loop,
+	// and once with done=true after the work is finished. A loop that still
+	// passed its own completion condition would put the line back before the
+	// flush.
+	periodic, completion := 0, 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		id, ok := call.Fun.(*ast.Ident)
+		if !ok || (id.Name != "logProgress" && id.Name != "logCompareProgress") {
+			return true
+		}
+		if len(call.Args) != 2 {
+			t.Errorf("%s called with %d arguments, want 2 (the instant and done)", id.Name, len(call.Args))
+			return true
+		}
+		arg, ok := call.Args[1].(*ast.Ident)
+		if !ok {
+			t.Errorf("%s's done argument is %s, not a plain true/false, so which line reports "+
+				"the average is no longer decidable by reading this file", id.Name, exprName(call.Args[1]))
+			return true
+		}
+		switch arg.Name {
+		case "false":
+			periodic++
+		case "true":
+			completion++
+			// From a captured instant, never a fresh one: a time.Now() here
+			// and another in the structured line below it is exactly the pair
+			// that drifted.
+			if at, ok := call.Args[0].(*ast.Ident); !ok || at.Name != "end" {
+				t.Errorf("%s's completion call takes its instant from %s, not the captured end: "+
+					"the structured line beside it derives from end, and two instants is what this fixed",
+					id.Name, exprName(call.Args[0]))
+			}
+		default:
+			t.Errorf("%s's done argument is %s", id.Name, arg.Name)
+		}
+		return true
+	})
+	if periodic != 3 || completion != 3 {
+		t.Errorf("found %d periodic and %d completion calls, want 3 and 3 (copy, digest, compare)", periodic, completion)
+	}
+
+	// And nothing re-reads the clock to describe a pass that has already ended.
+	// Every structured completion line derives its elapsed from end.Sub(start);
+	// a time.Since(start) beside one of them is a second instant by definition.
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "Since" {
+			return true
+		}
+		if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "time" {
+			return true
+		}
+		if id, ok := call.Args[0].(*ast.Ident); ok && id.Name == "start" {
+			t.Error("time.Since(start) takes a fresh instant for a pass that has already ended; " +
+				"the completion lines derive from the captured end so that they agree with each other")
+		}
+		return true
+	})
+}
+
 // exprName renders an argument for an error message without pulling in a
 // printer: an identifier by name, anything else by its node type.
 func exprName(e ast.Expr) string {
