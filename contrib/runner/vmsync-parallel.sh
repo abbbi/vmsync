@@ -4,10 +4,10 @@
 # Written in 2026 by Orsiris de Jong <ozy@netpower.fr> for vmsync by Michael Ablassmeier <abi@grinser.de>
 
 
-#SCRIPT_BUILD=2026101201
+#SCRIPT_BUILD=2026121701
 LOG_FILE=/var/log/vmsync_parallel
 TARGET_VM_PATH=/vm_data
-VMSYNC=/usr/local/bin/vmsync
+VMSYNC=/usr/bin/vmsync
 
 COMMAND_TO_LIST_VMS="virsh list --all --name"
 IGNORE_VM_LIST=("someVMname" "othervm.local")
@@ -40,7 +40,7 @@ LOCK_FILE="/run/vmsync-parallel.lock"
 PID_FILE="/run/vmsync-parallel.pid"
 SCRIPT_PID=$$
 
-# Transfer options (need /usr/local/bin/vmsync-bridge-helper on target)
+# Transfer options (need /usr/bin/vmsync-bridge-helper on target)
 # Compress algo zstd or s2
 COMPRESS_ALGO=s2
 # Compress level 0-19 for zstd and default,better,best for s2. Nothing means disabled
@@ -48,13 +48,19 @@ COMPRESS_LEVEL=better
 NETBUFFER=128k,1G
 
 # Optional bandwidth limit on replication interface (in bps, 0 means no limit)
-REPLICATION_INTERFACE=wg_replica0
-MAX_BANDWIDTH=850M
+#REPLICATION_INTERFACE=wg_replica0
+#MAX_BANDWIDTH=850M
 
 # Reinitialize failed sync options (0 means no reinit after n failures)
 # This is a dangerous option since it would overwrite target after 5 failures
 # You'd lose all modifications on target. Only enable if you know exactly what you're doing
 REINIT_AFTER_FAILURES=0
+
+# Reclaim leftovers and replaced disk retention settings
+RECLAIM_LEFTOVERS_AFTER="48h"
+# Comment to disable replaced disk retention
+# REPLACED_DISK_ACTION="delete"
+
 
 # Optional prometheus metrics
 PROMETHEUS_TEXTFILE_PATH=/var/lib/node_exporter/textfile_collector
@@ -73,6 +79,7 @@ SLEEP_TIME=.5
 KEEP_LOGGING=1800
 DEBUG=false
 
+PROCESS_STATE_CMD='ps -p$pid -o state= 2> /dev/null'
 
 usage() {
         echo "Usage: $0 [--vm=NAME] [--reinit] [--verify] [--usage]"
@@ -222,6 +229,12 @@ replicate() {
         if [ "${VERIFY}" == true ]; then
                 opts="${opts} -verify=fast"
         fi
+        if [ "${RECLAIM_LEFTOVERS_AFTER}" != "" ]; then
+                opts="${opts} -reclaim-leftovers-after ${RECLAIM_LEFTOVERS_AFTER}"
+        fi
+        if [ "${REPLACED_DISK_ACTION}" != "" ]; then
+                opts="${opts} -replaced-disk-action=${REPLACED_DISK_ACTION}"
+        fi
 
         # Each vmsync runs in its own session, so a hangup on the terminal
         # this script was started from cannot reach it.
@@ -337,7 +350,13 @@ replicate() {
                 log "$(date): Preparing replication ${vm} to ${target_disk_path} from ports ${source_base_port_start}-${source_base_port_end} to ports ${destination_base_port_start}-${destination_base_port_end}"
                 vmsync_cmd="${setsid_prefix}\"${VMSYNC}\" -source-domain \"${vm}\" -source-uri qemu:///system -target-uri \"qemu+ssh://${DESTINATION_HOST}/system\" -ssh-key \"${DESTINATION_SSH_KEY}\" ${tgt_path} -source-nbd-port ${source_base_port_start} -target-nbd-port ${destination_base_port_start} -start ${opts} ${prom} >> \"${LOG_FILE}_${vm}.log\" 2>&1"
                 if [ -z "${cmd_list}" ]; then
-                        vm_list="${vm_list}"
+                        # The first item seeds both lists. This read "${vm_list}"
+                        # -- an assignment to itself, so the first VM never
+                        # reached the list and every later one carried a leading
+                        # empty field. Nothing consumed vm_list at the time, so
+                        # nothing showed it; exectasks names the descriptions in
+                        # its pid logs now, which is what the list was for.
+                        vm_list="${vm}"
                         cmd_list="${vmsync_cmd}"
                 else
                         vm_list="${vm_list};${vm}"
@@ -352,15 +371,19 @@ replicate() {
 
         # Actual replication.
         #
-        # The trailing '"" "" "" "0;75"' fills positional arguments 15-17 (unused
-        # here) so that argument 18, validExitCodes, can be set. 75 is vmsync's
-        # EX_TEMPFAIL: it stood down without touching anything because another
-        # vmsync already held that domain's lock. This script's own lock (see
-        # the top of the file) exists to make that overlap benign, so it must
-        # not be treated as an error -- without this, every legitimate overlap
-        # is logged as a failure and can reach SendAlert.
+        # The '"" "" ""' fills positional arguments 15-17 (unused here) so that
+        # argument 18, validExitCodes, can be set. 75 is vmsync's EX_TEMPFAIL:
+        # it stood down without touching anything because another vmsync
+        # already held that domain's lock. This script's own lock (see the top
+        # of the file) exists to make that overlap benign, so it must not be
+        # treated as an error -- without this, every legitimate overlap is
+        # logged as a failure and can reach SendAlert.
+        #
+        # Argument 19 is vm_list, built beside cmd_list above and in the same
+        # order, so each pid in the logs below is named with the VM it is
+        # replicating rather than left as a bare number.
 
-        exectasks "${cmd_list}" "${PROGRAM}" false "${SOFT_TIMEOUT_PER_VM}" "${HARD_TIMEOUT_PER_VM}" "${SOFT_TIMEOUT}" "${HARD_TIMEOUT}" false .5 "${KEEP_LOGGING}" true "" "" "${REPLICATION_CONCURRENCY}" "" "" "" "0;75"
+        exectasks "${cmd_list}" "${PROGRAM}" false "${SOFT_TIMEOUT_PER_VM}" "${HARD_TIMEOUT_PER_VM}" "${SOFT_TIMEOUT}" "${HARD_TIMEOUT}" false .5 "${KEEP_LOGGING}" true "" "" "${REPLICATION_CONCURRENCY}" "" "" "" "0;75" "${vm_list}"
         result=$?
         if [ $result -ne 0 ]; then
                 log "$(date): Global replication state failed" "ERROR"
@@ -387,6 +410,44 @@ spinner() {
 # usage: joinString separaratorChar Array
 joinString() {
         local IFS="$1"; shift; echo "$*";
+}
+
+# describePids separatorChar pid... -> "pid(description)" for every pid a
+# description is known for, and a bare "pid" for the rest.
+#
+# usage: describePids , "${pidsArray[@]}"
+#
+# WHY IT EXISTS. A pid on its own is useless in a log that covers a dozen
+# parallel replications: the operator reading "pids [21344,21350,21361]" at
+# 03:00 has to go to /proc, which by then is gone, or match against the
+# per-VM log filenames by hand. The whole command is already logged once at
+# launch and is 400 characters of flags.
+#
+# READS descriptionsArrayPid, which is local to exectasks and so visible here
+# only while exectasks is on the stack -- bash scoping is dynamic. Stated
+# because it is the one function in this file that depends on that; joinString
+# beside it is pure. It is a function rather than six copies of the loop
+# because the running-pid list is logged from six places, and they drifted
+# apart in formatting before this existed.
+# describePid pid -> the same rendering for one pid, where a separator would
+# never be used and passing one reads as a mistake.
+describePid() {
+        describePids "" "${1}"
+}
+
+describePids() {
+        local sep="${1}"
+        shift
+        local out="" pid description
+        for pid in "$@"; do
+                description="${descriptionsArrayPid[$pid]:-}"
+                if [ -n "$description" ]; then
+                        out="${out}${out:+$sep}${pid}(${description})"
+                else
+                        out="${out}${out:+$sep}${pid}"
+                fi
+        done
+        printf '%s' "$out"
 }
 
 IsInteger() {
@@ -515,6 +576,22 @@ exectasks() {
         local auxInput="${15}"                          # Contains list of commands separated by semicolons or filepath for list of commands. Exit code of those commands decide whether main commands will be executed or not
         local validExitCodes="${18:-0}"                 # Semi colon separated list of valid main command exit codes which will not trigger errors
 
+        # LOCAL ADDITION to the ofunctions original, appended at 19 so the
+        # upstream argument numbers above keep their meaning and the two unused
+        # slots (16, 17) stay free for whatever upstream puts there.
+        #
+        # One description per item of mainInput, in the same order, separated
+        # the same way -- so a caller that already builds mainInput by
+        # appending has the list for free. Omitting it logs bare pids exactly
+        # as before, which is what every other caller gets.
+        #
+        # Same constraint as mainInput, for the same reason: a description
+        # containing a semicolon splits into two. Unescaped rather than
+        # quoted-and-parsed because mainInput has carried that limitation since
+        # ofunctions, and one escaping scheme for commands and another for
+        # labels is worse than the limit.
+        local descriptionList="${19:-}"                 # Semi colon separated list of descriptions, one per mainInput item, named in the pid logs
+
         local i
 
         # Expand validExitCodes into array
@@ -526,8 +603,11 @@ exectasks() {
         local commandsConditionArray=() # Array containing conditional commands
         local currentCommand            # Variable containing currently processed command
         local currentCommandCondition   # Variable containing currently processed conditional command
+        local currentDescription        # Variable containing the description of the currently processed command
         local commandsArrayPid=()       # Array containing commands indexed by pids
         local commandsArrayOutput=()    # Array containing command results indexed by pids
+        local descriptionsArray=()      # Array containing descriptions, parallel to commandsArray (or to pidsArray in WaitForTaskCompletion mode)
+        local descriptionsArrayPid=()   # Array containing descriptions indexed by pids, read by describePids
         local temp
 
         # Common variables
@@ -566,10 +646,24 @@ exectasks() {
                 functionMode=WaitForTaskCompletion
         fi
 
+        # Split once, here, whatever the mode: in ParallelExec the index into
+        # this is the same counter that picks the command, and in
+        # WaitForTaskCompletion the pids are known already so the mapping can
+        # be made immediately below.
+        if [ "$descriptionList" != "" ]; then
+                IFS=';' read -r -a descriptionsArray <<< "$descriptionList"
+        fi
+
         if [ $readFromFile == false ]; then
                 if [ $functionMode == "WaitForTaskCompletion" ]; then
                         IFS=';' read -r -a pidsArray <<< "$mainInput"
                         mainItemCount="${#pidsArray[@]}"
+                        # Nothing is launched in this mode, so the launch site
+                        # below never runs and this is the only chance to pair
+                        # a description with a pid.
+                        for ((i = 0; i < ${#pidsArray[@]}; i++)); do
+                                descriptionsArrayPid[${pidsArray[$i]}]="${descriptionsArray[$i]:-}"
+                        done
                 else
                         IFS=';' read -r -a commandsArray <<< "$mainInput"
                         mainItemCount="${#commandsArray[@]}"
@@ -612,15 +706,15 @@ exectasks() {
                         # This log solely exists for readability purposes before having next set of logs
                         if [ ${#pidsArray[@]} -eq $numberOfProcesses ] && [ $log_ttime -eq 0 ]; then
                                 log_ttime=$exec_time
-                                log "There are $((mainItemCount-counter)) / $mainItemCount tasks in the queue. Currently, ${#pidsArray[@]} tasks running with pids [$(joinString , ${pidsArray[@]})]." "NOTICE"
+                                log "There are $((mainItemCount-counter)) / $mainItemCount tasks in the queue. Currently, ${#pidsArray[@]} tasks running with pids [$(describePids , "${pidsArray[@]}")]." "NOTICE"
                         fi
                         if [ $(((exec_time + 1) % keepLogging)) -eq 0 ]; then
                                 if [ $log_ttime -ne $exec_time ]; then # Fix when sleep time lower than 1 second
                                         log_ttime=$exec_time
                                         if [ $functionMode == "WaitForTaskCompletion" ]; then
-                                                log "Current tasks ID=$id still running with pids [$(joinString , ${pidsArray[@]})]." "NOTICE"
+                                                log "Current tasks ID=$id still running with pids [$(describePids , "${pidsArray[@]}")]." "NOTICE"
                                         elif [ $functionMode == "ParallelExec" ]; then
-                                                log "There are $((mainItemCount-counter)) / $mainItemCount tasks in the queue. Currently, ${#pidsArray[@]} tasks running with pids [$(joinString , ${pidsArray[@]})]." "NOTICE"
+                                                log "There are $((mainItemCount-counter)) / $mainItemCount tasks in the queue. Currently, ${#pidsArray[@]} tasks running with pids [$(describePids , "${pidsArray[@]}")]." "NOTICE"
                                         fi
                                 fi
                         fi
@@ -628,7 +722,7 @@ exectasks() {
 
                 if [ $exec_time -gt $softMaxTime ]; then
                         if [ "$softAlert" != true ] && [ $softMaxTime -ne 0 ] && [ $noTimeErrorLog != true ]; then
-                                log "Max soft execution time [$softMaxTime] exceeded for task [$id] with pids [$(joinString , ${pidsArray[@]})]." "WARN"
+                                log "Max soft execution time [$softMaxTime] exceeded for task [$id] with pids [$(describePids , "${pidsArray[@]}")]." "WARN"
                                 softAlert=true
                                 SendAlert true
                         fi
@@ -636,7 +730,7 @@ exectasks() {
 
                 if [ $exec_time -gt $hardMaxTime ] && [ $hardMaxTime -ne 0 ]; then
                         if [ $noTimeErrorLog != true ]; then
-                                log "Max hard execution time [$hardMaxTime] exceeded for task [$id] with pids [$(joinString , ${pidsArray[@]})]. Stopping task execution." "ERROR"
+                                log "Max hard execution time [$hardMaxTime] exceeded for task [$id] with pids [$(describePids , "${pidsArray[@]}")]. Stopping task execution." "ERROR"
                         fi
                         for pid in "${pidsArray[@]}"; do
                                 KillChilds $pid true
@@ -664,9 +758,9 @@ exectasks() {
         function _ExecTasksPidsCheck {
                 newPidsArray=()
 
-                if [ "$currentRunningPids" != "$(joinString " " ${pidsArray[@]})" ]; then
-                        log "ExecTask running for pids [$(joinString " " ${pidsArray[@]})]." "DEBUG"
-                        currentRunningPids="$(joinString " " ${pidsArray[@]})"
+                if [ "$currentRunningPids" != "$(describePids " " "${pidsArray[@]}")" ]; then
+                        log "ExecTask running for pids [$(describePids " " "${pidsArray[@]}")]." "DEBUG"
+                        currentRunningPids="$(describePids " " "${pidsArray[@]}")"
                 fi
 
                 for pid in "${pidsArray[@]}"; do
@@ -680,9 +774,9 @@ exectasks() {
                                                 pidsTimeArray[$pid]=$((SECONDS - seconds_begin))
                                                 if [ ${pidsTimeArray[$pid]} -gt $softPerProcessTime ]; then
                                                         if [ "$softAlert" != true ] && [ $softPerProcessTime -ne 0 ] && [ $noTimeErrorLog != true ]; then
-                                                                log "Max soft execution time [$softPerProcessTime] exceeded for pid [$pid]." "WARN"
-                                                                if [ "${commandsArrayPid[$pid]}]" != "" ]; then
-                                                                        log "Command was [${commandsArrayPid[$pid]}]]." "WARN"
+                                                                log "Max soft execution time [$softPerProcessTime] exceeded for pid [$(describePid "$pid")]." "WARN"
+                                                                if [ "${commandsArrayPid[$pid]}" != "" ]; then
+                                                                        log "Command was [${commandsArrayPid[$pid]}]." "WARN"
                                                                 fi
                                                                 softAlert=true
                                                                 SendAlert true
@@ -692,9 +786,9 @@ exectasks() {
 
                                                 if [ ${pidsTimeArray[$pid]} -gt $hardPerProcessTime ] && [ $hardPerProcessTime -ne 0 ]; then
                                                         if [ $noTimeErrorLog != true ] && [ $noErrorLogsAtAll != true ]; then
-                                                                log "Max hard execution time [$hardPerProcessTime] exceeded for pid [$pid]. Stopping command execution." "ERROR"
-                                                                if [ "${commandsArrayPid[$pid]}]" != "" ]; then
-                                                                        log "Command was [${commandsArrayPid[$pid]}]]." "WARN"
+                                                                log "Max hard execution time [$hardPerProcessTime] exceeded for pid [$(describePid "$pid")]. Stopping command execution." "ERROR"
+                                                                if [ "${commandsArrayPid[$pid]}" != "" ]; then
+                                                                        log "Command was [${commandsArrayPid[$pid]}]." "WARN"
                                                                 fi
                                                         fi
                                                         KillChilds $pid true
@@ -721,7 +815,7 @@ exectasks() {
                                         # Check for valid exit codes
                                         if [ $(ArrayContains $retval "${validExitCodes[@]}") -eq 0 ]; then
                                                 if [ "$noErrorLogsAtAll" != true ]; then
-                                                        log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$pid] with exitcode [$retval]." "ERROR"
+                                                        log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$(describePid "$pid")] with exitcode [$retval]." "ERROR"
                                                         if [ "$functionMode" == "ParallelExec" ]; then
                                                                 log "Command was [${commandsArrayPid[$pid]}]." "ERROR"
                                                         fi
@@ -738,11 +832,11 @@ exectasks() {
                                                 fi
                                         elif [ "$_DEBUG" == true ]; then
                                                 if [ -f "${commandsArrayOutput[$pid]}" ]; then
-                                                        log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$pid] with exitcode [$retval]." "DEBUG"
+                                                        log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$(describePid "$pid")] with exitcode [$retval]." "DEBUG"
                                                         log "Truncated output:\n$(head -c16384 "${commandsArrayOutput[$pid]}")" "DEBUG"
                                                 fi
                                         else
-                                                log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$pid] with exitcode [$retval]." "DEBUG"
+                                                log "${FUNCNAME[0]} called by [$id] finished monitoring pid [$(describePid "$pid")] with exitcode [$retval]." "DEBUG"
                                         fi
                                 fi
                         fi
@@ -787,12 +881,21 @@ exectasks() {
                                         fi
                                 fi
 
-                                log "Running command [$currentCommand]." "INFO"
+                                currentDescription="${descriptionsArray[$counter]:-}"
+                                if [ -n "$currentDescription" ]; then
+                                        log "Running command for [$currentDescription]: [$currentCommand]." "INFO"
+                                else
+                                        log "Running command [$currentCommand]." "INFO"
+                                fi
                                 randomOutputName=$(date '+%Y%m%dT%H%M%S').$(PoorMansRandomGenerator 5)
                                 eval "$currentCommand" >> "$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$id.$randomOutputName.$SCRIPT_PID.$TSTAMP" 2>&1 &
                                 pid=$!
                                 pidsArray+=($pid)
                                 commandsArrayPid[$pid]="$currentCommand"
+                                # Indexed by pid, beside the command, because
+                                # every later log line has the pid and nothing
+                                # else to go on.
+                                descriptionsArrayPid[$pid]="$currentDescription"
                                 commandsArrayOutput[$pid]="$RUN_DIR/$PROGRAM.${FUNCNAME[0]}.$id.$randomOutputName.$SCRIPT_PID.$TSTAMP"
                                 # Initialize pid execution time array
                                 pidsTimeArray[$pid]=0
@@ -816,18 +919,42 @@ exectasks() {
         fi
 }
 
+# Initialisation, deliberately left at file scope beside SCRIPT_PID and the
+# configuration above: sourcing this file should leave a usable environment,
+# and neither of these does anything but record a number.
 START=$SECONDS
 TSTAMP=$(date '+%Y%m%dT%H%M%S').$(PoorMansRandomGenerator 5)
-parse_args "$@"
-acquire_lock
-# Set bandwidth on replication interface if tcset is installed
-if [ -n "${MAX_BANDWIDTH}" ]; then
-        if [ -x /usr/local/bin/tcset ]; then
-                log "Setting bandwidth on interface ${REPLICATION_INTERFACE} to ${MAX_BANDWIDTH}bps"
-                /usr/local/bin/tcset "${REPLICATION_INTERFACE}" --rate ${MAX_BANDWIDTH}bps --overwrite
-        else
-                log "Cannot set bandwidth on interface ${REPLICATION_INTERFACE} since /usr/local/bin/tcset is not found" "ERROR"
+
+# Everything that ACTS lives in main, and main runs only when this file is
+# executed. Sourced, the file defines and initialises and does nothing else.
+#
+# That is what contrib/runner/selftest.sh needs, and it needs it because a
+# launcher cannot be run to test it -- running it replicates. The harness used
+# to cut the functions out with `sed -n '/^name() {/,/^}/p'` and reassemble
+# them beside hand-written globals, which tests a file this repo does not ship:
+# the reconstruction silently diverged the first time a global was added here
+# and not there, and the slicing only ever found the right closing brace
+# because exectasks' nested functions happen to be indented.
+main() {
+        parse_args "$@"
+        acquire_lock
+        # Set bandwidth on replication interface if tcset is installed
+        if [ -n "${MAX_BANDWIDTH}" ]; then
+                if [ -x /usr/local/bin/tcset ]; then
+                        log "Setting bandwidth on interface ${REPLICATION_INTERFACE} to ${MAX_BANDWIDTH}bps"
+                        /usr/local/bin/tcset "${REPLICATION_INTERFACE}" --rate ${MAX_BANDWIDTH}bps --overwrite
+                else
+                        log "Cannot set bandwidth on interface ${REPLICATION_INTERFACE} since /usr/local/bin/tcset is not found" "ERROR"
+                fi
         fi
+        replicate
+        log "Run took $(($SECONDS-$START)) seconds" "INFO"
+}
+
+# BASH_SOURCE[0] is always this file; $0 is this file when executed and the
+# sourcing shell's name when sourced. Comparing them is what tells the two
+# apart, and selftest.sh refuses to source a script that has no such guard
+# rather than risk starting a replication to test one.
+if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
+        main "$@"
 fi
-replicate
-log "Run took $(($SECONDS-$START)) seconds" "INFO"
