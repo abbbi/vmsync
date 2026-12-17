@@ -243,7 +243,8 @@ func runOperation(ctx context.Context, cfg agentConfig, uiCfg UIConfig, op Opera
 
 	// Exit 75 (EX_TEMPFAIL) is vmsync saying it stood down without touching
 	// anything, because another vmsync holds the lock for this domain --
-	// almost always a scheduled sync for the same pair.
+	// almost always a scheduled sync for the same pair -- or because another
+	// tool runs a job on the source.
 	//
 	// Not a result: recording one would burn this operation's id permanently,
 	// and the reason it could not run clears up by itself when that sync
@@ -258,7 +259,7 @@ func runOperation(ctx context.Context, cfg agentConfig, uiCfg UIConfig, op Opera
 	// its own expiry SHOULD stop rather than fire whenever the sync happens
 	// to finish -- the same reasoning the deadline exists for.
 	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.ExitBusy {
-		trace.Info("deferring an operation: another vmsync is working on this domain, nothing was changed",
+		trace.Info("deferring an operation: another vmsync is working on this domain, or another tool runs a job on it, and nothing was changed",
 			"id", op.ID, "kind", op.Kind, "vm", op.VM)
 		if err := ledger.Abandon(op.ID); err != nil {
 			// The record stays `running`, so this operation is now stuck:

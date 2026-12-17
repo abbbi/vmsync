@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -506,15 +505,15 @@ func newLocalDomainRecorder(cfg syncConfig, mgr *libvirtsync.Manager, uri, domai
 
 // journalResult maps a verb's error to what the outcome record says happened.
 //
-// Standing down on a held lock is NOT a failure, and recording it as one would
-// make every scheduled overlap read as a broken replica in the history -- the
-// same distinction main() already draws when it exits with util.ExitBusy
-// instead of 1.
+// Standing down is NOT a failure, and recording it as one would make every
+// scheduled overlap read as a broken replica in the history -- the same
+// distinction main() already draws when it exits with util.ExitBusy instead
+// of 1.
 func journalResult(err error) (result string, exit int) {
 	switch {
 	case err == nil:
 		return actionlog.ResultOK, 0
-	case errors.Is(err, util.ErrLockHeld):
+	case stoodDown(err):
 		return actionlog.ResultBusy, util.ExitBusy
 	default:
 		return actionlog.ResultFailed, 1

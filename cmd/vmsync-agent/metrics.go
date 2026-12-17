@@ -429,8 +429,8 @@ func (m *agentMetrics) runFinished(ok bool) {
 	m.runsFail.Add(1)
 }
 
-// runBusy counts a launch that stood down on lock contention without doing
-// anything (util.ExitBusy).
+// runBusy counts a launch that stood down without doing anything, on lock
+// contention or on another tool's job on the source (util.ExitBusy).
 //
 // Its own result label rather than folding into success or failure, because
 // it answers a question neither of those can: a rising busy count with a flat

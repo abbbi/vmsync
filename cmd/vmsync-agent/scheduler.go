@@ -964,8 +964,9 @@ func (s *Scheduler) runOne(ctx context.Context, cfg *agentConfig, entry Schedule
 	}
 
 	// Exit 75 is vmsync saying it stood down without touching anything,
-	// because another vmsync already holds this domain's lock (util.ExitBusy,
-	// and see its comment for why a sync reports it at all).
+	// because another vmsync already holds this domain's lock or another tool
+	// runs a job on the source (util.ExitBusy, and see its comment for why a
+	// sync reports it at all).
 	//
 	// Neither a success nor a failure, and recording it as either is wrong in
 	// a way that matters. As a success -- which it was, while the engine
@@ -1005,7 +1006,7 @@ func (s *Scheduler) runOne(ctx context.Context, cfg *agentConfig, entry Schedule
 	}
 
 	if code == util.ExitBusy {
-		trace.Info("a scheduled sync stood down: another vmsync is already working on this domain, and nothing was changed",
+		trace.Info("a scheduled sync stood down: another vmsync is working on this domain, or another tool runs a job on it, and nothing was changed",
 			"vm", entry.VM, "target", plan.targetHost)
 		s.metrics.runBusy()
 		s.releaseVerifyOccurrence(entry, plan, verificationRan)

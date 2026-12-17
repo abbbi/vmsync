@@ -161,49 +161,49 @@ func TestBuildPullBackupXML(t *testing.T) {
 	disks := []disk.QcowDisk{{TargetDev: "vda"}, {TargetDev: "vdb"}}
 
 	t.Run("full backup omits incremental element", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("", "", "0.0.0.0", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "", "", "0.0.0.0", 10809, disks)
 		if strings.Contains(xmlStr, "<incremental>") {
 			t.Errorf("full backup should not include an <incremental> element, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("incremental backup includes checkpoint name", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("vmsync-cpt-000001", "", "0.0.0.0", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "vmsync-cpt-000001", "", "0.0.0.0", 10809, disks)
 		if !strings.Contains(xmlStr, "<incremental>vmsync-cpt-000001</incremental>") {
 			t.Errorf("expected <incremental> element with checkpoint name, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("empty bindAddr defaults to 0.0.0.0", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("", "", "", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "", "", "", 10809, disks)
 		if !strings.Contains(xmlStr, `name="0.0.0.0"`) {
 			t.Errorf("expected default bind 0.0.0.0, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("non-positive port defaults to 10809", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("", "", "0.0.0.0", 0, disks)
+		xmlStr := buildPullBackupXML(testMark, "", "", "0.0.0.0", 0, disks)
 		if !strings.Contains(xmlStr, `port="10809"`) {
 			t.Errorf("expected default port 10809, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("multiple disks each get their own disk element", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("", "", "0.0.0.0", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "", "", "0.0.0.0", 10809, disks)
 		if !strings.Contains(xmlStr, `name="vda"`) || !strings.Contains(xmlStr, `name="vdb"`) {
 			t.Errorf("expected both disks present, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("exportBitmap set adds attribute", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("vmsync-cpt-000002", "vmsync-cpt-000001", "0.0.0.0", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "vmsync-cpt-000002", "vmsync-cpt-000001", "0.0.0.0", 10809, disks)
 		if !strings.Contains(xmlStr, `exportbitmap="vmsync-cpt-000001"`) {
 			t.Errorf("expected exportbitmap attribute, got: %s", xmlStr)
 		}
 	})
 
 	t.Run("exportBitmap empty omits attribute", func(t *testing.T) {
-		xmlStr := buildPullBackupXML("", "", "0.0.0.0", 10809, disks)
+		xmlStr := buildPullBackupXML(testMark, "", "", "0.0.0.0", 10809, disks)
 		if strings.Contains(xmlStr, "exportbitmap=") {
 			t.Errorf("did not expect exportbitmap attribute, got: %s", xmlStr)
 		}
@@ -2272,39 +2272,6 @@ func TestSetMetadataFieldsPreservesRichConfiguration(t *testing.T) {
 	if missing := missingXMLElements(xmlStr, out); len(missing) != 0 {
 		t.Errorf("SetMetadataFields() against a feature-rich domain dropped element(s) %v -- the unmarshal/marshal round trip lost real configuration; full output: %s", missing, out)
 	}
-}
-
-// TestDomainJobOperationName is the only part of StopBackup's new
-// job-identity check that's directly testable without a live *libvirt.Domain
-// (StopBackup itself needs a real GetJobStats/GetJobInfo/AbortJob call and
-// stays out of scope for unit tests, same as every other live-libvirt
-// function in this package).
-func TestDomainJobOperationName(t *testing.T) {
-	cases := []struct {
-		op   libvirt.DomainJobOperationType
-		want string
-	}{
-		{libvirt.DOMAIN_JOB_OPERATION_BACKUP, "backup"},
-		{libvirt.DOMAIN_JOB_OPERATION_MIGRATION_OUT, "migration (outgoing)"},
-		{libvirt.DOMAIN_JOB_OPERATION_MIGRATION_IN, "migration (incoming)"},
-		{libvirt.DOMAIN_JOB_OPERATION_SAVE, "save"},
-		{libvirt.DOMAIN_JOB_OPERATION_UNKNOWN, "unknown"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.want, func(t *testing.T) {
-			if got := domainJobOperationName(tc.op); got != tc.want {
-				t.Errorf("domainJobOperationName(%v) = %q, want %q", tc.op, got, tc.want)
-			}
-		})
-	}
-
-	t.Run("an operation constant not in the map falls back to a numeric name instead of panicking or going blank", func(t *testing.T) {
-		unmapped := libvirt.DomainJobOperationType(999)
-		want := "operation type 999"
-		if got := domainJobOperationName(unmapped); got != want {
-			t.Errorf("domainJobOperationName(999) = %q, want %q", got, want)
-		}
-	})
 }
 
 // --- vmsync's metadata element, and what libvirt does to it -----------------

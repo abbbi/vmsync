@@ -1137,8 +1137,9 @@ func dropCheckpointChain(dom *libvirt.Domain, domainName, uri, verb string) erro
 		return fmt.Errorf("determine whether %s is running: %w", domainName, err)
 	}
 	if active {
-		// Running: libvirt has qemu remove each bitmap as it deletes,
-		// which is the proper job and needs nothing from us.
+		// Running: libvirt has qemu remove each bitmap as it deletes. A
+		// checkpoint whose bitmap no longer exists is dropped by its record
+		// alone, which can leave that bitmap on the other disks.
 		return libvirtsync.DeleteAllManagedCheckpoints(dom)
 	}
 	return dropCheckpointsOffline(dom, domainName, uri, verb)

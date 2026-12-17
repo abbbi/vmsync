@@ -1082,7 +1082,7 @@ func ExternalSnapshotCountViaReconnect(sourceURI, domainName string) (int, error
 	return ExternalSnapshotCount(dom)
 }
 
-func StopBackupViaReconnect(sourceURI, domainName string) error {
+func StopBackupViaReconnect(sourceURI, domainName string, mark BackupMark) error {
 	mgr, err := Connect(sourceURI)
 	if err != nil {
 		return fmt.Errorf("reconnect source libvirt: %w", err)
@@ -1093,7 +1093,7 @@ func StopBackupViaReconnect(sourceURI, domainName string) error {
 		return fmt.Errorf("lookup domain %s on reconnect: %w", domainName, err)
 	}
 	defer dom.Free()
-	return StopBackup(dom)
+	return StopBackup(dom, mark)
 }
 
 func DeleteCheckpointViaReconnect(sourceURI, domainName, checkpointName string) error {
@@ -4572,45 +4572,6 @@ func NextCheckpointName(existing []Checkpoint) (name string, parent string, err 
 	return fmt.Sprintf("%s-%s-%0*d", CheckpointPrefix, token, width, n+1), tip.Name, nil
 }
 
-func FailIfBlockJobActive(dom *libvirt.Domain, qcowDisks []disk.QcowDisk) error {
-	for _, disk := range qcowDisks {
-		info, err := dom.GetBlockJobInfo(disk.TargetDev, 0)
-		if err != nil {
-			return fmt.Errorf("check block job on disk %s: %w", disk.TargetDev, err)
-		}
-
-		// With no active job, libvirt typically returns unknown type and zero progress.
-		if info.Type != libvirt.DOMAIN_BLOCK_JOB_TYPE_UNKNOWN || info.Cur > 0 || info.End > 0 {
-			return fmt.Errorf("active block job detected on disk %s (type=%d cur=%d end=%d)", disk.TargetDev, info.Type, info.Cur, info.End)
-		}
-	}
-	return nil
-}
-
-// AbortActiveBlockJobs cancels any running block job (typically a backup job
-// left over from a previous, interrupted sync) on each of qcowDisks. Used by
-// -reinit to clear the state that would otherwise make FailIfBlockJobActive
-// permanently refuse to proceed -- a stuck job is exactly the kind of broken
-// state -reinit is meant to recover from (see the "Bitmap already exists"
-// failure in https://github.com/abbbi/vmsync/issues/9).
-func AbortActiveBlockJobs(dom *libvirt.Domain, qcowDisks []disk.QcowDisk) error {
-	for _, d := range qcowDisks {
-		info, err := dom.GetBlockJobInfo(d.TargetDev, 0)
-		if err != nil {
-			return fmt.Errorf("check block job on disk %s: %w", d.TargetDev, err)
-		}
-		// Same "no active job" signature FailIfBlockJobActive checks for.
-		if info.Type == libvirt.DOMAIN_BLOCK_JOB_TYPE_UNKNOWN && info.Cur == 0 && info.End == 0 {
-			continue
-		}
-		trace.Warning("reinit: aborting active block job", "disk", d.TargetDev, "type", info.Type)
-		if err := dom.BlockJobAbort(d.TargetDev, 0); err != nil {
-			return fmt.Errorf("abort block job on disk %s: %w", d.TargetDev, err)
-		}
-	}
-	return nil
-}
-
 func DeleteCheckpointIfExists(dom *libvirt.Domain, checkpointName string) error {
 	cp, err := dom.CheckpointLookupByName(checkpointName, 0)
 	if err != nil {
@@ -4621,36 +4582,42 @@ func DeleteCheckpointIfExists(dom *libvirt.Domain, checkpointName string) error 
 	}
 	defer cp.Free()
 
-	// NEVER metadata-only. It was tried here and it corrupts the pair.
+	// NEVER metadata-only, and any refusal is left to propagate.
 	//
-	// Deleting a checkpoint has qemu remove its dirty bitmap, which it only
-	// does live -- so on an inactive domain libvirt refuses
-	// with VIR_ERR_OPERATION_UNSUPPORTED, "cannot delete checkpoint for
-	// inactive domain". VIR_DOMAIN_CHECKPOINT_DELETE_METADATA_ONLY gets past
-	// that refusal by dropping libvirt's RECORD of the checkpoint and leaving
-	// the bitmap in the qcow2. The domain then has no checkpoints as far as
-	// libvirt is concerned, `virsh checkpoint-list` shows none, and the next
-	// sync starts its chain again at vmsync-cpt-000001 -- at which point qemu
-	// refuses: "Bitmap already exists: vmsync-cpt-000001". Every subsequent
-	// sync for that pair fails the same way, and nothing in libvirt's view
-	// explains why. Recovery is ClearOrphanBitmap, which gives the record back
-	// and then deletes it properly; or qemu-img bitmap --remove per disk with
-	// the domain shut down, which is all there was before that existed.
+	// Deleting a checkpoint has qemu remove its dirty bitmap. Dropping only
+	// libvirt's RECORD (VIR_DOMAIN_CHECKPOINT_DELETE_METADATA_ONLY) leaves that
+	// bitmap in the qcow2, where `virsh checkpoint-list` cannot see it and
+	// nothing removes it. Most callers here are ordinary sync paths that keep
+	// the rest of the chain, so for them a delete that fails is a chain that is
+	// not what the run believes it is, and the run has to hear about it.
 	//
-	// The rule is: checkpoint metadata may only be dropped without its bitmap
-	// when the IMAGE ITSELF is about to be deleted or replaced, which is what
-	// makes DefineDomain's DOMAIN_UNDEFINE_CHECKPOINTS_METADATA safe --
-	// nothing there survives to carry the orphan. This function has seven
-	// callers, most of them ordinary sync paths against images that stay, so
-	// it cannot make that assumption for any of them.
-	//
-	// The refusal on an inactive domain is therefore left to propagate. The
-	// one caller that legitimately needs to get past it is -invert, and it
-	// uses DeleteAllManagedCheckpointsMetadataOnly below -- which is a
-	// different function precisely so nobody reaches this behaviour without
-	// having read what it costs.
+	// Only a caller discarding the WHOLE chain may drop a record on its own:
+	// DeleteAllManagedCheckpoints as a fallback, and
+	// DeleteAllManagedCheckpointsMetadataOnly for a shut-down domain.
 	if err := cp.Delete(0); err != nil {
 		return fmt.Errorf("delete checkpoint %s: %w", checkpointName, err)
+	}
+	return nil
+}
+
+// deleteCheckpointRecord drops libvirt's record of one checkpoint and leaves
+// any bitmap of that name where it is. A checkpoint that does not exist is a
+// success, as it is for DeleteCheckpointIfExists.
+//
+// For callers discarding the whole chain only: see DeleteCheckpointIfExists for
+// why an ordinary sync must not reach this.
+func deleteCheckpointRecord(dom *libvirt.Domain, checkpointName string) error {
+	cp, err := dom.CheckpointLookupByName(checkpointName, 0)
+	if err != nil {
+		if lvErr, ok := err.(libvirt.Error); ok && lvErr.Code == libvirt.ERR_NO_DOMAIN_CHECKPOINT {
+			return nil
+		}
+		return fmt.Errorf("lookup checkpoint %s for deletion: %w", checkpointName, err)
+	}
+	defer cp.Free()
+
+	if err := cp.Delete(libvirt.DOMAIN_CHECKPOINT_DELETE_METADATA_ONLY); err != nil {
+		return fmt.Errorf("delete checkpoint metadata %s: %w", checkpointName, err)
 	}
 	return nil
 }
@@ -4658,11 +4625,9 @@ func DeleteCheckpointIfExists(dom *libvirt.Domain, checkpointName string) error 
 // DeleteAllManagedCheckpointsMetadataOnly drops libvirt's record of every
 // vmsync checkpoint WITHOUT touching the bitmaps in the images.
 //
-// On its own this corrupts the pair. It leaves each disk carrying a persistent
-// bitmap named after a checkpoint libvirt no longer knows about, so the next
-// sync starts its chain again at vmsync-cpt-000001 and qemu refuses -- "Bitmap
-// already exists" -- for that pair, permanently, with `virsh checkpoint-list`
-// showing nothing that would explain it.
+// On its own this leaks: each disk keeps a persistent bitmap named after a
+// checkpoint libvirt no longer knows about, which nothing will ever use and
+// `virsh checkpoint-list` does not show.
 //
 // It is exported only because an offline domain gives no alternative: deleting
 // a checkpoint properly has qemu remove its bitmap, and only a running
@@ -4680,27 +4645,13 @@ func DeleteAllManagedCheckpointsMetadataOnly(dom *libvirt.Domain) error {
 		return err
 	}
 	for _, name := range checkpointDeletionOrder(existing) {
-		cp, err := dom.CheckpointLookupByName(name, 0)
-		if err != nil {
-			if lvErr, ok := err.(libvirt.Error); ok && lvErr.Code == libvirt.ERR_NO_DOMAIN_CHECKPOINT {
-				continue
-			}
-			return fmt.Errorf("lookup checkpoint %s for deletion: %w", name, err)
-		}
-		err = cp.Delete(libvirt.DOMAIN_CHECKPOINT_DELETE_METADATA_ONLY)
-		cp.Free()
-		if err != nil {
-			return fmt.Errorf("delete checkpoint metadata %s: %w", name, err)
+		if err := deleteCheckpointRecord(dom, name); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// DeleteAllManagedCheckpoints removes every vmsync-managed checkpoint on dom,
-// used by -reinit to recover from a broken checkpoint chain (e.g. the
-// "Bitmap already exists" failure in
-// https://github.com/abbbi/vmsync/issues/9) by discarding it entirely and
-// letting the next sync start over as a fresh full sync.
 // PruneCheckpointsOlderThan deletes every vmsync-managed checkpoint created
 // before baseline, and returns the names it removed.
 //
@@ -4773,19 +4724,57 @@ func PruneCheckpointsOlderThan(dom *libvirt.Domain, baseline string) ([]string, 
 	return deleted, nil
 }
 
+// DeleteAllManagedCheckpoints removes every vmsync-managed checkpoint on a
+// RUNNING domain, so a rebuild can start a new chain. Used by -reinit and
+// -force-clean through dropCheckpointChain.
+//
+// A checkpoint whose bitmap is gone is dropped by its record alone, because
+// libvirt refuses to delete one it cannot find a bitmap for ("bitmap '%s' not
+// found in backing chain of '%s'"). That state is ordinary, not exotic: qemu
+// writes a new bitmap into the qcow2 only when it closes the image, so a source
+// host that loses power comes back with the record and no bitmap. Reverting to
+// an external snapshot, a manual `qemu-img commit` and a replaced disk file
+// reach it too. No incremental can use such a checkpoint, so a rebuild is the
+// only way out of it and must not be stopped by it.
+//
+// A nil return means libvirt lists no vmsync checkpoint any more. It does NOT
+// mean every bitmap is gone: on a multi-disk domain the disks that still had
+// the bitmap keep it. The caller clears those, as run() does with
+// clearOrphanBitmapsOnline right after the drop.
 func DeleteAllManagedCheckpoints(dom *libvirt.Domain) error {
 	existing, err := ListManagedCheckpoints(dom)
 	if err != nil {
 		return err
 	}
-	for _, name := range checkpointDeletionOrder(existing) {
-		// Returned unwrapped: DeleteCheckpointIfExists already names the
-		// checkpoint, and wrapping again produced "delete checkpoint X:
-		// delete checkpoint X: <cause>" in the log -- twice the length for
-		// none of the information.
-		if err := DeleteCheckpointIfExists(dom, name); err != nil {
-			return err
+	return deleteCheckpointsOrRecords(checkpointDeletionOrder(existing),
+		func(name string) error { return DeleteCheckpointIfExists(dom, name) },
+		func(name string) error { return deleteCheckpointRecord(dom, name) })
+}
+
+// deleteCheckpointsOrRecords deletes each named checkpoint, and where that is
+// refused drops its record instead.
+//
+// ANY refusal takes the fallback, not only the missing bitmap. libvirt reports
+// that one as VIR_ERR_INTERNAL_ERROR with prose in the daemon's own locale, so
+// there is nothing reliable to match on -- and nothing to protect by matching:
+// the whole chain is being discarded, and a bitmap left behind by a wrong guess
+// is cleared or reported by the sweep that follows. When libvirt itself is the
+// problem the record cannot be dropped either, and that still stops the rebuild.
+//
+// The deletes arrive as functions so this decision is testable without libvirt.
+func deleteCheckpointsOrRecords(names []string, deleteCheckpoint, deleteRecord func(name string) error) error {
+	for _, name := range names {
+		// Both errors already name the checkpoint, so neither is wrapped with
+		// the name again.
+		err := deleteCheckpoint(name)
+		if err == nil {
+			continue
 		}
+		if recordErr := deleteRecord(name); recordErr != nil {
+			return fmt.Errorf("%w -- and libvirt's record of it could not be dropped on its own either: %v", err, recordErr)
+		}
+		trace.Warning("libvirt could not delete this checkpoint together with its dirty bitmap, so only libvirt's record of it was dropped. The usual cause is that the bitmap no longer exists: the source qemu died before writing it to disk, a snapshot was reverted or committed by hand, or the disk file was replaced. Nothing is lost, because the whole chain is being discarded",
+			"checkpoint", name, "refusal", err)
 	}
 	return nil
 }
@@ -4820,15 +4809,18 @@ func checkpointDeletionOrder(existing []Checkpoint) []string {
 	return order
 }
 
+// StartPullBackupTCP starts the backup job the copy reads the source through.
+// mark names its exports, which is what identifies the job as this run's.
 func StartPullBackupTCP(
 	dom *libvirt.Domain,
+	mark BackupMark,
 	incrementalCheckpoint,
 	exportBitmap,
 	bindAddr string,
 	port int,
 	diskTargets []disk.QcowDisk,
 ) error {
-	backupXML := buildPullBackupXML(incrementalCheckpoint, exportBitmap, bindAddr, port, diskTargets)
+	backupXML := buildPullBackupXML(mark, incrementalCheckpoint, exportBitmap, bindAddr, port, diskTargets)
 	if err := dom.BackupBegin(backupXML, "", 0); err != nil {
 		// Named rather than passed through raw, because the raw form is a
 		// bitmap name and a disk name with no statement of what to do, and
@@ -5028,99 +5020,8 @@ func IsCheckpointInconsistent(err error) bool {
 	return errors.As(err, &lvErr) && lvErr.Code == libvirt.ERR_CHECKPOINT_INCONSISTENT
 }
 
-// domainJobOperationNames maps the subset of libvirt's job-operation
-// constants StopBackup cares about to short, human-readable names for its
-// refusal error/log -- libvirt-go's DomainJobOperationType has no String()
-// of its own.
-var domainJobOperationNames = map[libvirt.DomainJobOperationType]string{
-	libvirt.DOMAIN_JOB_OPERATION_UNKNOWN:         "unknown",
-	libvirt.DOMAIN_JOB_OPERATION_START:           "start",
-	libvirt.DOMAIN_JOB_OPERATION_SAVE:            "save",
-	libvirt.DOMAIN_JOB_OPERATION_RESTORE:         "restore",
-	libvirt.DOMAIN_JOB_OPERATION_MIGRATION_IN:    "migration (incoming)",
-	libvirt.DOMAIN_JOB_OPERATION_MIGRATION_OUT:   "migration (outgoing)",
-	libvirt.DOMAIN_JOB_OPERATION_SNAPSHOT:        "snapshot",
-	libvirt.DOMAIN_JOB_OPERATION_SNAPSHOT_REVERT: "snapshot revert",
-	libvirt.DOMAIN_JOB_OPERATION_DUMP:            "dump",
-	libvirt.DOMAIN_JOB_OPERATION_BACKUP:          "backup",
-	libvirt.DOMAIN_JOB_OPERATION_SNAPSHOT_DELETE: "snapshot delete",
-}
-
-// domainJobOperationName returns op's human-readable name, or a numeric
-// fallback for anything not in domainJobOperationNames -- forward-compatible
-// with a libvirt-go release that adds new operation constants this list
-// hasn't been updated for yet, rather than panicking or printing nothing.
-func domainJobOperationName(op libvirt.DomainJobOperationType) string {
-	if name, ok := domainJobOperationNames[op]; ok {
-		return name
-	}
-	return fmt.Sprintf("operation type %d", int(op))
-}
-
-// StopBackup aborts any pull-backup job in progress on dom, tolerating the
-// case where none is running (already stopped, or never started -- e.g. the
-// retry-via-reconnect path after a primary stop that actually succeeded
-// server-side but timed out client-side). Checks GetJobStats first rather
-// than relying solely on pattern-matching AbortJob's own error text: whether
-// there's currently no job at all is exposed as a stable, structured enum
-// (DomainJobType, verified directly against libvirt-go's own source), not a
-// message string whose exact wording can vary across libvirt versions --
-// which is exactly why the previous version of this function's text match
-// ("no current job") never actually matched libvirt's real message and this
-// short-circuit could never fire.
-//
-// libvirt allows only one asynchronous job (migration, save, dump, backup,
-// ...) on a domain at a time, and AbortJob aborts whatever that current job
-// happens to be -- it has no notion of "vmsync's own" job. Calling it
-// without checking which job is actually running would silently abort
-// someone else's operation the moment one is active on the same domain when
-// this runs: an operator-initiated live migration, save, or dump started
-// after vmsync's own backup job already finished (or on a reconnect retry
-// after the primary connection went stale) would just stop, with AbortJob
-// itself reporting success and nothing here noticing anything went wrong.
-// GetJobStats reports which operation the current job actually is
-// (OperationSet/Operation, populated from libvirt's VIR_DOMAIN_JOB_OPERATION
-// typed parameter on a new enough libvirt/QEMU driver pair) -- when that's
-// known and isn't DOMAIN_JOB_OPERATION_BACKUP, this refuses to touch it at
-// all rather than risk aborting it. An older libvirt that doesn't report
-// VIR_DOMAIN_JOB_OPERATION leaves OperationSet false, in which case this
-// falls back to the previous, coarser behavior (abort whatever's running) --
-// having no operation information at all is not itself evidence that
-// vmsync doesn't own the job, just that this libvirt can't say either way.
-func StopBackup(dom *libvirt.Domain) error {
-	info, err := dom.GetJobStats(0)
-	if err != nil {
-		// GetJobStats can fail against a driver/connection that doesn't
-		// support it; fall back to the plain job-existence check rather
-		// than treating a stats-query failure as license to abort blindly.
-		info, err = dom.GetJobInfo()
-	}
-	if err == nil {
-		if info.Type == libvirt.DOMAIN_JOB_NONE {
-			return nil
-		}
-		if info.OperationSet && info.Operation != libvirt.DOMAIN_JOB_OPERATION_BACKUP {
-			opName := domainJobOperationName(info.Operation)
-			trace.Warning("refusing to abort the domain's current job -- it is not vmsync's own backup job", "operation", opName)
-			return fmt.Errorf("refusing to abort domain job: current job is %s, not the backup job vmsync started -- aborting it would interrupt an unrelated operation instead", opName)
-		}
-	}
-	if err := dom.AbortJob(); err != nil {
-		// Fallback for the rare case GetJobStats/GetJobInfo above didn't
-		// catch it (e.g. it errored itself) -- kept, but not relied upon. If
-		// this still doesn't match in practice, the Debug log captures the
-		// real text so it can be fixed with actual data instead of another
-		// guess.
-		if strings.Contains(strings.ToLower(err.Error()), "no current job") {
-			return nil
-		}
-		trace.Debug("abort backup job failed", "error", err)
-		return fmt.Errorf("abort backup job: %w", err)
-	}
-	return nil
-}
-
 func buildPullBackupXML(
+	mark BackupMark,
 	incrementalCheckpoint,
 	exportBitmap,
 	bindAddr string,
@@ -5142,7 +5043,7 @@ func buildPullBackupXML(
 	b.WriteString(fmt.Sprintf("  <server transport=\"tcp\" name=\"%s\" port=\"%d\"/>\n", bindAddr, port))
 	b.WriteString("  <disks>\n")
 	for _, dev := range diskTargets {
-		b.WriteString("    <disk name=\"" + dev.TargetDev + "\" exportname=\"" + dev.TargetDev + "\"")
+		b.WriteString("    <disk name=\"" + dev.TargetDev + "\" exportname=\"" + mark.ExportName(dev.TargetDev) + "\"")
 		if exportBitmap != "" {
 			b.WriteString(" exportbitmap=\"" + exportBitmap + "\"")
 		}

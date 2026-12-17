@@ -77,8 +77,9 @@ const (
 	// file that replaced it and both run against the same replica.
 	RemoteLockExitNoSameFile = 7
 
-	// ExitBusy means "stood down without doing anything, because another
-	// vmsync holds the lock for this domain".
+	// ExitBusy means "stood down without doing anything, because somebody else
+	// is at work on this domain": another vmsync holds its lock, or another
+	// tool runs a job on the source that vmsync must not abort.
 	//
 	// 75 is sysexits.h's EX_TEMPFAIL: a temporary failure, retry later.
 	//

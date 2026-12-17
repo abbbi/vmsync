@@ -1432,6 +1432,13 @@ func main() {
 			trace.Info("another vmsync is already working on this target, standing down without touching anything", "vm", cfg.TargetDomain, "error", err)
 			os.Exit(util.ExitBusy)
 		}
+		// A source busy with somebody else's job, for the same reasons. WARNING
+		// rather than INFO because nothing guarantees that job ever ends: a
+		// block commit nobody pivots holds replication up until someone looks.
+		if errors.Is(err, libvirtsync.ErrSourceJobRunning) {
+			trace.Warning("standing down without touching anything: the source is busy", "vm", cfg.SourceDomain, "error", err)
+			os.Exit(util.ExitBusy)
+		}
 		// A role refusal is exempt for the same reason run-lock contention is
 		// (see the lock's own comment above): it is not a broken sync. The
 		// role gate is an administrative state, it says nothing about whether
@@ -1639,6 +1646,14 @@ func callWithTimeout(name string, timeout time.Duration, fn func() error) error 
 	case <-time.After(timeout):
 		return fmt.Errorf("%s timed out after %s (%w)", name, timeout, ErrCallTimedOut)
 	}
+}
+
+// stoodDown reports whether a run ended without doing anything because somebody
+// else is at work: another vmsync holding a run lock, or another tool running a
+// job on the source. Neither is a failure and neither is a success, so such a
+// run leaves the metrics alone and exits with util.ExitBusy.
+func stoodDown(err error) bool {
+	return errors.Is(err, util.ErrLockHeld) || errors.Is(err, libvirtsync.ErrSourceJobRunning)
 }
 
 // verificationRan reports whether this run's metrics should include the
@@ -2751,6 +2766,9 @@ func run(cfg syncConfig) (runErr error) {
 	var abortOnce sync.Once
 	var backupMu sync.Mutex
 	var backupActive bool = false
+	// backupMark names this run's own backup job, so that cleanup aborts that
+	// one and no other. Guarded by backupMu and set with backupActive.
+	var backupMark libvirtsync.BackupMark
 	var targetCleanupOnce sync.Once
 	// stampDisks pairs each replica disk's libvirt target dev with the file
 	// on the target host holding it, so replica_written_at is keyed by the
@@ -3164,7 +3182,9 @@ func run(cfg syncConfig) (runErr error) {
 		// not happen. Leaving the previous run's record in place is what a
 		// skip means, and it keeps vmsync_last_run_timestamp_seconds honest
 		// about when this pair last actually synced.
-		if errors.Is(runErr, util.ErrLockHeld) {
+		//
+		// The same goes for a source busy with somebody else's job.
+		if stoodDown(runErr) {
 			return
 		}
 		interruptedMu.Lock()
@@ -3605,18 +3625,18 @@ func run(cfg syncConfig) (runErr error) {
 			// unrelated and must not be able to suppress each other just
 			// because they happen to share one Once-guarded closure.
 			backupMu.Lock()
-			wasActive := backupActive
+			wasActive, mark := backupActive, backupMark
 			backupActive = false
 			backupMu.Unlock()
 			if wasActive {
 				trace.Info("stopping libvirt backup job", "trigger", trigger)
 				stopErr := callOnSrcDom("abort backup job", srcDomCallTimeout, func() error {
-					return libvirtsync.StopBackup(srcDom)
+					return libvirtsync.StopBackup(srcDom, mark)
 				})
 				if stopErr != nil {
 					trace.Error("stop backup job failed on primary connection", "trigger", trigger, "error", stopErr)
 					retryErr := callWithTimeout("stop backup job via reconnect", 5*time.Second, func() error {
-						return libvirtsync.StopBackupViaReconnect(cfg.SourceURI, cfg.SourceDomain)
+						return libvirtsync.StopBackupViaReconnect(cfg.SourceURI, cfg.SourceDomain, mark)
 					})
 					if retryErr != nil {
 						trace.Error("stop backup retry via reconnect also failed", "trigger", trigger, "error", retryErr)
@@ -4327,13 +4347,16 @@ func run(cfg syncConfig) (runErr error) {
 			"removed_from_definition", strings.Join(cfg.DropDisk.Names(), ","))
 	}
 
-	// Skipped under -reinit: a stuck block job is exactly the kind of state
-	// -reinit is meant to clear (via AbortActiveBlockJobs below), so failing
-	// here first would make -reinit unable to reach it.
-	if !cfg.Reinit {
-		if err := libvirtsync.FailIfBlockJobActive(srcDom, qcowDisks); err != nil {
-			return err
-		}
+	// Clears the backup job of a vmsync that died here, and stands down for
+	// anybody else's job -- under -reinit too, which is asked to rebuild a
+	// replica and not to cancel another tool's backup. main() took the source's
+	// run lock before calling run(), which is what proves that vmsync dead.
+	markHost, err := libvirtsync.LocalMarkHost()
+	if err != nil {
+		return err
+	}
+	if err := libvirtsync.EnsureSourceIdle(srcDom, cfg.SourceDomain, markHost, qcowDisks); err != nil {
+		return err
 	}
 
 	sourceNeedsSSH := util.UriUsesSSH(cfg.SourceURI)
@@ -5223,6 +5246,12 @@ func run(cfg syncConfig) (runErr error) {
 		if err := refuseReinitIfTargetRunning(cfg.TargetDomain, exists, running); err != nil {
 			return err
 		}
+		// Asked again, because this is the last moment a job that started since
+		// the first check costs nothing. After this the replica is displaced,
+		// and a backup job libvirt refuses leaves it incomplete.
+		if err := libvirtsync.EnsureSourceIdle(srcDom, cfg.SourceDomain, markHost, qcowDisks); err != nil {
+			return err
+		}
 
 		// What vmsync-named bitmaps the source's images carry BEFORE anything is
 		// armed, undefined or dropped.
@@ -5283,9 +5312,9 @@ func run(cfg syncConfig) (runErr error) {
 		}
 
 		// THEN arm, before anything below has displaced or deleted a single
-		// thing: before -force-clean removes the target definition, before
-		// the block jobs are aborted, before the checkpoint chain is dropped,
-		// before the restore-point sweep, and before any `mv`.
+		// thing: before -force-clean removes the target definition, before the
+		// checkpoint chain is dropped, before the restore-point sweep, and
+		// before any `mv`.
 		//
 		// From the first of those onwards the target no longer holds what its
 		// own metadata claims, and until UpdateSyncMetadata records success
@@ -5325,9 +5354,6 @@ func run(cfg syncConfig) (runErr error) {
 				return fmt.Errorf("force-clean: %w", err)
 			}
 		}
-		if err := libvirtsync.AbortActiveBlockJobs(srcDom, qcowDisks); err != nil {
-			return fmt.Errorf("reinit: abort active block jobs: %w", err)
-		}
 		// Via dropCheckpointChain rather than DeleteAllManagedCheckpoints
 		// directly, so this works on a SHUT-DOWN source too. Deleting a
 		// checkpoint has qemu remove its bitmap, which only a running
@@ -5336,6 +5362,10 @@ func run(cfg syncConfig) (runErr error) {
 		// and stopping the source, reinitialising and promoting is a
 		// legitimate thing to want. The offline path removes the bitmaps with
 		// qemu-img and then the metadata, always both.
+		//
+		// A checkpoint whose bitmap is missing does not stop this: its record
+		// is dropped alone, and the sweep below clears the bitmap from any
+		// disk that still carried it.
 		if err := dropCheckpointChain(srcDom, cfg.SourceDomain, cfg.SourceURI, cleanVerb(cfg)); err != nil {
 			return fmt.Errorf("reinit: delete existing checkpoints: %w", err)
 		}
@@ -6218,15 +6248,18 @@ func run(cfg syncConfig) (runErr error) {
 	// orphaning a running backup job and its exposed NBD export with
 	// nothing left to ever stop it -- indefinitely, and blocking any
 	// future backup/checkpoint attempt against this domain until an
-	// operator intervenes by hand. StopBackup's own job-stats-based check
-	// already makes it a safe, harmless no-op when the job never actually
-	// started, so there's no real cost to arming this pessimistically
-	// before knowing whether the call will even succeed.
+	// operator intervenes by hand. StopBackup only touches a job carrying
+	// this run's own mark, so arming this before knowing whether the call
+	// succeeds cannot end anybody else's job.
+	checkpointMu.Lock()
+	mark := libvirtsync.BackupMark{Host: markHost, Checkpoint: checkpointName}
+	checkpointMu.Unlock()
 	backupMu.Lock()
 	backupActive = true
+	backupMark = mark
 	backupMu.Unlock()
 	defer abortBackup("cleanup")
-	if err := libvirtsync.StartPullBackupTCP(srcDom, incrementalCheckpoint, exportBitmap, cfg.SourceNBDBind, cfg.SourceNBDPort, qcowDisks); err != nil {
+	if err := libvirtsync.StartPullBackupTCP(srcDom, mark, incrementalCheckpoint, exportBitmap, cfg.SourceNBDBind, cfg.SourceNBDPort, qcowDisks); err != nil {
 		return err
 	}
 
@@ -7113,7 +7146,7 @@ func run(cfg syncConfig) (runErr error) {
 	copyAndStage := func(d disk.QcowDisk) (res diskPhase1Result, err error) {
 		res.diskStart = time.Now()
 
-		trace.Info("reading disk via libvirt backup NBD tcp export", "disk", d.TargetDev, "export", d.TargetDev)
+		trace.Info("reading disk via libvirt backup NBD tcp export", "disk", d.TargetDev, "export", mark.ExportName(d.TargetDev))
 
 		// The SOURCE export gets a reachability probe too, which it never had.
 		//
@@ -7124,18 +7157,17 @@ func run(cfg syncConfig) (runErr error) {
 		// than "this host cannot reach the source". Same dial, same sentinel,
 		// same exemption from the failure counter.
 		//
-		// The export NAME is the disk's target device, which is how libvirt
-		// names the exports within one pull-backup job -- so this proves not
-		// merely that something is listening but that THIS disk's export is
-		// being served, which is the same reason WaitForTCPExport asks for a
-		// name rather than just dialling.
-		if err := nbdsync.WaitForTCPExport(effectiveSourceHost, effectiveSourcePort, d.TargetDev, 10*time.Second); err != nil {
+		// The export NAME carries this run's mark and the disk, so this proves
+		// not merely that something is listening but that THIS run's export of
+		// THIS disk is being served, which is the same reason WaitForTCPExport
+		// asks for a name rather than just dialling.
+		if err := nbdsync.WaitForTCPExport(effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), 10*time.Second); err != nil {
 			return res, fmt.Errorf("source nbd export for %s is not reachable: %w", d.TargetDev, err)
 		}
 
 		var extents []nbdsync.Extent
 		var dirty uint64
-		extents, res.diskSize, dirty, err = nbdsync.ChangedExtentsTCP(ctx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, bitmapForRead, incrementalMode)
+		extents, res.diskSize, dirty, err = nbdsync.ChangedExtentsTCP(ctx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), bitmapForRead, incrementalMode)
 		if err != nil {
 			return res, err
 		}
@@ -7460,7 +7492,7 @@ func run(cfg syncConfig) (runErr error) {
 
 		trace.Info("copy extents to remote target", "extents", len(extents), "path", targetPath, "disk_size", res.diskSize)
 		var sourceDigests []blockdigest.Block
-		res.writtenBytes, sourceDigests, err = nbdsync.CopyExtentsTCP(ctx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, effectiveTargetHost, effectiveTargetPort, exportName, extents, cfg.IODepth, checksumEnabled)
+		res.writtenBytes, sourceDigests, err = nbdsync.CopyExtentsTCP(ctx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), effectiveTargetHost, effectiveTargetPort, exportName, extents, cfg.IODepth, checksumEnabled)
 		if err != nil {
 			return res, err
 		}
@@ -7830,7 +7862,7 @@ func run(cfg syncConfig) (runErr error) {
 		// only the same source/target network reachability the disk
 		// copy itself already requires. True for all three modes: each reads
 		// this same still-open primary export.
-		sourceNBDURL := fmt.Sprintf("nbd://%s:%d/%s", effectiveSourceHost, effectiveSourcePort, d.TargetDev)
+		sourceNBDURL := fmt.Sprintf("nbd://%s:%d/%s", effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev))
 		// The export NAME belongs in this URL, and leaving it out broke
 		// -verify=qemu-img outright.
 		//
@@ -7904,7 +7936,7 @@ func run(cfg syncConfig) (runErr error) {
 			// TIME: a digest verify then costs max(source, target) instead
 			// of their sum, which is what the byte comparator it replaces
 			// always did by reading both sides in one pipeline.
-			plan, st, perr := nbdsync.CompareChunkPlanTCP(ctx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, verifyTargetHost, verifyTargetPort, verifyExportName)
+			plan, st, perr := nbdsync.CompareChunkPlanTCP(ctx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), verifyTargetHost, verifyTargetPort, verifyExportName)
 			planStats = st
 			// Recorded even when the plan failed, so a verify that could not
 			// be planned reports zeros rather than silently inheriting the
@@ -7950,7 +7982,7 @@ func run(cfg syncConfig) (runErr error) {
 				wg.Add(2)
 				go func() {
 					defer wg.Done()
-					sourceDigests, sourceErr = nbdsync.HashRangesTCP(hashCtx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, plan, cfg.IODepth)
+					sourceDigests, sourceErr = nbdsync.HashRangesTCP(hashCtx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), plan, cfg.IODepth)
 				}()
 				go func() {
 					defer wg.Done()
@@ -8046,7 +8078,7 @@ func run(cfg syncConfig) (runErr error) {
 			// the replica is broken but HOW broken. Costs a full scan on an
 			// already-failing disk, which is exactly the trade this mode
 			// exists to make -- fast is there for when it is not wanted.
-			mismatches, cerr := nbdsync.CompareTCPCollect(ctx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, verifyTargetHost, verifyTargetPort, verifyExportName, cfg.IODepth)
+			mismatches, cerr := nbdsync.CompareTCPCollect(ctx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), verifyTargetHost, verifyTargetPort, verifyExportName, cfg.IODepth)
 			switch {
 			case cerr != nil:
 				compareErr = fmt.Errorf("compare failed: %w", cerr)
@@ -8062,7 +8094,7 @@ func run(cfg syncConfig) (runErr error) {
 					nbdsync.ErrImagesDiffer, len(mismatches), diffBytes)
 			}
 		case verifyFast:
-			compareErr = nbdsync.CompareTCP(ctx, effectiveSourceHost, effectiveSourcePort, d.TargetDev, verifyTargetHost, verifyTargetPort, verifyExportName, cfg.IODepth)
+			compareErr = nbdsync.CompareTCP(ctx, effectiveSourceHost, effectiveSourcePort, mark.ExportName(d.TargetDev), verifyTargetHost, verifyTargetPort, verifyExportName, cfg.IODepth)
 		default:
 			var said string
 			said, compareErr = disk.CompareImages(sourceNBDURL, nbdURL)

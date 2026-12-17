@@ -19,6 +19,7 @@ package main
 
 import (
 	"go/ast"
+	"slices"
 	"testing"
 )
 
@@ -223,5 +224,35 @@ func TestTheRewindsParentlessGuardIsTheRealCondition(t *testing.T) {
 	}
 	if got := exprText(guard.Cond); got != want {
 		t.Errorf("the post-rewind block is guarded by %q, want %q.\n\nA condition that cannot be true makes every assertion about what is inside it vacuous: the calls keep their place in the syntax tree and the branch never runs, so a rewind that empties the chain copies base images over whatever replica is on the target.", got, want)
+	}
+}
+
+// The chain drop can leave a bitmap behind: a checkpoint whose bitmap is missing
+// on one disk loses its record alone, and the other disks keep theirs (see
+// libvirtsync.DeleteAllManagedCheckpoints). What clears them is the census and
+// the sweep, and only if both run AFTER the drop.
+func TestTheRebuildSweepsForBitmapsAfterDroppingTheChain(t *testing.T) {
+	body := funcBodyNamed(reclaimWiringFile(t, runSourceFile), runFuncName)
+	if body == nil {
+		t.Fatalf("no func %s() with a body in %s", runFuncName, runSourceFile)
+	}
+
+	// The first call of each, in source order.
+	var seen []string
+	ast.Inspect(body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		for _, name := range []string{"dropCheckpointChain", "bitmapCensusFor", "clearOrphanBitmapsOnline"} {
+			if isFuncCallNamed(call, name) && !slices.Contains(seen, name) {
+				seen = append(seen, name)
+			}
+		}
+		return true
+	})
+	want := []string{"dropCheckpointChain", "bitmapCensusFor", "clearOrphanBitmapsOnline"}
+	if !slices.Equal(seen, want) {
+		t.Errorf("%s() first calls these in the order %v, want %v: a sweep that runs before the drop, or not at all, leaves behind every bitmap the drop could not remove", runFuncName, seen, want)
 	}
 }
