@@ -1502,6 +1502,10 @@ func main() {
 			!errors.Is(err, nbdsync.ErrExportUnreachable) {
 			if count, rerr := libvirtsync.RecordTargetSyncFailure(cfg.TargetURI, cfg.TargetDomain); rerr != nil {
 				trace.Warning("failed to record sync failure in target metadata", "error", rerr)
+			} else if count == 0 {
+				// A recorded failure is never 0, so there was no target VM to
+				// record it on. missingTargetReinit is what covers that case.
+				trace.Info("the target VM does not exist, so this failure could not be counted; the next run with -reinit-after-failures rebuilds if this one left anything behind", "vm", cfg.TargetDomain)
 			} else {
 				trace.Info("recorded sync failure in target metadata", "consecutive_failures", count)
 			}
@@ -4543,6 +4547,23 @@ func run(cfg syncConfig) (runErr error) {
 		return err
 	}
 
+	// -reinit-after-failures with no target VM to count failures on: see
+	// missingTargetReinit. Decided here so the journal below records the kind
+	// of run this really is. cfg is this function's own copy.
+	if cfg.ReinitAfterFailures > 0 && !cfg.Reinit {
+		left, err := leftForMissingTarget(ctx, tgtMgr, srcDom, targetSSHClient, cfg, qcowDisks)
+		if err != nil {
+			return err
+		}
+		if left != "" {
+			trace.Warning("-reinit-after-failures: the target VM does not exist, so no failure could ever be counted, and an earlier run left something behind; forcing a reinit",
+				"vm", cfg.TargetDomain, "left_behind", left)
+			cfg.Reinit = true
+			// Nobody asked for this one either, so it keeps the restore points.
+			cfg.ReinitAutomatic = true
+		}
+	}
+
 	journal := newRecorder(cfg, targetSSHClient, util.SetTargetPath(cfg.TargetDiskPath, qcowDisks[0].RootSource), cfg.TargetDomain)
 	syncIntent := map[string]string{
 		"mode":          syncJournalMode(cfg),
@@ -5244,6 +5265,15 @@ func run(cfg syncConfig) (runErr error) {
 			}
 		}
 		if err := refuseReinitIfTargetRunning(cfg.TargetDomain, exists, running); err != nil {
+			return err
+		}
+		// Also before anything is displaced, and for every kind of reinit: the
+		// file it is about to rename or delete must not be the source's own.
+		var sourceRunner commandRunner = localRunner{}
+		if sourceNeedsSSH {
+			sourceRunner = sourceSSHClient
+		}
+		if err := refuseReinitOverSourceDisk(ctx, sourceRunner, targetSSHClient, cfg, sourceByDev, qcowDisks); err != nil {
 			return err
 		}
 		// Asked again, because this is the last moment a job that started since
@@ -9044,7 +9074,7 @@ func registerFlags(fs *flag.FlagSet, cfg *syncConfig) (compressArg, fenceSourceA
 	fs.BoolVar(&cfg.Start, "start", false, "start a shut-off source in paused mode so it can be read")
 	fs.BoolVar(&cfg.Reinit, "reinit", false, "discard the replica and do a full sync")
 	fs.BoolVar(&cfg.ForceClean, "force-clean", false, "-reinit for a wedged target; also drops the domain and role interlock")
-	fs.IntVar(&cfg.ReinitAfterFailures, "reinit-after-failures", 0, "force a full sync after N consecutive failures (0 disables)")
+	fs.IntVar(&cfg.ReinitAfterFailures, "reinit-after-failures", 0, "force a full sync after N consecutive failures, or after a failed first sync (0 disables)")
 	fs.BoolVar(&cfg.IgnoreExternalSnapshot, "ignore-external-snapshot", false, "skip the run entirely if the source has an external snapshot")
 	fs.IntVar(&cfg.TimestampToleranceSec, "timestamp-tolerance-sec", 0, "seconds the replica's mtime may lead the recorded sync time (see HOWTO)")
 

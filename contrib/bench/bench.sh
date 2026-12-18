@@ -141,7 +141,7 @@ STAGES="matrix,verify,reinit,snapshot,journal,retention"
 # The "want ..." list this was first copied from had checksum third, for
 # historical reasons, which made `--stages all` run stage 13 before stage 3
 # while --help promised stage-number order.
-ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper"
+ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job"
 
 # INTERRUPTED: vmsync catches SIGINT/SIGTERM itself (cleanup, then a plain
 # os.Exit(1) -- see cmd/vmsync/main.go's own signal handling), so a Ctrl+C
@@ -237,6 +237,7 @@ Options:
                                                      27  qmp-census
                                                      28  ignore-disk
                                                      29  no-helper
+                                                     30  source-job
                            Or one of two shorthands, used on their own rather
                            than inside a list:
                              all             every stage above, in that order
@@ -255,7 +256,7 @@ Options:
                            commit-barrier, interrupted-reinit, colocated,
                            leftovers, reinit-order, lock-lease,
                            redefine-probe, reinit-orphan, supervise, exclude,
-                           generation and no-helper are
+                           generation, no-helper and source-job are
                            opt-in, see below. commit-barrier additionally
                            needs a source domain with two or more qcow2 disks,
                            and skips cleanly without one. colocated needs
@@ -573,6 +574,8 @@ tell a surviving orphan from a healthy replica); and the rebuilt chain must carr
 generation token distinct from the orphan's, or a build that reused the dead chain's
 token would pass everything else. It then checks that the sync after it is incremental,
 since a rebuild that clears the orphan and leaves no usable chain has fixed nothing.
+Last, it runs a -reinit over the opposite damage: a checkpoint libvirt lists and whose
+bitmap does not exist, which is what a source host that lost power comes back with.
 The route taken is recorded either way: the sweep after the chain drop, or the
 self-healing retry inside CreateCheckpoint for when the sweep cannot see the bitmap --
 the latter now reachable only within one generation, since a rebuilt chain cannot
@@ -2384,6 +2387,51 @@ VMSYNC_TEST_DIE_WRITING_BASE="die-writing-base"
 # instead proves nothing.
 VMSYNC_TEST_STALL_AFTER_LOCK="stall-after-lock"
 
+# reinit_missing_target: stage 3's second question. The failure count lives in
+# the target VM's metadata, so with no target VM nothing is ever counted, and a
+# first sync that fails once is refused for good. -reinit-after-failures has to
+# rebuild there instead of waiting for a count that cannot climb.
+#
+# The state is made by undefining the target VM under a replica that works:
+# what is left is its disks and the source's checkpoint, which is what a first
+# sync leaves when it dies after copying.
+reinit_missing_target() {
+	local sc=reinit-after-failures n="${REINIT_AFTER_FAILURES_N:-3}" ok
+	local refused_label="without the option a sync with no target VM is refused"
+	local rebuilt_label="-reinit-after-failures rebuilds when the target VM is missing"
+	local defined_label="and the target VM is defined again"
+
+	if [ "$DRY_RUN" = yes ]; then
+		fo_check "$sc" "$refused_label" 0
+		fo_check "$sc" "$rebuilt_label" 0
+		fo_check "$sc" "$defined_label" 0
+		return 0
+	fi
+	if ! virsh_uri "$TARGET_URI" undefine "$TARGET_DOMAIN" --keep-nvram >/dev/null 2>&1; then
+		ungraded_row "$sc" "$refused_label" SKIP "the target VM could not be undefined, so the state under test was never reached"
+		ungraded_row "$sc" "$rebuilt_label" SKIP "the target VM could not be undefined"
+		ungraded_row "$sc" "$defined_label" SKIP "the target VM could not be undefined"
+		return 0
+	fi
+
+	# The control: without it, a PASS below could be a sync that never refuses.
+	bench_sync "$sc" no-target-plain
+	if [ "$RUN_RC" != 0 ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "$refused_label" "$ok" \
+		"exit 0 with no target VM and no -reinit-after-failures, so this state is not the stuck one and the check below proves nothing"
+
+	bench_sync "$sc" no-target-forced "-reinit-after-failures=$n"
+	ok=1
+	if [ "$RUN_RC" = 0 ] && grep_q 'forcing a reinit' "$RUN_LOG"; then ok=0; fi
+	fo_check "$sc" "$rebuilt_label" "$ok" \
+		"exit $RUN_RC. With no target VM there is nowhere to count failures, so a first sync that failed once is refused on every later run. $(log_reason "$RUN_LOG")"
+
+	if virsh_uri "$TARGET_URI" dominfo "$TARGET_DOMAIN" >/dev/null 2>&1; then ok=0; else ok=1; fi
+	fo_check "$sc" "$defined_label" "$ok" \
+		"$TARGET_DOMAIN is still undefined on the target. Bring the pair back with a -reinit"
+	return 0
+}
+
 stage_reinit_after_failures() {
         log "=== Stage 3: -reinit-after-failures ==="
         local n="${REINIT_AFTER_FAILURES_N:-3}"
@@ -2466,6 +2514,8 @@ stage_reinit_after_failures() {
                         results_row "$CSV" reinit-after-failures no-incomplete-marker 1 "" "" "" "" "" "FAIL successful reinit left the marker armed"
                 fi
         fi
+
+        reinit_missing_target
         return 0
 }
 
@@ -5212,7 +5262,7 @@ stage_fence_agent() {
 # counting as one of its own transport runs -- so a full --stages all run
 # reported Stage 1 as FAILED, with a count of "N of M vmsync runs exited
 # non-zero" that no transport combination in the matrix table accounts for.
-NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$)'
+NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$)'
 
 # stage_pattern STAGE -> the regex matching that stage's scenario column.
 # --- Stage 8: verify after a long incremental chain --------------------------
@@ -8196,11 +8246,10 @@ kill_orphaned_target_exports() {
 #
 # The other half of the same wreckage, and the more damaging half. A fault that
 # exits without unwinding skips vmsync's own `abortBackup` cleanup, so the
-# source keeps an active block job; libvirt allows one per domain, and vmsync
-# refuses at preflight while one exists. Left behind, it does not merely fail
-# the next assertion in this stage -- it blocks EVERY later sync of this domain
-# on this host, including the ones other stages depend on, until a person runs
-# domjobabort by hand. The harness broke it, so the harness clears it.
+# source keeps an active block job, and libvirt allows one per domain. The next
+# vmsync on this machine clears it by itself, which stage 30 proves; the stages
+# calling this are about something else and must not depend on that. The harness
+# broke it, so the harness clears it.
 #
 # Tolerant of everything: a run that died before BackupBegin has no job to
 # abort, and "no job is active" is the state this wants either way.
@@ -9553,11 +9602,9 @@ stage_leftovers() {
 	fi
 
 	# The fault exits without unwinding, so vmsync never runs its own
-	# abortBackup and the SOURCE keeps an active libvirt pull-backup job.
-	# libvirt allows one per domain and vmsync refuses at preflight while one
-	# exists, so the runs below would fail for that reason instead of the one
-	# being tested -- which is what happened on 2026-10-06: "active block job
-	# detected on disk vda" where a reclaim refusal was expected.
+	# abortBackup and the SOURCE keeps an active libvirt pull-backup job. The
+	# runs below are about reclaiming, so they must not depend on vmsync
+	# clearing that job first.
 	#
 	# Before aside_count, so a stranded job cannot outlive an early return.
 	abort_orphaned_source_backup
@@ -11279,6 +11326,62 @@ XML
 	return 0
 }
 
+# reinit_missing_bitmap: the mirror image of stage 23's orphan. Libvirt lists a
+# vmsync checkpoint and no disk carries its bitmap, which is what a source host
+# that lost power comes back with. Libvirt refuses to delete such a checkpoint,
+# and -reinit has to get past that.
+#
+# Planted with a REDEFINE, which libvirt accepts without looking for the bitmap.
+# So the state is made on a running source, without killing its qemu.
+reinit_missing_bitmap() {
+	local sc="$1" ghost=vmsync-cpt-2510010000-dead-099002
+	local done_label="-reinit gets past a checkpoint whose bitmap is gone"
+	local gone_label="that checkpoint is gone afterwards"
+	local x="$RUN_DIR/${sc}.ghost.xml" ok=0
+
+	if [ "$DRY_RUN" = yes ]; then
+		fo_check "$sc" "$done_label" 0
+		fo_check "$sc" "$gone_label" 0
+		return 0
+	fi
+
+	cat > "$x" <<XML
+<domaincheckpoint>
+  <name>$ghost</name>
+  <creationTime>$(date +%s)</creationTime>
+  <disks>
+    <disk name='$TAMPER_DISK_DEV' checkpoint='bitmap' bitmap='$ghost'/>
+  </disks>
+</domaincheckpoint>
+XML
+	if ! virsh_uri "$SOURCE_URI" checkpoint-create "$SOURCE_DOMAIN" --xmlfile "$x" --redefine >/dev/null 2>&1; then
+		ungraded_row "$sc" "$done_label" SKIP "libvirt refused the redefine, so there is no checkpoint without a bitmap to test against"
+		ungraded_row "$sc" "$gone_label" SKIP "nothing was planted"
+		return 0
+	fi
+	# The premise, checked: a libvirt that deletes it normally would let the
+	# rebuild pass without the fallback this exists to exercise.
+	if virsh_uri "$SOURCE_URI" checkpoint-delete "$SOURCE_DOMAIN" --checkpointname "$ghost" >/dev/null 2>&1; then
+		ungraded_row "$sc" "$done_label" N/A "this libvirt deletes a checkpoint whose bitmap is missing, so nothing here could stop a rebuild"
+		ungraded_row "$sc" "$gone_label" N/A "libvirt already deleted it"
+		return 0
+	fi
+
+	bench_sync "$sc" missing-bitmap -reinit
+	if [ "$RUN_RC" = 0 ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "$done_label" "$ok" \
+		"exit $RUN_RC with $ghost listed and no bitmap behind it. A source host that lost power is in this state, and no other verb gets a pair out of it. $(log_reason "$RUN_LOG")"
+	if cp_listed "$ghost"; then ok=1; else ok=0; fi
+	fo_check "$sc" "$gone_label" "$ok" \
+		"libvirt still lists $ghost, so the next sync finds a chain with two ends and refuses"
+
+	if cp_listed "$ghost"; then
+		virsh_uri "$SOURCE_URI" checkpoint-delete "$SOURCE_DOMAIN" --checkpointname "$ghost" --metadata >/dev/null 2>&1 || \
+			warn "could not remove $ghost from $SOURCE_DOMAIN -- every sync of it will refuse until you run 'virsh -c $SOURCE_URI checkpoint-delete $SOURCE_DOMAIN --checkpointname $ghost --metadata'"
+	fi
+	return 0
+}
+
 stage_reinit_orphan() {
 	log "=== Stage 23: -reinit must clear an orphaned bitmap on a RUNNING source ==="
 	local sc=reinit-orphan
@@ -11325,6 +11428,7 @@ stage_reinit_orphan() {
 		fo_check "$sc" "the orphan is gone from qemu" 0
 		fo_check "$sc" "the rebuilt chain carries a new generation" 0
 		fo_check "$sc" "the sync after it is incremental" 0
+		reinit_missing_bitmap "$sc"
 		return 0
 	fi
 
@@ -11723,9 +11827,10 @@ stage_reinit_orphan() {
 	fo_check "$sc" "the replica still matches the source" "$fo_ok" \
 		"-verify=fast exited $RUN_RC after the orphan was cleared and the chain rebuilt. The bitmap surgery is between the source's data and this comparison, so a mismatch here is the serious outcome: the replica no longer holds what the source holds. $(log_reason "$RUN_LOG")"
 
-
 	orphan_cleanup
 	unset -f orphan_cleanup
+
+	reinit_missing_bitmap "$sc"
 	return 0
 }
 
@@ -14229,6 +14334,160 @@ nobridge_sync() {
 	fi
 }
 
+# source_job_begin EXPORT -- start a pull backup on the source, exporting
+# $TAMPER_DISK_DEV under that name. Nothing reads from it: it only has to be
+# running.
+source_job_begin() {
+	local x="$RUN_DIR/source-job.xml"
+	source_job_clean_scratch
+	cat > "$x" <<XML
+<domainbackup mode='pull'>
+  <server transport='tcp' name='127.0.0.1' port='$SOURCE_JOB_PORT'/>
+  <disks>
+    <disk name='$TAMPER_DISK_DEV' backup='yes' type='file' exportname='$1'>
+      <scratch file='$SOURCE_JOB_SCRATCH'/>
+    </disk>
+  </disks>
+</domainbackup>
+XML
+	virsh_uri "$SOURCE_URI" backup-begin "$SOURCE_DOMAIN" --backupxml "$x" 2>&1
+}
+
+# source_job_export -- the export name of the job running on the source, or
+# nothing when none is running.
+source_job_export() {
+	virsh_uri "$SOURCE_URI" backup-dumpxml "$SOURCE_DOMAIN" 2>/dev/null |
+		sed -n "s/.*<disk name='$TAMPER_DISK_DEV'.* exportname='\([^']*\)'.*/\1/p" | head -1 || true
+}
+
+source_job_clean_scratch() {
+	run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$SOURCE_JOB_SCRATCH'" >/dev/null 2>&1 || true
+}
+
+# source_job_end -- end the job this stage started and wait for libvirt to let
+# go of it. Never called on a job the stage did not start.
+source_job_end() {
+	local i
+	virsh_uri "$SOURCE_URI" domjobabort "$SOURCE_DOMAIN" >/dev/null 2>&1 || true
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		[ -n "$(source_job_export)" ] || break
+		sleep 1
+	done
+	source_job_clean_scratch
+}
+
+# --- Stage 30: whose backup job is it ----------------------------------------
+#
+# THE CLAIM: vmsync aborts the backup job of a vmsync that died on this machine,
+# and no other job. A domain runs one backup at a time and libvirt ends whatever
+# is running without asking whose it is, so aborting the wrong one cancels
+# another tool's backup with nothing to show for it on either side.
+#
+# The jobs are planted through virsh. What tells them apart is the export name,
+# which is all vmsync has to go on too, so a planted job is as good as a real
+# one -- and a real leftover would need a copy long enough to be killed in.
+stage_source_job() {
+	log "=== Stage 30: vmsync must only abort its own backup job ==="
+	local sc=source-job ok out active
+	local theirs="$TAMPER_DISK_DEV" cpt=vmsync-cpt-2510010000-dead-099003
+	local elsewhere="vmsync-bench-other-host-$cpt-$TAMPER_DISK_DEV"
+	# uname -n is what vmsync marks its own jobs with, on the machine it runs on.
+	local leftover
+	leftover="vmsync-$(uname -n)-$cpt-$TAMPER_DISK_DEV"
+
+	if [ "$DRY_RUN" = yes ]; then
+		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
+		return 0
+	fi
+	if [ -z "${SOURCE_HOST:-}" ] || [ -z "${TAMPER_DISK_DEV:-}" ]; then
+		warn "SKIP stage 30: needs SOURCE_HOST and TAMPER_DISK_DEV in $CONF -- it starts backup jobs on the source, and cleans up their scratch file there."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP SOURCE_HOST/TAMPER_DISK_DEV unset"
+		return 0
+	fi
+	if [ "$(dom_state "$SOURCE_URI" "$SOURCE_DOMAIN" 2>/dev/null || true)" != running ]; then
+		warn "SKIP stage 30: $SOURCE_DOMAIN is not running, and only a running domain has backup jobs."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP source not running"
+		return 0
+	fi
+	stage_needs_target_shutoff "$CSV" "$sc" "stage source-job" || return 0
+	if virsh_uri "$SOURCE_URI" backup-dumpxml "$SOURCE_DOMAIN" >/dev/null 2>&1; then
+		warn "SKIP stage 30: a backup job is already running on $SOURCE_DOMAIN. It may be a real one, so this stage does not touch it."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP a backup job is already running"
+		return 0
+	fi
+	active="$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$TAMPER_DISK_DEV")" || true
+	if [ -z "$active" ]; then
+		warn "SKIP stage 30: could not resolve $SOURCE_DOMAIN's active path for dev='$TAMPER_DISK_DEV'."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP source disk path unresolved"
+		return 0
+	fi
+	SOURCE_JOB_SCRATCH="$(dirname "$active")/vmsync-bench-source-job.scratch"
+	SOURCE_JOB_PORT=10799
+
+	# The stage needs a pair whose syncs succeed, or no refusal below means
+	# anything.
+	bench_sync "$sc" baseline
+	if ! bench_sync_ok; then
+		warn "SKIP stage 30: the baseline sync failed, so a refusal below would prove nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP baseline sync failed"
+		return 0
+	fi
+
+	# --- 30a: another tool's backup -----------------------------------------
+	if ! out="$(source_job_begin "$theirs")"; then
+		warn "SKIP stage 30: libvirt refused the backup job this stage needs on $SOURCE_DOMAIN: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP no backup job could be started"
+		source_job_clean_scratch
+		return 0
+	fi
+	bench_sync "$sc" other-tool
+	if [ "$RUN_RC" = 75 ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "a sync stands down while another tool's backup runs" "$ok" \
+		"exit $RUN_RC, want 75. Anything else is counted: a failure climbs toward -reinit-after-failures, and a success claims a sync that did not happen. $(log_reason "$RUN_LOG")"
+	# A rebuild is asked for too, because that is the verb that clears broken
+	# state, and somebody else's running backup is not broken state.
+	bench_sync "$sc" other-tool-reinit -reinit
+	if [ "$RUN_RC" = 75 ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "and so does a -reinit" "$ok" \
+		"exit $RUN_RC, want 75. $(log_reason "$RUN_LOG")"
+	if [ "$(source_job_export)" = "$theirs" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "and the other tool's backup is still running" "$ok" \
+		"the job exporting '$theirs' is gone from $SOURCE_DOMAIN after a vmsync that had no business touching it"
+	source_job_end
+
+	# --- 30b: a vmsync on another machine -----------------------------------
+	source_job_begin "$elsewhere" >/dev/null || true
+	bench_sync "$sc" other-host
+	ok=1
+	if [ "$RUN_RC" = 75 ] && grep_q 'bench-other-host' "$RUN_LOG"; then ok=0; fi
+	fo_check "$sc" "a sync stands down for a vmsync on another machine and names it" "$ok" \
+		"exit $RUN_RC, want 75 with bench-other-host in the log. The run lock is a local file, so it says nothing about a vmsync running elsewhere. $(log_reason "$RUN_LOG")"
+	if [ "$(source_job_export)" = "$elsewhere" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "and that job is still running" "$ok" \
+		"the job exporting '$elsewhere' is gone from $SOURCE_DOMAIN, so a live sync on another machine would have been cut off"
+	source_job_end
+
+	# --- 30c: what a killed vmsync leaves behind ----------------------------
+	source_job_begin "$leftover" >/dev/null || true
+	if [ "$(source_job_export)" != "$leftover" ]; then
+		ungraded_row "$sc" "a sync clears the job of a vmsync that died here" SKIP "the leftover could not be planted"
+		source_job_end
+		return 0
+	fi
+	bench_sync "$sc" leftover -verify=fast
+	if bench_sync_ok; then ok=0; else ok=1; fi
+	fo_check "$sc" "a sync clears the job of a vmsync that died here" "$ok" \
+		"exit $RUN_RC. Nothing else ends that job, so every sync of $SOURCE_DOMAIN now fails until somebody runs domjobabort. $(log_reason "$RUN_LOG")"
+	if grep_q 'left its backup job running' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "and says so" "$ok" \
+		"nothing in $RUN_LOG says a job was aborted on the source"
+	if grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "and carries on incrementally" "$ok" \
+		"the run after a killed one was not incremental, so a kill costs a full copy"
+	source_job_end
+	return 0
+}
+
 # --- Stage 29: a target with no vmsync-bridge-helper -------------------------
 #
 # THE CLAIM: vmsync is usable on an estate that has not deployed
@@ -14433,6 +14692,7 @@ stage_pattern() {
 	# Stage 29 stands down on two preconditions (no TARGET_HOST, and 29d on a
 	# target with no helper to compare against), and both belong to its verdict.
 	no-helper) printf '^(no-helper|precondition)$' ;;
+	source-job) printf '^(source-job|precondition)$' ;;
 	supervise) printf '^(supervise|precondition)$' ;;
 	exclude) printf '^(exclude|precondition)$' ;;
 	*) printf '$^' ;; # matches nothing
@@ -14482,6 +14742,7 @@ stage_number() {
 	qmp-census) printf '27' ;;
 	ignore-disk) printf '28' ;;
 	no-helper) printf '29' ;;
+	source-job) printf '30' ;;
 	*) printf '?' ;;
 	esac
 }
@@ -15192,6 +15453,17 @@ generate_report() {
                 else
                         section_no_rows_note no-helper "opt in with \`--stages no-helper\`; it points -bridge-helper-path at nothing and proves the refusal names its own way past, that -no-checksum then syncs and can be continued, that both degradations are announced, and that -no-checksum does NOT silence supervision on a target that does have the helper. Needs TARGET_HOST and a shut-off target"
                 fi
+
+                echo
+                echo "## Stage 30: whose backup job is it"
+                echo
+                if awk -F, 'NR>1 && $1=="source-job" { found=1 } END { exit !found }' "$CSV"; then
+                        echo "| result | check | exit | wall (s) | detail | log |"
+                        echo "|---|---|---|---|---|---|"
+                        awk -F, "$REPORT_AWK"'NR>1 && $1=="source-job" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
+                else
+                        section_no_rows_note source-job "opt in with \`--stages source-job\`; it starts backup jobs on the source as another tool, as a vmsync on another machine and as a dead vmsync on this one, and proves vmsync only ever aborts the last. Needs SOURCE_HOST and TAMPER_DISK_DEV, a running source and a shut-off target"
+                fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."
         } >"$report"
@@ -15272,6 +15544,7 @@ for s in "${stage_list[@]}"; do
         qmp-census) stage_qmp_census || stage_rc=$? ;;
         ignore-disk) stage_ignore_disk || stage_rc=$? ;;
         no-helper) stage_no_helper || stage_rc=$? ;;
+        source-job) stage_source_job || stage_rc=$? ;;
         supervise) stage_supervise || stage_rc=$? ;;
         exclude) stage_exclude || stage_rc=$? ;;
         *) die "unknown stage '$s' in --stages (want one of: $ALL_STAGES -- or the shorthands 'all' and 'all-but-matrix', which stand alone rather than inside a list)" ;;
