@@ -5670,7 +5670,9 @@ func run(cfg syncConfig) (runErr error) {
 		trace.Info("reinit complete, proceeding with full sync")
 	}
 
-	existing, err := libvirtsync.ListManagedCheckpoints(srcDom)
+	// The chain, not the plain list: NextCheckpointName and
+	// planCheckpointRecovery below take its end from this.
+	existing, err := libvirtsync.ListManagedChain(srcDom)
 	if err != nil {
 		return err
 	}
@@ -5988,7 +5990,7 @@ func run(cfg syncConfig) (runErr error) {
 
 		// Re-derive the chain: the tip just changed, so checkpointName and
 		// parent computed above are both stale.
-		existing, err = libvirtsync.ListManagedCheckpoints(srcDom)
+		existing, err = libvirtsync.ListManagedChain(srcDom)
 		if err != nil {
 			return fmt.Errorf("re-list source checkpoints after removing %s: %w", orphan, err)
 		}

@@ -4029,30 +4029,91 @@ func isMetadataNamespaceDeclaration(space, local, value string) bool {
 	return space == "xmlns" || (space == "" && local == "xmlns")
 }
 
-// stripDomainUUID returns domainXML with its <uuid> element removed, so a
-// subsequent DomainDefineXML lets libvirt assign a fresh, random one instead
-// of colliding with the one already in use elsewhere on the target (see
-// this function's only call site, DefineDomain's UUID-collision fallback).
-// Returns the real Unmarshal/Marshal error on failure rather than silently
-// returning an empty string: a caller that fed that empty string straight
-// into DomainDefineXML would see a generic, misleading "empty/malformed
-// XML" failure from libvirt with no indication the actual problem was here,
-// not there.
-// ListManagedCheckpoints lists dom's vmsync-managed checkpoints. Callers
-// (NextCheckpointName's chain-parent selection, DeleteAllManagedCheckpoints'
-// -reinit cleanup) act on the assumption that this list is complete -- a
-// silently incomplete one is worse than an error: NextCheckpointName could
-// pick a stale parent or a name that collides with a checkpoint it never
-// saw, and -reinit could leave a real vmsync checkpoint behind while
-// believing it wiped the chain clean. So any lookup failure on an entry
-// this can't positively rule out as one of vmsync's own aborts the whole
-// listing instead of just skipping that entry -- a checkpoint whose name
-// can't even be read might still be one of ours, and one whose name
-// matches the vmsync prefix but whose XML can't be read definitely is.
-// Only a successfully-read name that doesn't match the prefix is a
-// legitimate, silent skip (some other tool's checkpoint on the same
-// domain).
+// errCheckpointsChanged means the checkpoints on a domain changed while they
+// were being read, so the links between them cannot be trusted.
+var errCheckpointsChanged = errors.New("the checkpoints changed while they were being read")
+
+// How often ListManagedChain reads the checkpoints before it gives up on a
+// domain whose checkpoints keep changing, and how long it waits in between. A
+// tool deleting its checkpoints one after the other takes a fraction of a
+// second for each, and one read takes a few milliseconds.
+const (
+	checkpointReadAttempts = 5
+	checkpointReadPause    = 200 * time.Millisecond
+)
+
+// ListManagedCheckpoints lists dom's vmsync checkpoints, oldest first by
+// creation time, as libvirt records them.
+//
+// For the callers that need to know WHICH checkpoints exist: the chain drops,
+// the prune after a sync, the failover state. They act on the list being
+// complete, so a checkpoint that cannot be read fails it (readCheckpoints).
+//
+// Parent is libvirt's own record and can name another tool's checkpoint. The
+// callers that need the END of the chain use ListManagedChain. This one reads
+// no link on purpose: a rebuild discards the whole chain, and must not be
+// stopped by the state of the links it is about to delete.
 func ListManagedCheckpoints(dom *libvirt.Domain) ([]Checkpoint, error) {
+	all, err := readCheckpoints(dom)
+	if err != nil {
+		return nil, err
+	}
+	return ownCheckpoints(all), nil
+}
+
+// ListManagedChain lists dom's vmsync checkpoints, oldest first by creation
+// time, each with the vmsync checkpoint it follows as its Parent.
+//
+// For the callers that take the end of the chain from the list through
+// ChainTip: NextCheckpointName, which builds the next incremental on it, and
+// planCheckpointRecovery, which deletes it. Links read wrongly pick a stale
+// parent for an incremental or delete the wrong checkpoint, so the links are
+// followed through other tools' checkpoints (managedChain), and a list whose
+// links do not hold together is read again (listManagedChain). Other tools'
+// checkpoints are never changed and never returned.
+func ListManagedChain(dom *libvirt.Domain) ([]Checkpoint, error) {
+	return listManagedChain(func() ([]Checkpoint, error) { return readCheckpoints(dom) }, time.Sleep)
+}
+
+// listManagedChain reads the checkpoints until one read holds together.
+//
+// readCheckpoints takes the names in one libvirt call and each checkpoint's
+// parent in another, so a tool that deletes a checkpoint in between leaves a
+// link that leads nowhere. That says nothing about the chain: a moment later
+// libvirt has handed the deleted checkpoint's children to its parent, and the
+// same read succeeds. It is repeated checkpointReadAttempts times at most, so a
+// domain whose checkpoints never settle fails the run instead of holding it.
+//
+// read and pause are parameters so this is testable without libvirt.
+func listManagedChain(read func() ([]Checkpoint, error), pause func(time.Duration)) ([]Checkpoint, error) {
+	for attempt := 1; ; attempt++ {
+		all, err := read()
+		if err != nil {
+			return nil, err
+		}
+		// Its only error is errCheckpointsChanged.
+		chain, err := managedChain(all)
+		if err == nil {
+			return chain, nil
+		}
+		if attempt == checkpointReadAttempts {
+			return nil, fmt.Errorf("list checkpoints: read %d times and the parent links never held together: %w. Either something is still creating or deleting checkpoints on this domain, and syncing again will pass, or libvirt's record of them is damaged, which `virsh checkpoint-list <vm> --parent` shows. Nothing was changed", attempt, err)
+		}
+		trace.Info("the checkpoints on this domain changed while they were being read, reading them again",
+			"attempt", attempt, "of", checkpointReadAttempts, "reason", err)
+		pause(checkpointReadPause)
+	}
+}
+
+// readCheckpoints returns every checkpoint libvirt lists on dom, other tools'
+// included, each with the parent libvirt records for it.
+//
+// A checkpoint deleted between the listing and the read of its description is
+// left out, because it no longer exists. If a link still leads to it,
+// managedChain reports the read as changed. Any other failure fails the read: a
+// checkpoint whose name or description cannot be read might be one of vmsync's,
+// and a list that silently lacks one is worse than an error.
+func readCheckpoints(dom *libvirt.Domain) ([]Checkpoint, error) {
 	cpts, err := dom.ListAllCheckpoints(0)
 	if err != nil {
 		return nil, fmt.Errorf("list checkpoints: %w", err)
@@ -4061,30 +4122,22 @@ func ListManagedCheckpoints(dom *libvirt.Domain) ([]Checkpoint, error) {
 	var out []Checkpoint
 	var lookupErr error
 	for _, c := range cpts {
-		// ListAllCheckpoints returns every checkpoint on the domain, not
-		// just vmsync's own -- the prefix check below is what filters those
-		// out. Each entry's handle must be freed regardless of which path
-		// is taken, so this runs the per-checkpoint logic in its own
-		// closure with a single defer covering all of them, rather than
-		// needing a Free() call before every continue. The range loop
-		// itself always runs to completion, even once a failure has been
-		// recorded, so every remaining handle still gets freed -- only the
-		// final return value is affected.
+		// Each handle must be freed whichever path is taken, so every entry is
+		// read in its own closure with one defer. The loop runs to completion
+		// after a failure for the same reason.
 		cp, ok, err := func() (Checkpoint, bool, error) {
 			defer c.Free()
 			name, err := c.GetName()
 			if err != nil {
 				return Checkpoint{}, false, fmt.Errorf("get checkpoint name: %w", err)
 			}
-			if !IsManagedCheckpointName(name) {
-				return Checkpoint{}, false, nil
-			}
-
 			xmlDesc, err := c.GetXMLDesc(0)
 			if err != nil {
+				if checkpointGone(err) {
+					return Checkpoint{}, false, nil
+				}
 				return Checkpoint{}, false, fmt.Errorf("get xml for checkpoint %s: %w", name, err)
 			}
-
 			return parseCheckpointXML(name, xmlDesc), true, nil
 		}()
 		if err != nil && lookupErr == nil {
@@ -4097,21 +4150,103 @@ func ListManagedCheckpoints(dom *libvirt.Domain) ([]Checkpoint, error) {
 	if lookupErr != nil {
 		return nil, fmt.Errorf("list checkpoints: incomplete listing, at least one entry could not be read: %w", lookupErr)
 	}
-
-	// Name as the tie-break, because Time alone is not a total order here and
-	// sort.Slice is not stable. <creationTime> is second-granular and libvirt
-	// validates nothing about it -- buildAdoptionXML's comment says so, and the
-	// adoption path writes time.Now() into it -- so two checkpoints sharing a
-	// second used to come back in whichever order the sort happened to leave
-	// them. Nothing downstream should depend on this order any more (see
-	// ChainTip), but an unstable listing is a bad thing to hand anybody.
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].Time.Equal(out[j].Time) {
-			return out[i].Time.Before(out[j].Time)
-		}
-		return out[i].Name < out[j].Name
-	})
 	return out, nil
+}
+
+// checkpointGone reports whether err is libvirt saying that the checkpoint does
+// not exist.
+func checkpointGone(err error) bool {
+	var lvErr libvirt.Error
+	return errors.As(err, &lvErr) && lvErr.Code == libvirt.ERR_NO_DOMAIN_CHECKPOINT
+}
+
+// ownCheckpoints picks vmsync's checkpoints out of everything libvirt lists on
+// a domain and returns them oldest first, each as libvirt records it.
+func ownCheckpoints(all []Checkpoint) []Checkpoint {
+	var own []Checkpoint
+	for _, c := range all {
+		if IsManagedCheckpointName(c.Name) {
+			own = append(own, c)
+		}
+	}
+	// Name as the tie-break: <creationTime> is second-granular and libvirt
+	// validates nothing about it, so Time alone is not a total order, and
+	// sort.Slice is not stable. The end of the chain is never taken from this
+	// order (see ChainTip); checkpointsOlderThan and checkpointDeletionOrder
+	// do read it.
+	sort.Slice(own, func(i, j int) bool {
+		if !own[i].Time.Equal(own[j].Time) {
+			return own[i].Time.Before(own[j].Time)
+		}
+		return own[i].Name < own[j].Name
+	})
+	return own
+}
+
+// managedChain returns vmsync's checkpoints out of everything libvirt lists on
+// a domain, oldest first, each with the vmsync checkpoint it follows as its
+// Parent ("" for the first).
+//
+// libvirt records as a checkpoint's parent whichever checkpoint was created
+// last before it, whoever created it. With another tool's checkpoints on the
+// domain, the link from one vmsync checkpoint to the one before it can pass
+// through any number of them:
+//
+//	vmsync-cpt-...-000004 <- backup.7 <- backup.8 <- vmsync-cpt-...-000005
+//
+// Read without them, 000004 and 000005 both look like the end of the chain and
+// ChainTip refuses to choose. Followed through them, 000005 follows 000004.
+//
+// Another tool creating or deleting its own checkpoints does not change the
+// answer: a new checkpoint is always added at the end, and libvirt hands a
+// deleted checkpoint's children to its parent.
+func managedChain(all []Checkpoint) ([]Checkpoint, error) {
+	parentOf := make(map[string]string, len(all))
+	for _, c := range all {
+		parentOf[c.Name] = c.Parent
+	}
+
+	chain := ownCheckpoints(all)
+	for i := range chain {
+		ancestor, err := managedAncestor(chain[i].Name, parentOf)
+		if err != nil {
+			return nil, err
+		}
+		chain[i].Parent = ancestor
+	}
+	return chain, nil
+}
+
+// managedAncestor follows the parent links from name up to the first
+// checkpoint and returns the nearest vmsync checkpoint on the way, "" when
+// there is none. parentOf holds every checkpoint of the domain.
+//
+// errCheckpointsChanged when a link names a checkpoint that is not listed, or
+// leads back to one already passed. libvirt keeps neither state, so both mean
+// the list was read while it changed.
+//
+// The walk goes all the way up, past the ancestor it returns, because a list
+// read while it changed can hold a loop that only shows further up. Stopping at
+// the nearest vmsync checkpoint would hand ChainTip links that look like one
+// chain and are not.
+func managedAncestor(name string, parentOf map[string]string) (string, error) {
+	ancestor := ""
+	passed := map[string]bool{name: true}
+	for at := name; parentOf[at] != ""; {
+		parent := parentOf[at]
+		if _, listed := parentOf[parent]; !listed {
+			return "", fmt.Errorf("%w: %s names %s as its parent, and libvirt lists no such checkpoint", errCheckpointsChanged, at, parent)
+		}
+		if passed[parent] {
+			return "", fmt.Errorf("%w: the parent links above %s lead back to %s", errCheckpointsChanged, name, parent)
+		}
+		passed[parent] = true
+		if ancestor == "" && IsManagedCheckpointName(parent) {
+			ancestor = parent
+		}
+		at = parent
+	}
+	return ancestor, nil
 }
 
 func parseCheckpointXML(name, desc string) Checkpoint {
@@ -4386,6 +4521,12 @@ func ClearOrphanBitmap(dom *libvirt.Domain, bitmap string, creationUnix int64, d
 }
 
 // ChainTip is the one checkpoint no other checkpoint claims as its parent.
+//
+// Parent has to be the vmsync checkpoint each one follows, which is what
+// ListManagedChain returns: it follows libvirt's links through other tools'
+// checkpoints, so one of those sitting between two of vmsync's is not a
+// second end. ListManagedCheckpoints does not, and its list must not be
+// handed here.
 //
 // THE CHAIN SAYS WHICH IS LAST; THE CLOCK DOES NOT. This used to be
 // existing[len(existing)-1] off a listing sorted by <creationTime>, which is

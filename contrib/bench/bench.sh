@@ -14376,6 +14376,19 @@ source_job_end() {
 	source_job_clean_scratch
 }
 
+# source_own_checkpoints -- vmsync's checkpoints on the source, oldest first as
+# libvirt links them, one name a line.
+source_own_checkpoints() {
+	virsh_uri "$SOURCE_URI" checkpoint-list "$SOURCE_DOMAIN" --name --topological 2>/dev/null |
+		grep '^vmsync-cpt-' || true
+}
+
+# source_checkpoint_drop NAME -- delete a checkpoint this stage planted on the
+# source. Never called on one the stage did not create.
+source_checkpoint_drop() {
+	virsh_uri "$SOURCE_URI" checkpoint-delete "$SOURCE_DOMAIN" "$1" >/dev/null 2>&1 || true
+}
+
 # --- Stage 30: whose backup job is it ----------------------------------------
 #
 # THE CLAIM: vmsync aborts the backup job of a vmsync that died on this machine,
@@ -14386,6 +14399,12 @@ source_job_end() {
 # The jobs are planted through virsh. What tells them apart is the export name,
 # which is all vmsync has to go on too, so a planted job is as good as a real
 # one -- and a real leftover would need a copy long enough to be killed in.
+#
+# AND ITS CHECKPOINTS, which are the other thing a backup tool leaves on the
+# source. libvirt links every new checkpoint to whichever one was created last,
+# so one of the tool's can sit between two of vmsync's. vmsync has to find the
+# newer of its two through it (ListManagedChain), or the first sync that
+# fails late stops every sync after it.
 stage_source_job() {
 	log "=== Stage 30: vmsync must only abort its own backup job ==="
 	local sc=source-job ok out active
@@ -14471,20 +14490,48 @@ stage_source_job() {
 	source_job_begin "$leftover" >/dev/null || true
 	if [ "$(source_job_export)" != "$leftover" ]; then
 		ungraded_row "$sc" "a sync clears the job of a vmsync that died here" SKIP "the leftover could not be planted"
-		source_job_end
+	else
+		bench_sync "$sc" leftover -verify=fast
+		if bench_sync_ok; then ok=0; else ok=1; fi
+		fo_check "$sc" "a sync clears the job of a vmsync that died here" "$ok" \
+			"exit $RUN_RC. Nothing else ends that job, so every sync of $SOURCE_DOMAIN now fails until somebody runs domjobabort. $(log_reason "$RUN_LOG")"
+		if grep_q 'left its backup job running' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "and says so" "$ok" \
+			"nothing in $RUN_LOG says a job was aborted on the source"
+		if grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "and carries on incrementally" "$ok" \
+			"the run after a killed one was not incremental, so a kill costs a full copy"
+	fi
+	source_job_end
+
+	# --- 30d: another tool's checkpoint between two of vmsync's -------------
+	# libvirt links a new checkpoint to whichever one was created last, so the
+	# planted one ends up between the checkpoint of the last good sync and the
+	# one the next run creates. -test=failure-define fails that run after its
+	# copy, which leaves both of vmsync's on the source for the run after it to
+	# put in order.
+	local theirs_cpt=vmsync-bench-other-tool newest
+	local between="a sync gets past another tool's checkpoint between two of its own"
+	source_checkpoint_drop "$theirs_cpt"
+	if ! out="$(virsh_uri "$SOURCE_URI" checkpoint-create-as "$SOURCE_DOMAIN" "$theirs_cpt" 2>&1)"; then
+		ungraded_row "$sc" "$between" SKIP "the checkpoint could not be planted: $(printf '%s' "$out" | tr '\n,' ' ;' | cut -c1-200)"
 		return 0
 	fi
-	bench_sync "$sc" leftover -verify=fast
-	if bench_sync_ok; then ok=0; else ok=1; fi
-	fo_check "$sc" "a sync clears the job of a vmsync that died here" "$ok" \
-		"exit $RUN_RC. Nothing else ends that job, so every sync of $SOURCE_DOMAIN now fails until somebody runs domjobabort. $(log_reason "$RUN_LOG")"
-	if grep_q 'left its backup job running' "$RUN_LOG"; then ok=0; else ok=1; fi
-	fo_check "$sc" "and says so" "$ok" \
-		"nothing in $RUN_LOG says a job was aborted on the source"
-	if grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
-	fo_check "$sc" "and carries on incrementally" "$ok" \
-		"the run after a killed one was not incremental, so a kill costs a full copy"
-	source_job_end
+	bench_sync "$sc" between-failing "-test=$VMSYNC_TEST_FAILURE_DEFINE"
+	newest="$(source_own_checkpoints | tail -1)"
+	if [ "$RUN_RC" = 0 ] || [ "$(source_own_checkpoints | wc -l)" != 2 ] ||
+		[ "$(virsh_uri "$SOURCE_URI" checkpoint-parent "$SOURCE_DOMAIN" "$newest" 2>/dev/null | tr -d '[:space:]')" != "$theirs_cpt" ]; then
+		ungraded_row "$sc" "$between" SKIP "the failing run (exit $RUN_RC) did not leave two vmsync checkpoints with the planted one between them, so there is nothing to get past"
+	else
+		bench_sync "$sc" between-recovery -verify=fast
+		if bench_sync_ok; then ok=0; else ok=1; fi
+		fo_check "$sc" "$between" "$ok" \
+			"exit $RUN_RC. A backup tool's checkpoint and one sync that failed late now stop every sync of $SOURCE_DOMAIN until somebody runs -reinit. $(log_reason "$RUN_LOG")"
+		if grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "and that sync is incremental" "$ok" \
+			"the run after the failed one was not incremental, so another tool's checkpoint costs a full copy"
+	fi
+	source_checkpoint_drop "$theirs_cpt"
 	return 0
 }
 
@@ -15462,7 +15509,7 @@ generate_report() {
                         echo "|---|---|---|---|---|---|"
                         awk -F, "$REPORT_AWK"'NR>1 && $1=="source-job" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
                 else
-                        section_no_rows_note source-job "opt in with \`--stages source-job\`; it starts backup jobs on the source as another tool, as a vmsync on another machine and as a dead vmsync on this one, and proves vmsync only ever aborts the last. Needs SOURCE_HOST and TAMPER_DISK_DEV, a running source and a shut-off target"
+                        section_no_rows_note source-job "opt in with \`--stages source-job\`; it starts backup jobs on the source as another tool, as a vmsync on another machine and as a dead vmsync on this one, and proves vmsync only ever aborts the last. It then plants another tool's checkpoint between two of vmsync's and proves the next sync gets past it. Needs SOURCE_HOST and TAMPER_DISK_DEV, a running source and a shut-off target"
                 fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."
