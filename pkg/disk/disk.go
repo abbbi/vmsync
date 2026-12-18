@@ -53,6 +53,14 @@ type QcowDisk struct {
 	// further snapshots since the chain's base file itself doesn't change
 	// as more overlays are stacked on top of it.
 	RootSource string
+	// ReplicaPath is the file on the target that already holds this disk's
+	// replica, when the target's definition names it otherwise than RootSource
+	// would: the source's disk file was renamed under it, by a blockpull, a
+	// blockcopy or by hand. Empty in every other case.
+	//
+	// Like RootSource it is filled in by the sync path only (cmd/vmsync's
+	// keepReplicaNames), and read through replicaPath there.
+	ReplicaPath string
 }
 
 // Path is where this disk's file actually is: the backing-chain root when it

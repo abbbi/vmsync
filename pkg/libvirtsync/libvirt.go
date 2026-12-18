@@ -1371,8 +1371,10 @@ func planDefine(exists bool, targetUUID, sourceUUID string, checkpoints int) (de
 }
 
 // DefineDomain (re)defines targetDomainName on target from sourceDomainXML.
-// rootSourceByLiveSource maps each disk's live source path to its resolved
-// backing-chain root file (see disk.QcowDisk.RootSource) -- passed straight
+// rootSourceByLiveSource maps each disk's live source path to the path its
+// replica is named after: its resolved backing-chain root file (see
+// disk.QcowDisk.RootSource), or the replica file it kept when the source's
+// disk file was renamed (disk.QcowDisk.ReplicaPath). It is passed straight
 // through to replaceDomainDiskPath so the domain definition names disks the
 // same way the actual data copy does. This runs independently of
 // targetDiskPath (which only controls relocation to a different directory):

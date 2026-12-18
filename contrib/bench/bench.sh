@@ -13732,6 +13732,84 @@ target_aside_count() {
 	run_shell_on "$TARGET_HOST" no "ls -d ${TARGET_DISK_PATH}/$1.vmsync-replaced-* 2>/dev/null | wc -l" 2>/dev/null | tr -d '[:space:]'
 }
 
+# ignore_disk_renamed_phase SCENARIO DEV FILE -- inside 28g: the source's disk
+# file is renamed under its replica.
+#
+# `virsh blockpull` flattens an external snapshot upwards: the overlay becomes
+# the disk's only file, and the file the replica was named after goes out of
+# use. libvirt carries the checkpoint's bitmap across the pull, so nothing but
+# the name stands between the pair and an incremental sync. vmsync has to keep
+# the replica under the file its own definition names (keepReplicaNames in
+# cmd/vmsync), or every sync is refused for a "missing" replica until a full
+# copy is made.
+#
+# ON THE DISK 28g PLANTED, for the reason that phase gives: pulling a fixture's
+# own disk would copy all of its data into a new file and leave the VM on it.
+#
+# IT PUTS THE NAME BACK before returning, with a blockcopy onto the original
+# file name. The exclusion checks that follow look for the replica by the name
+# of the source's file, and an excluded disk has no definition entry to keep a
+# name in.
+#
+# Returns non-zero when the name could not be put back, so the caller stands its
+# remaining checks down rather than asking them about a file the disk is not on.
+ignore_disk_renamed_phase() {
+	local sc="$1" qdev="$2" qfile="$3"
+	local ok out other
+	local pulled="${qfile%.qcow2}.pulled"
+	local label="a sync stays incremental after the source's disk file is renamed"
+	local -a spec=(--diskspec "${qdev},snapshot=external,file=${pulled}")
+
+	# snapshot=no for every other disk: a lone --diskspec does not stop libvirt
+	# snapshotting the rest of the domain. --no-metadata, so nothing is left in
+	# libvirt's snapshot list for a later stage to trip over.
+	while read -r other; do
+		[ -n "$other" ] || continue
+		[ "$other" = "$qdev" ] && continue
+		spec+=(--diskspec "${other},snapshot=no")
+	done < <(domain_disk_devs "$SOURCE_URI" "$SOURCE_DOMAIN")
+
+	if ! out="$(virsh_uri "$SOURCE_URI" snapshot-create-as --domain "$SOURCE_DOMAIN" --name vmsync-bench-pulled \
+		--disk-only --atomic --no-metadata "${spec[@]}" 2>&1)" ||
+		! out="$(virsh_uri "$SOURCE_URI" blockpull "$SOURCE_DOMAIN" "$qdev" --wait 2>&1)"; then
+		ungraded_row "$sc" "$label" SKIP "could not snapshot and pull $qdev: $(printf '%s' "$out" | tr '\n,' ' ;' | cut -c1-200)"
+	elif [ "$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$qdev")" != "$pulled" ] ||
+		[ "$(disk_backing_depth "$SOURCE_URI" "$SOURCE_DOMAIN" "$qdev")" != 0 ]; then
+		ungraded_row "$sc" "$label" SKIP "the pull did not leave $qdev on $pulled alone, so its file was not renamed"
+	else
+		bench_sync "$sc" renamed -verify=fast
+		if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "$label" "$ok" \
+			"exit=$RUN_RC. A blockpull on the source now costs a full copy of the VM, and stops replication until somebody runs -reinit. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		if target_file_exists "$(basename "$qfile")" && ! target_file_exists "$(basename "$pulled")"; then ok=0; else ok=1; fi
+		fo_check "$sc" "and the replica keeps the file its definition names" "$ok" \
+			"the replica of $qdev is not $(basename "$qfile") alone in the replica's disk directory on $TARGET_HOST. A second file means a full copy was made under the new name; a renamed one leaves the definition naming a file that is gone until the run ends"
+	fi
+
+	# The name back, whatever happened above. Two states to leave from: a pull
+	# that did not happen leaves the overlay on top of the old file, and a
+	# commit folds it back in. A pull that did happen leaves the old file out of
+	# the chain and in the way, so it is removed and the disk copied onto its
+	# name.
+	if [ "$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$qdev")" != "$qfile" ]; then
+		if [ "$(disk_backing_depth "$SOURCE_URI" "$SOURCE_DOMAIN" "$qdev")" != 0 ]; then
+			virsh_uri "$SOURCE_URI" blockcommit "$SOURCE_DOMAIN" "$qdev" --active --pivot --wait >/dev/null 2>&1 || true
+		else
+			run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$qfile'" >/dev/null 2>&1 || true
+			virsh_uri "$SOURCE_URI" blockcopy "$SOURCE_DOMAIN" "$qdev" "$qfile" --wait --pivot --transient-job >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ "$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$qdev")" != "$qfile" ]; then
+		# The stage's trap deletes IGNORE_DISK_FILE after detaching the disk, so
+		# it has to name the file the disk is really on.
+		IGNORE_DISK_FILE="$pulled"
+		run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$qfile'" >/dev/null 2>&1 || true
+		return 1
+	fi
+	run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$pulled'" >/dev/null 2>&1 || true
+	return 0
+}
+
 # ignore_disk_aside_phase SCENARIO SRC_DISK_DIR -- 28g: the replica file of a
 # disk that stops being copied.
 #
@@ -13848,6 +13926,14 @@ ignore_disk_aside_phase() {
 			fo_check "$sc" "the adopted disk has a replica file of its own" "$ok" \
 				"no $qbase in the replica's disk directory on $TARGET_HOST, so there is nothing for the exclusion below to displace and every check after this one would pass on an absence"
 		fi
+	fi
+
+	# The source's disk file renamed under its replica, asked while the planted
+	# disk is still one this pair copies. ignore_disk_renamed_phase says why it
+	# has to hand the file name back as it found it.
+	if [ "$ok" = 0 ] && ! ignore_disk_renamed_phase "$sc" "$qdev" "$qfile"; then
+		ok=1
+		ungraded_row "$sc" "a sync excluding a previously replicated disk succeeds" SKIP "the planted disk's file name could not be put back after the rename checks, and the exclusion looks for the replica by that name"
 	fi
 
 	if [ "$ok" = 0 ]; then

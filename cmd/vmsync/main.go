@@ -2598,7 +2598,7 @@ func ensureTargetDiskDirs(ctx context.Context, client util.CommandRunner, cfg sy
 	// one mkdir per DIRECTORY rather than one per disk.
 	done := make(map[string]bool, len(disks))
 	for _, d := range disks {
-		dir := path.Dir(util.SetTargetPath(cfg.TargetDiskPath, d.RootSource))
+		dir := path.Dir(replicaPath(cfg, d))
 		if done[dir] {
 			continue
 		}
@@ -4535,6 +4535,17 @@ func run(cfg syncConfig) (runErr error) {
 	// answer beside the replica rather than in whatever kept the run's stdout.
 	var displaced leftoverSweep
 
+	// Which file is each disk's replica. Decided here, before the first path on
+	// the target is built: everything below asks replicaPath, and -force-clean
+	// removes the definition this reads. See replicapath.go.
+	definedOnTarget, err := replicaDisksOnTarget(tgtMgr, cfg.TargetDomain)
+	if err != nil {
+		return err
+	}
+	if err := keepReplicaNames(ctx, targetSSHClient, cfg, qcowDisks, definedOnTarget); err != nil {
+		return err
+	}
+
 	// BEFORE the recorder, and the ordering is load-bearing: the journal's root
 	// is the directory the disks live in, and it creates that directory unowned.
 	// See ensureTargetDiskDirs for what the other order leaves behind.
@@ -4564,7 +4575,7 @@ func run(cfg syncConfig) (runErr error) {
 		}
 	}
 
-	journal := newRecorder(cfg, targetSSHClient, util.SetTargetPath(cfg.TargetDiskPath, qcowDisks[0].RootSource), cfg.TargetDomain)
+	journal := newRecorder(cfg, targetSSHClient, replicaPath(cfg, qcowDisks[0]), cfg.TargetDomain)
 	syncIntent := map[string]string{
 		"mode":          syncJournalMode(cfg),
 		"source":        util.ReplicaHost(cfg.SourceURI, cfg.LocalHostName) + ":" + cfg.SourceDomain,
@@ -5598,13 +5609,13 @@ func run(cfg syncConfig) (runErr error) {
 		// deliberately somebody's decision, not a background job's.
 		if len(qcowDisks) > 0 {
 			if err := sweepRestorePointsForReinit(ctx, cfg, targetSSHClient,
-				util.SetTargetPath(cfg.TargetDiskPath, qcowDisks[0].RootSource)); err != nil {
+				replicaPath(cfg, qcowDisks[0])); err != nil {
 				return err
 			}
 		}
 
 		for _, d := range qcowDisks {
-			reinitTargetPath := util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+			reinitTargetPath := replicaPath(cfg, d)
 
 			// Nothing to replace is an ordinary state, not a failure, and it
 			// has to be checked rather than shrugged off by the command:
@@ -5724,7 +5735,7 @@ func run(cfg syncConfig) (runErr error) {
 	if parent == "" {
 		// Preflight for full sync: fail before sync operations if target disk path exists.
 		for _, d := range qcowDisks {
-			targetPath = util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+			targetPath = replicaPath(cfg, d)
 			trace.Info("Using target", "path", targetPath, "disk", d.TargetDev)
 			// The directories were created, owned, by ensureTargetDiskDirs
 			// before anything in this run wrote to the target. Creating them
@@ -5887,7 +5898,7 @@ func run(cfg syncConfig) (runErr error) {
 				}
 				writtenAt := util.ParseReplicaWrittenAt(writtenAtRaw)
 				for _, d := range qcowDisks {
-					targetPath = util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+					targetPath = replicaPath(cfg, d)
 					// Deliberately still one stat per disk, and still a hard
 					// error: on an incremental sync a MISSING target file is
 					// a real problem, and the tolerant batch form used for
@@ -6037,7 +6048,7 @@ func run(cfg syncConfig) (runErr error) {
 			// and incompleteReplicaRefusal.
 			present := ""
 			for _, d := range qcowDisks {
-				p := util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+				p := replicaPath(cfg, d)
 				exists, exErr := util.RemotePathExists(ctx, targetSSHClient, p)
 				if exErr != nil {
 					// Same posture as the preflight above: this gates a
@@ -7210,7 +7221,7 @@ func run(cfg syncConfig) (runErr error) {
 		// unrelated to this run's own delta.
 		//
 		// Avoid datarace in this goroutine by declaring targetPath as local var instead of a shared one
-		targetPath := util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+		targetPath := replicaPath(cfg, d)
 		res.targetPath = targetPath
 
 		// One expression decides both whether to skip and whether anything
@@ -8217,7 +8228,7 @@ func run(cfg syncConfig) (runErr error) {
 	targetDiskPaths := make([]string, 0, len(qcowDisks))
 	stamps := make([]stampDisk, 0, len(qcowDisks))
 	for _, d := range qcowDisks {
-		p := util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+		p := replicaPath(cfg, d)
 		targetDiskPaths = append(targetDiskPaths, p)
 		stamps = append(stamps, stampDisk{dev: d.TargetDev, path: p})
 	}
@@ -8349,7 +8360,7 @@ func run(cfg syncConfig) (runErr error) {
 		// the image size, while a compare can run for minutes, and a crash in
 		// between would lose the restore point for no benefit. What verify
 		// found is recorded on the sidecar instead.
-		if err := rp.take(ctx, util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)); err != nil {
+		if err := rp.take(ctx, replicaPath(cfg, d)); err != nil {
 			return err
 		}
 		if cfg.TestFault == libvirtsync.TestFaultCorruptAfterCommit {
@@ -8876,15 +8887,15 @@ func run(cfg syncConfig) (runErr error) {
 		return fmt.Errorf("update sync metadata (checkpoint=%s): %w", effectiveCheckpoint, err)
 	}
 
-	// Maps each disk's live Source path to its resolved backing-chain root
-	// file, so DefineDomain names the disk in the target's domain XML the
-	// same way the actual data copy already does (see
-	// disk.QcowDisk.RootSource's own doc comment) -- otherwise, whenever an
-	// external snapshot exists, the domain definition and the real
-	// replicated file would silently disagree on the disk's name.
+	// Maps each disk's live Source path to the path its replica is named
+	// after (replicaNamedAfter), so DefineDomain names the disk in the
+	// target's domain XML the same way the data copy does. Otherwise the
+	// definition and the replicated file disagree on the disk's name as soon
+	// as the source sits on an external snapshot, or its disk file was
+	// renamed under a replica that kept its own.
 	rootSourceByLiveSource := make(map[string]string, len(qcowDisks))
 	for _, d := range qcowDisks {
-		rootSourceByLiveSource[d.Source] = d.RootSource
+		rootSourceByLiveSource[d.Source] = replicaNamedAfter(d)
 	}
 	// The second lock gate. DefineDomain undefines the target and defines it
 	// again from this run's XML, so it decides what the replica IS -- its role,

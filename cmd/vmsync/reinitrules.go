@@ -80,7 +80,7 @@ func leftForMissingTarget(ctx context.Context, tgtMgr *libvirtsync.Manager, srcD
 	}
 	targetDisk := ""
 	for _, d := range disks {
-		p := util.SetTargetPath(cfg.TargetDiskPath, d.RootSource)
+		p := replicaPath(cfg, d)
 		present, err := util.RemotePathExists(ctx, target, p)
 		if err != nil {
 			return "", err
@@ -159,7 +159,7 @@ func refuseReinitOverSourceDisk(ctx context.Context, source, target commandRunne
 	targetPaths := make([]string, 0, len(disks))
 	for _, d := range disks {
 		sourceFiles = append(sourceFiles, d.RootSource)
-		targetPaths = append(targetPaths, util.SetTargetPath(cfg.TargetDiskPath, d.RootSource))
+		targetPaths = append(targetPaths, replicaPath(cfg, d))
 	}
 	own := sourceDiskAtTargetPath(sourceFiles, targetPaths)
 	if own == "" {
