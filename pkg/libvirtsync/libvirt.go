@@ -1370,6 +1370,77 @@ func planDefine(exists bool, targetUUID, sourceUUID string, checkpoints int) (de
 	return definePlanInPlace, "name and uuid match and nothing needs clearing"
 }
 
+// ErrTargetCannotBeRedefined marks every refusal redefineRefusal produces, so a
+// caller can tell "the target is in a state only an operator can change" from a
+// sync that failed.
+//
+// cmd/vmsync's main() does not count it towards -reinit-after-failures, for the
+// reason it gives for the role gate: the rebuild that counter would force is
+// refused by the same check, so the count could only climb, and the first sync
+// after the operator cleared the state would be a full copy nobody needed.
+var ErrTargetCannotBeRedefined = errors.New("the target domain cannot be redefined as it stands")
+
+// redefineRefusal says why a domain's definition must not be replaced, and nil
+// when it may be.
+//
+// A MANAGED SAVE IMAGE is the dangerous one. A managedsave'd domain reports as
+// shut off, and libvirt restores from the image on the next start, ignoring the
+// definition just written: the replica would resume the old guest's RAM and
+// device state on top of disks a sync has replaced.
+//
+// SNAPSHOTS each embed the replica's old definition and name state in disks a
+// sync replaces. libvirt will not undefine around them unless told to drop
+// their records, which only -force-clean does (cmd/vmsync's
+// forceCleanTargetDomain).
+//
+// Pure, so both messages are testable. domainRedefineRefusal asks libvirt.
+func redefineRefusal(name string, hasManagedSave bool, snapshots int) error {
+	if hasManagedSave {
+		return fmt.Errorf("%w: %s has a managed save image. libvirt would restore that saved RAM and device state on the next start and ignore the definition a sync writes, on top of disks the sync has replaced. Discard it first ('virsh -c <target-uri> managedsave-remove %s'), or start the replica once with --force-boot",
+			ErrTargetCannotBeRedefined, name, name)
+	}
+	if snapshots > 0 {
+		return fmt.Errorf("%w: %s has %d snapshot(s). Each one describes the replica as it was and names state in disks a sync replaces, and reverting to one afterwards would resurrect a definition that no longer matches them. Remove them first ('virsh -c <target-uri> snapshot-delete %s --snapshotname <name> --metadata' for each)",
+			ErrTargetCannotBeRedefined, name, snapshots, name)
+	}
+	return nil
+}
+
+// domainRedefineRefusal asks libvirt the two things redefineRefusal decides on.
+func domainRedefineRefusal(d *libvirt.Domain, name string) error {
+	hasSave, err := d.HasManagedSaveImage(0)
+	if err != nil {
+		return fmt.Errorf("check whether target domain %s has a managed save image: %w", name, err)
+	}
+	snapshots, err := d.SnapshotNum(0)
+	if err != nil {
+		return fmt.Errorf("count target domain %s's snapshots: %w", name, err)
+	}
+	return redefineRefusal(name, hasSave, snapshots)
+}
+
+// TargetAllowsRedefine reports, before a sync starts, what DefineDomain would
+// refuse at its end. nil when the target domain does not exist yet.
+//
+// DefineDomain runs last, after the copy and the commit. A target it will
+// refuse is therefore one every run writes into before failing, and one a
+// rebuild displaces before failing. The answer is known from the start.
+func TargetAllowsRedefine(target *Manager, name string) error {
+	exists, err := DomainExists(target.Conn, name)
+	if err != nil {
+		return fmt.Errorf("check whether target domain %s exists: %w", name, err)
+	}
+	if !exists {
+		return nil
+	}
+	d, err := target.Conn.LookupDomainByName(name)
+	if err != nil {
+		return fmt.Errorf("look up target domain %s: %w", name, err)
+	}
+	defer d.Free()
+	return domainRedefineRefusal(d, name)
+}
+
 // DefineDomain (re)defines targetDomainName on target from sourceDomainXML.
 // rootSourceByLiveSource maps each disk's live source path to the path its
 // replica is named after: its resolved backing-chain root file (see
@@ -1449,40 +1520,13 @@ func DefineDomain(target *Manager, targetDomainName string, sourceDomainXML stri
 			return fmt.Errorf("target domain %s is running, refusing to undefine/redefine its persistent definition while active -- shut it down before syncing", targetDomainName)
 		}
 
-		// The two refusals below used to be LIBVIRT's, inherited as side
-		// effects of the undefine. The define path has neither, so replacing
-		// an existing definition in place would silently proceed past both --
-		// and in the managed-save case that is worse than the window being
-		// closed. They are made explicit so the behaviour no longer depends on
-		// which path a run happens to take, and so the message names the
-		// remedy rather than leaving libvirt's own wording to explain it.
-		//
-		// MANAGED SAVE is the dangerous one. A managedsave'd domain reports as
-		// SHUT OFF, so the active check above does not catch it, and libvirt
-		// restores from the save image on the next start -- ignoring the
-		// definition just written. The replica would resume the old guest's
-		// RAM, device state and view of its disks on top of disks this run has
-		// just overwritten wholesale.
-		hasSave, saveErr := d.HasManagedSaveImage(0)
-		if saveErr != nil {
-			return fmt.Errorf("check whether target domain %s has a managed save image: %w", targetDomainName, saveErr)
-		}
-		if hasSave {
-			return fmt.Errorf("target domain %s has a managed save image, refusing to redefine it: libvirt would restore that saved RAM and device state on the next start and ignore the definition written here, on top of disks this sync has replaced. Discard it first ('virsh -c <target-uri> managedsave-remove %s'), or start the replica once with --force-boot", targetDomainName, targetDomainName)
-		}
-
-		// SNAPSHOTS: libvirt refuses to undefine an inactive domain that has
-		// snapshot metadata unless DOMAIN_UNDEFINE_SNAPSHOTS_METADATA is
-		// passed, which vmsync does not pass anywhere. So this is today's
-		// behaviour made explicit rather than a new restriction: each snapshot
-		// embeds the replica's old definition and names state in disks that
-		// are being replaced, so leaving them is not an option either.
-		snapshots, snapErr := d.SnapshotNum(0)
-		if snapErr != nil {
-			return fmt.Errorf("count target domain %s's snapshots: %w", targetDomainName, snapErr)
-		}
-		if snapshots > 0 {
-			return fmt.Errorf("target domain %s has %d snapshot(s), refusing to redefine it: each one describes the replica as it was and names state in disks this sync replaces, and reverting to one afterwards would resurrect a definition that no longer matches them. Remove them first ('virsh -c <target-uri> snapshot-delete %s --snapshotname <name> --metadata' for each)", targetDomainName, snapshots, targetDomainName)
+		// Asked at the START of a run as well (TargetAllowsRedefine), which is
+		// where an operator should meet it. Asked again here because the copy
+		// in between can take hours and nothing stops somebody snapshotting or
+		// saving the replica meanwhile. The define path below has neither
+		// refusal of its own; only libvirt's undefine had them, as a side effect.
+		if err := domainRedefineRefusal(d, targetDomainName); err != nil {
+			return err
 		}
 
 		// Counted, not listed: any checkpoint metadata at all keeps the

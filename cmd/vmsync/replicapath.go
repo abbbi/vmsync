@@ -176,3 +176,27 @@ func replicaDisksOnTarget(tgtMgr *libvirtsync.Manager, domain string) ([]disk.Qc
 	}
 	return disks, nil
 }
+
+// formerReplicaFiles lists the disk files the target's definition names for the
+// disks this run copies, where they are not the files the run writes to.
+//
+// -force-clean removes that definition, and with it the only record of such a
+// file. The usual one is the overlay an external snapshot of the replica
+// creates: libvirt points the definition at it and leaves the replica's own
+// file underneath, so the rebuild replaces the file underneath and nothing
+// names the overlay again.
+func formerReplicaFiles(cfg syncConfig, disks, definedOnTarget []disk.QcowDisk) []string {
+	defined := make(map[string]string, len(definedOnTarget))
+	for _, td := range definedOnTarget {
+		defined[td.TargetDev] = td.Source
+	}
+	var left []string
+	for _, d := range disks {
+		file := defined[d.TargetDev]
+		if d.TargetDev == "" || file == "" || path.Clean(file) == path.Clean(replicaPath(cfg, d)) {
+			continue
+		}
+		left = append(left, file)
+	}
+	return left
+}

@@ -3622,10 +3622,128 @@ define_metadata_subtest() {
 	fi
 }
 
+# Stage 5d: a snapshot on the replica.
+#
+# THE CLAIM: a target that DefineDomain will refuse to redefine is refused at the
+# START of a run, before anything is copied or set aside, and -force-clean is
+# the verb that clears it.
+#
+# DefineDomain refuses a target that has a snapshot (or a managed save image),
+# and it runs last. Asked only there, every sync copies and commits before it
+# fails, and a -reinit sets the replica aside and copies the whole VM before it
+# fails -- which -reinit-after-failures then repeats at every run, one more
+# full-size aside each time.
+#
+# An EXTERNAL snapshot, because that is the kind nothing else catches. It leaves
+# the replica's disk file alone and only points the definition at a new overlay,
+# so the out-of-band-write check has nothing to see. An internal one writes into
+# the disk file and is refused by that check already.
+#
+# ON THE REPLICA, which is the bench's own, and never on the source. The overlay
+# files are removed on the way out, and so is the snapshot's record if a check
+# stood down before -force-clean could remove it.
+stage_define_domain_snapshot() {
+	local sc=define-snapshot snap=vmsync-bench-replica-snap
+	local ok out before overlays chain asides f
+
+	log "--- Stage 5d: a snapshot on the replica ---"
+	if [ "$DRY_RUN" = yes ]; then
+		results_row "$CSV" "$sc" result DRYRUN "" "" "" "" "" "SKIP dry run"
+		return 0
+	fi
+	stage_needs_target_shutoff "$CSV" define-precondition "stage define (5d)" || return 0
+
+	bench_sync "$sc" baseline
+	if ! bench_sync_ok; then
+		ungraded_row "$sc" "a sync is refused before it copies anything" SKIP "the baseline sync failed, so a refusal below would prove nothing. $(log_reason "$RUN_LOG")"
+		return 0
+	fi
+
+	before="$(target_disk_paths)"
+	if ! out="$(virsh_uri "$TARGET_URI" snapshot-create-as --domain "$TARGET_DOMAIN" --name "$snap" --disk-only --atomic 2>&1)"; then
+		ungraded_row "$sc" "a sync is refused before it copies anything" SKIP "could not snapshot $TARGET_DOMAIN: $(printf '%s' "$out" | tr '\n,' ' ;' | cut -c1-200)"
+		return 0
+	fi
+	# What the definition names now and did not before: the overlays libvirt
+	# made, which are this stage's to delete.
+	overlays="$(target_disk_paths | grep -vxF -f <(printf '%s\n' "$before") || true)"
+	chain="$(vmsync_checkpoint_count "$SOURCE_URI" "$SOURCE_DOMAIN")"
+	asides="$(define_snapshot_asides "$before")"
+
+	# -reinit-after-failures=1, so that a refusal counted as a failure shows:
+	# the very next run would then be a forced rebuild.
+	bench_sync "$sc" refused -reinit-after-failures=1
+	ok=1
+	if [ "$RUN_RC" != 0 ] && grep_q 'cannot be redefined as it stands' "$RUN_LOG" &&
+		! grep_q -E 'starting (incremental|full) pull backup' "$RUN_LOG"; then ok=0; fi
+	fo_check "$sc" "a sync is refused before it copies anything" "$ok" \
+		"exit $RUN_RC. A snapshot on the replica has to stop the run at its start: met at the final redefine, every run copies and commits first. $(log_reason "$RUN_LOG")"
+	if [ "$(vmsync_checkpoint_count "$SOURCE_URI" "$SOURCE_DOMAIN")" = "$chain" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "and the source's checkpoint chain did not move" "$ok" \
+		"the source had $chain vmsync checkpoint(s) before the refused run and has $(vmsync_checkpoint_count "$SOURCE_URI" "$SOURCE_DOMAIN") after it"
+	case "$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" failure_count)" in
+	'' | 0) ok=0 ;;
+	*) ok=1 ;;
+	esac
+	fo_check "$sc" "and the refusal is not counted as a failure" "$ok" \
+		"failure_count is $(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" failure_count). Counted, it forces a rebuild that the same snapshot refuses, and a full copy once the snapshot is gone"
+
+	bench_sync "$sc" refused-reinit -reinit
+	ok=1
+	if [ "$RUN_RC" != 0 ] && grep_q 'cannot be redefined as it stands' "$RUN_LOG" &&
+		[ "$(define_snapshot_asides "$before")" = "$asides" ] &&
+		[ -z "$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_incomplete)" ]; then ok=0; fi
+	fo_check "$sc" "a -reinit is refused too, with nothing set aside" "$ok" \
+		"exit $RUN_RC, $(define_snapshot_asides "$before") aside(s) where there were $asides, replica_incomplete='$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_incomplete)'. A rebuild that fails at the redefine has already displaced the replica and marked it incomplete. $(log_reason "$RUN_LOG")"
+
+	bench_sync "$sc" force-clean -force-clean
+	ok=1
+	if bench_sync_ok && [ -z "$(virsh_uri "$TARGET_URI" snapshot-list "$TARGET_DOMAIN" --name 2>/dev/null | tr -d '[:space:]')" ]; then ok=0; fi
+	fo_check "$sc" "-force-clean removes the replica with its snapshot and rebuilds it" "$ok" \
+		"exit $RUN_RC. It is the verb for a target whose definition is the obstacle, and nothing else in vmsync clears this one. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	if grep_q 'removed definition named disk files' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "and names the overlay it leaves on the target" "$ok" \
+		"nothing in $RUN_LOG names the snapshot's overlay, and the definition that pointed at it is gone, so nothing will ever name it again"
+
+	bench_sync "$sc" after
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "and the next sync is incremental" "$ok" \
+		"exit $RUN_RC. $(log_reason "$RUN_LOG")"
+
+	# The way out, whatever happened above. A record -force-clean did not
+	# remove is dropped, and one ordinary sync puts the definition back on the
+	# replica's own files before the overlays it named are deleted.
+	if [ -n "$(virsh_uri "$TARGET_URI" snapshot-list "$TARGET_DOMAIN" --name 2>/dev/null | tr -d '[:space:]')" ]; then
+		virsh_uri "$TARGET_URI" snapshot-delete "$TARGET_DOMAIN" "$snap" --metadata >/dev/null 2>&1 || true
+		bench_sync "$sc" heal
+	fi
+	while read -r f; do
+		[ -n "$f" ] || continue
+		# </dev/null: ssh reads stdin, which here is the rest of the list.
+		ssh_host_cmd "$TARGET_HOST" "rm -f '$f'" </dev/null >/dev/null 2>&1 || true
+	done <<<"$overlays"
+	sweep_replaced_disks
+	return 0
+}
+
+# define_snapshot_asides PATHS -- how many displaced sets sit beside the given
+# replica disk paths, one path a line.
+define_snapshot_asides() {
+	local path n=0 count
+	while read -r path; do
+		[ -n "$path" ] || continue
+		# </dev/null: ssh reads stdin, which here is the rest of the list.
+		count="$(ssh_host_cmd "$TARGET_HOST" "ls -d '${path}'.vmsync-replaced-* 2>/dev/null | wc -l" </dev/null 2>/dev/null | tr -d '[:space:]')"
+		n=$((n + ${count:-0}))
+	done <<<"$1"
+	printf '%s\n' "$n"
+}
+
 stage_define_domain() {
         log "=== Stage 5: DefineDomain redefine/rollback coverage ==="
         stage_define_domain_uuid_collision
         stage_define_domain_rollback
+        stage_define_domain_snapshot
         return 0
 }
 
@@ -14780,7 +14898,7 @@ stage_pattern() {
 	checksum) printf '^checksum$' ;;
 	reinit) printf '^reinit-after-failures$' ;;
 	snapshot) printf '^ext-snapshot$' ;;
-	define) printf '^define-(uuid-collision|rollback|metadata|precondition)$' ;;
+	define) printf '^define-(uuid-collision|rollback|metadata|snapshot|precondition)$' ;;
 	failover) printf '^failover$' ;;
 	fence-agent) printf '^fence-agent$' ;;
 	verify-long) printf '^verify-long$' ;;
@@ -15275,13 +15393,13 @@ generate_report() {
                 # same as "this did not run". Capturing also keeps the row
                 # filter in ONE place -- a guard with its own copy drifts.
                 local define_rows
-                define_rows="$(awk -F, "$REPORT_AWK"'NR>1 && ($1=="define-uuid-collision" || $1=="define-rollback" || $1=="define-metadata" || $1=="define-precondition") { printf "| %s | %s | %s | %s | %s | %s | %s |\n", verdict($9), $1, $2, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV")"
+                define_rows="$(awk -F, "$REPORT_AWK"'NR>1 && ($1=="define-uuid-collision" || $1=="define-rollback" || $1=="define-metadata" || $1=="define-snapshot" || $1=="define-precondition") { printf "| %s | %s | %s | %s | %s | %s | %s |\n", verdict($9), $1, $2, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV")"
                 if [ -n "$define_rows" ]; then
                         echo "| result | test | phase | exit | wall (s) | detail | log |"
                         echo "|---|---|---|---|---|---|---|"
                         printf '%s\n' "$define_rows"
                 else
-                        section_no_rows_note define "opt in with \`--stages define\`; it exercises DefineDomain directly -- uuid collisions, rollback on a bad redefine, and metadata round-tripping"
+                        section_no_rows_note define "opt in with \`--stages define\`; it exercises DefineDomain directly -- uuid collisions, rollback on a bad redefine, metadata round-tripping, and a snapshot on the replica, which has to be refused before anything is copied"
                 fi
                 echo
                 echo "## Stage 6: failover, fencing, and the way back"

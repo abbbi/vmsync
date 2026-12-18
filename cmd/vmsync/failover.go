@@ -1111,7 +1111,16 @@ func forceCleanTargetDomain(tgtMgr *libvirtsync.Manager, cfg syncConfig) error {
 	// target acquires whenever it has previously been a SOURCE, i.e. exactly
 	// the far end of an inverted pair. Same pair of flags, same reasons, as
 	// DefineDomain's own undefine.
-	if err := dom.UndefineFlags(libvirt.DOMAIN_UNDEFINE_KEEP_NVRAM | libvirt.DOMAIN_UNDEFINE_CHECKPOINTS_METADATA); err != nil {
+	//
+	// SNAPSHOTS_METADATA and MANAGED_SAVE are this function's alone. libvirt
+	// refuses to undefine an inactive domain that has snapshots or a managed
+	// save image, and a sync refuses to redefine one (redefineRefusal). Both
+	// belong to the replica this flag discards, so they go with it. Only the
+	// snapshots' records go: an internal snapshot's data stays inside the
+	// disk file the rebuild sets aside, and an external one's overlay stays
+	// on the target, where run() names it (formerReplicaFiles).
+	if err := dom.UndefineFlags(libvirt.DOMAIN_UNDEFINE_KEEP_NVRAM | libvirt.DOMAIN_UNDEFINE_CHECKPOINTS_METADATA |
+		libvirt.DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | libvirt.DOMAIN_UNDEFINE_MANAGED_SAVE); err != nil {
 		return fmt.Errorf("undefine target domain %s: %w", cfg.TargetDomain, err)
 	}
 	trace.Warning("-force-clean: removed the target domain definition; the sync below will define it again from the source",

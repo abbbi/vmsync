@@ -1494,11 +1494,18 @@ func main() {
 		// evidenceProblems, so counting these would make the copy an operator
 		// most needs to be able to promote progressively less promotable the
 		// longer nobody noticed. See ErrServedLive.
+		// A target that cannot be redefined is exempt for the role gate's reason
+		// again: a snapshot or a managed save image on the replica is a state
+		// only an operator removes, and the reinit this counter would force is
+		// refused by the same check. Counted, it would also turn the first sync
+		// after the operator removed it into a full copy that an incremental
+		// would have done. See ErrTargetCannotBeRedefined.
 		if cfg.ReinitAfterFailures > 0 && !isVerifyMismatch(err) &&
 			!errors.Is(err, libvirtsync.ErrRoleRefusesSync) &&
 			!errors.Is(err, libvirtsync.ErrExcludeRefusesSync) &&
 			!errors.Is(err, libvirtsync.ErrVerifyStateRefusesSync) &&
 			!errors.Is(err, libvirtsync.ErrServedLive) &&
+			!errors.Is(err, libvirtsync.ErrTargetCannotBeRedefined) &&
 			!errors.Is(err, nbdsync.ErrExportUnreachable) {
 			if count, rerr := libvirtsync.RecordTargetSyncFailure(cfg.TargetURI, cfg.TargetDomain); rerr != nil {
 				trace.Warning("failed to record sync failure in target metadata", "error", rerr)
@@ -3475,6 +3482,20 @@ func run(cfg syncConfig) (runErr error) {
 		}
 	}
 
+	// What DefineDomain refuses at the END of a run, asked before anything is
+	// read from the source or written to the target: a snapshot or a managed
+	// save image on the target. Met only at the end, every run copies and
+	// commits first, and a rebuild displaces the replica first, for a refusal
+	// that was certain from the start. See targetRedefineGate.
+	redefineWarning, err := targetRedefineGate(libvirtsync.TargetAllowsRedefine(tgtMgr, cfg.TargetDomain), cfg.ForceClean)
+	if err != nil {
+		return err
+	}
+	if redefineWarning != "" {
+		trace.Warning("-force-clean: removing the target domain together with what stops it being redefined",
+			"vm", cfg.TargetDomain, "found", redefineWarning)
+	}
+
 	srcDom, err := srcMgr.LookupDomain(cfg.SourceDomain)
 	if err != nil {
 		return err
@@ -5393,6 +5414,12 @@ func run(cfg syncConfig) (runErr error) {
 		if cfg.ForceClean {
 			if err := forceCleanTargetDomain(tgtMgr, cfg); err != nil {
 				return fmt.Errorf("force-clean: %w", err)
+			}
+			// The removed definition is the only record of these files, so
+			// they are named now or never.
+			if left := formerReplicaFiles(cfg, qcowDisks, definedOnTarget); len(left) > 0 {
+				trace.Warning("-force-clean: the removed definition named disk files that are not where this replica's disks go, so this run does not replace them and they stay on the target. An external snapshot of the replica leaves its overlay this way",
+					"vm", cfg.TargetDomain, "files", strings.Join(left, ", "))
 			}
 		}
 		// Via dropCheckpointChain rather than DeleteAllManagedCheckpoints
