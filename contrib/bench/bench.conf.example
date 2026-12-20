@@ -37,6 +37,15 @@ TARGET_URI="qemu+ssh://root@target-host.example.org/system"
 SOURCE_HOST=source-host.example.org
 TARGET_HOST=target-host.example.org
 
+# The source's libvirt reached over ssh, for the one stage that needs it
+# (relay-keepalive): vmsync runs a relay on the source host only when it
+# reaches that host over ssh. When bench.sh runs on the source host itself
+# this is an ssh connection to that same host, so its own key has to be
+# accepted there. Leave it unset when SOURCE_URI above is a qemu+ssh:// one
+# already: the stage then uses SOURCE_URI. Unset with a local SOURCE_URI,
+# the stage stands down.
+#SOURCE_SSH_URI="qemu+ssh://root@source-host.example.org/system"
+
 # The VM to test. This harness syncs SOURCE_DOMAIN to TARGET_DOMAIN
 # repeatedly, deletes and recreates the target replica many times (-reinit),
 # and deliberately corrupts the target replica's disk during verify-mode

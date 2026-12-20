@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"vmsync/pkg/util"
 )
@@ -168,6 +169,27 @@ func TestBuildStartCommand(t *testing.T) {
 // command except which host the helper's listener binds to (0.0.0.0 by
 // default, 127.0.0.1 when UseSSH is set) -- not the connect target, not the
 // compress/netbuffer arguments, not the pidfile/logfile handling.
+// A relay keeps the helper's own idle lease unless it is told otherwise, and
+// only vmsync's -test=relay-gap tells it otherwise. A helper has to be safe
+// under a driver that never heard of the flag, so an ordinary start command
+// must not carry it.
+func TestBuildStartCommandPassesAnIdleLeaseOnlyWhenAsked(t *testing.T) {
+	const pidFile, logFile = "/run/vmsync-bridge/b.pid", "/run/vmsync-bridge/b.log"
+
+	plain := BuildStartCommand(Config{HelperPath: "/opt/vmsync/vmsync-bridge-helper", Compress: true}, 20200, 10809, pidFile, logFile)
+	if strings.Contains(plain, "idle-timeout") {
+		t.Errorf("an ordinary relay is started with an idle lease of vmsync's choosing; it must keep the helper's default: %s", plain)
+	}
+
+	leased := BuildStartCommand(Config{HelperPath: "/opt/vmsync/vmsync-bridge-helper", Compress: true, IdleTimeout: 2 * time.Minute}, 20200, 10809, pidFile, logFile)
+	// Each argument is quoted on its own, so the flag and its value are looked
+	// for separately and by their order: the flag, its value, then -pidfile.
+	flag, value, pid := strings.Index(leased, "-idle-timeout"), strings.Index(leased, "2m0s"), strings.Index(leased, "-pidfile")
+	if flag < 0 || value < flag || pid < value {
+		t.Errorf("a relay asked for a 2-minute idle lease is not started with -idle-timeout 2m0s ahead of -pidfile: %s", leased)
+	}
+}
+
 func TestBuildStartCommandUseSSHOnlyChangesListenHost(t *testing.T) {
 	base := Config{
 		HelperPath:     "/opt/vmsync/vmsync-bridge-helper",

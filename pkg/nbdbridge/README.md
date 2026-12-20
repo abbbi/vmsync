@@ -227,6 +227,20 @@ was root-caused via a `SIGQUIT` goroutine dump on a stuck sync: the decoder on t
 leg was blocked waiting on data that could never arrive, because the remote helper's own
 relay goroutine, in turn, was waiting on an EOF nothing had sent it either.
 
+### A relay ends itself, and what keeps the source's alive
+
+A relay started on a remote host is detached from the SSH session that started
+it, so it has to be able to end without its driver: it exits once nothing has
+been connected to it for 15 minutes (`-idle-timeout`). An open connection
+suspends that clock entirely.
+
+Relays on the target are started immediately before their one use, so they never
+wait. The relay on the **source** is used twice in a run with `-verify`: for the
+copy, and again for the compare, after the target has hashed and committed what
+was written. vmsync therefore connects to it every 45 seconds for as long as the
+run lasts, with one NBD handshake through the bridge. Nothing extra has to be
+opened in a firewall for this: it is the same port the copy uses.
+
 ## Testing / tuning
 
 Each disk sync logs elapsed time and throughput, to make it easy to compare

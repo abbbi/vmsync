@@ -223,11 +223,34 @@ const (
 	// driver notices it no longer holds the lock. Nothing here unwinds, which
 	// is the point -- an orderly release is the behaviour under test.
 	TestFaultStallAfterLock = "stall-after-lock"
+
+	// TestFaultRelayGap makes the wait between the copy and -verify longer than
+	// the idle lease of the relay on the source host. Like the fault above it
+	// is not a failure: the run is expected to SUCCEED.
+	//
+	// That relay ends itself when nothing has connected to it for its lease,
+	// fifteen minutes, and -verify needs it again after everything the target
+	// does with what was copied. On a disk large enough that takes longer than
+	// the lease, and what keeps the relay there is the keepalive in
+	// cmd/vmsync/relaykeepalive.go. No test disk is that large, and nothing
+	// outside the process can stretch the gap without also stopping the
+	// keepalive: a SIGSTOP freezes both.
+	//
+	// So the fault does the two things a large disk would. It starts the source
+	// relay with a lease of two minutes instead of fifteen, and it waits longer
+	// than that, doing nothing, between the commit and the verify. The
+	// keepalive keeps its shipped period, which is the point: a build without
+	// it, or with one that does not reach the relay, fails the verify.
+	//
+	// Refused without -verify and without a relay on the source (a qemu+ssh
+	// source with -compress or -netbuffer): there would be nothing to outwait,
+	// and the run would pass having tested nothing.
+	TestFaultRelayGap = "relay-gap"
 )
 
 // TestFaults is every accepted -test value, for validation and for the flag's
 // own help text.
-var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock}
+var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap}
 
 // ValidateTestFault reports whether name is an injectable fault. "" is valid
 // and means no injection.

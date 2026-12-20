@@ -136,8 +136,10 @@ func TestEveryReaderOfTheSourceAsksForTheMarkedExport(t *testing.T) {
 		}
 		return true
 	})
-	if readers != 8 {
-		t.Errorf("found %d readers of the source export in %s(), want 8: this test can only vouch for the ones it recognises", readers, runFuncName)
+	// Eight that read a disk, and the keepalive of the relay on the source,
+	// which only completes a handshake but has to name an export to do it.
+	if readers != 9 {
+		t.Errorf("found %d readers of the source export in %s(), want 9: this test can only vouch for the ones it recognises", readers, runFuncName)
 	}
 }
 

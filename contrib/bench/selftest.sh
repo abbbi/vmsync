@@ -3080,6 +3080,192 @@ pf_at() { printf '%s' "$pf_body" | grep -n -- "$1" | sed -n '1s/:.*//p'; }
 check "the transport line is printed before the dry-run skip" yes \
 	"$([ "$(pf_at preflight_transport)" -lt "$(pf_at 'DRY_RUN')" ] && echo yes || echo no)"
 unset -f pf_at
+
+echo
+echo "=== stage 31: the source relay, and the wait it has to outlive ==="
+
+# WHICH URI. vmsync runs a relay on the source only when it reaches that host
+# over ssh, and a harness on the source host reaches it without one
+# (qemu:///system). A stage that took that URI would have nothing to keep
+# alive, so the answer for it has to be nothing, and the stage stands down.
+eval "$(extract "$BENCH" relay_source_uri)"
+s31_uri() {
+	SOURCE_URI="$1"
+	if [ "$2" = UNSET ]; then unset SOURCE_SSH_URI; else SOURCE_SSH_URI="$2"; fi
+	relay_source_uri
+}
+check "a local source URI and no SOURCE_SSH_URI is no ssh URI" "" \
+	"$(s31_uri qemu:///system UNSET)"
+check "SOURCE_SSH_URI is taken when it is set" "qemu+ssh://root@src/system" \
+	"$(s31_uri qemu:///system qemu+ssh://root@src/system)"
+check "a SOURCE_URI that is an ssh one already is taken as it is" "qemu+ssh://root@src/system" \
+	"$(s31_uri qemu+ssh://root@src/system UNSET)"
+check "SOURCE_SSH_URI comes before an ssh SOURCE_URI" "qemu+ssh://u@other/session" \
+	"$(s31_uri qemu+ssh://root@src/system qemu+ssh://u@other/session)"
+check "a SOURCE_SSH_URI that is not an ssh one is no ssh URI" "" \
+	"$(s31_uri qemu:///system qemu:///session)"
+unset -f s31_uri
+unset SOURCE_SSH_URI
+
+# THE COMMAND LINE, through the real nobridge_sync and the real
+# vmsync_common_args: the run under the fault has to be pointed at the ssh URI,
+# carry its own transport and none of the conf's, and leave the usual source
+# URI in place for everything after it.
+eval "$(extract "$BENCH" relay_gap_sync)"
+eval "$(extract "$BENCH" nobridge_sync)"
+run_vmsync() {
+	shift 2
+	vmsync_common_args ""
+	printf '%s\n' "${VMSYNC_ARGS[*]} $*"
+}
+SOURCE_URI=qemu:///system
+TARGET_URI=qemu+ssh://root@tgt/system
+SOURCE_DOMAIN=s31
+TARGET_DOMAIN=s31
+RELAY_SOURCE_URI=qemu+ssh://root@src/system
+BENCH_SYNC_EXTRA=(-compress=zstd -netbuffer=64k,256M -use-ssh -target-disk-owner=off)
+s31_cmd="$(relay_gap_sync relay-keepalive direct)"
+check "the run under the fault reaches the source over ssh" 1 \
+	"$(printf '%s\n' "$s31_cmd" | grep -c -- '-source-uri qemu+ssh://root@src/system ')"
+check "and not by the usual URI as well" 0 \
+	"$(printf '%s\n' "$s31_cmd" | grep -c -- 'qemu:///system')"
+check "it is bridged, verified and under the fault" 1 \
+	"$(printf '%s\n' "$s31_cmd" | grep -c -- ' -compress -verify=fast -test=relay-gap ')"
+check "the conf's own bridge flags are dropped, -use-ssh among them" 0 \
+	"$(printf '%s\n' "$s31_cmd" | grep -cE -- '-compress=zstd|-netbuffer|-use-ssh')"
+check "and its other flags are kept" 1 \
+	"$(printf '%s\n' "$s31_cmd" | grep -c -- ' -target-disk-owner=off$')"
+check "-use-ssh is there when the stage asks for it" 1 \
+	"$(relay_gap_sync relay-keepalive use-ssh -use-ssh | grep -c -- ' -test=relay-gap -use-ssh ')"
+relay_gap_sync relay-keepalive direct >/dev/null
+check "the usual source URI is back once the run is over" qemu:///system "$SOURCE_URI"
+unset -f run_vmsync relay_gap_sync nobridge_sync
+unset s31_cmd RELAY_SOURCE_URI BENCH_SYNC_EXTRA TARGET_URI
+
+# WHAT ONE RUN HAS TO SHOW. Four checks, driven with logs written here. The
+# answers are the ok value each check was given, in order: 0 is a pass, and
+# SKIP is a check recorded as not attempted.
+eval "$(extract "$BENCH" relay_gap_checks)"
+bench_sync_ok() { [ "${RUN_RC:-0}" = 0 ]; }
+log_reason() { :; }
+fo_check() { printf '%s ' "$3"; }
+ungraded_row() { printf '%s ' "$3"; }
+# The labels as well, for the one case below that asks which checks a skipped
+# run was recorded under.
+s31_labels() {
+	fo_check() { printf '[%s] ' "$2"; }
+	ungraded_row() { printf '[%s] ' "$2"; }
+	s31
+	fo_check() { printf '%s ' "$3"; }
+	ungraded_row() { printf '%s ' "$3"; }
+}
+source_qcow_devs() { [ -z "$s31_devs" ] || printf '%s\n' $s31_devs; }
+# s31_log LEASE WAITED DEV... -- a run's log. An empty LEASE leaves the
+# fault's line out.
+s31_log() {
+	local lease="$1" waited="$2" d
+	shift 2
+	{
+		echo "INFO starting incremental pull backup vm=s31"
+		[ -z "$lease" ] || echo "WARNING TEST FAULT relay-gap: waiting between the commit and -verify for longer than the idle lease the source relay was started with. Only the keepalive keeps that relay there for the verify relay_idle_lease_seconds=$lease waiting_seconds=$waited keepalive_every_seconds=45"
+		for d in "$@"; do echo "INFO verify: images match disk=$d"; done
+	} >"$WORK/s31.log"
+}
+s31() {
+	RUN_LOG="$WORK/s31.log"
+	relay_gap_checks relay-keepalive "with -use-ssh" | sed 's/ $//'
+}
+
+RUN_RC=0
+RUN_WALL_SECONDS=176.412
+s31_devs="vda vdb"
+s31_log 120 170 vda vdb
+check "a two-disk run that waited, verified both and missed no keepalive passes all four" "0 0 0 0" "$(s31)"
+
+RUN_RC=1
+check "a run that failed fails the first" "1 0 0 0" "$(s31)"
+RUN_RC=0
+
+s31_log 120 100 vda vdb
+check "a wait shorter than the lease proves nothing" "0 1 0 0" "$(s31)"
+s31_log 120 120 vda vdb
+check "nor does one exactly as long" "0 1 0 0" "$(s31)"
+# A run with no fault line never waited, so it had no relay to ask: its last
+# check is recorded as not attempted rather than passed.
+s31_log "" "" vda vdb
+check "nor does a run with no fault line at all" "0 1 0 SKIP" "$(s31)"
+s31_log "" ""
+RUN_RC=1
+check "a run refused before its wait fails three and passes none" "1 1 1 SKIP" "$(s31)"
+RUN_RC=0
+s31_log 120 170 vda vdb
+RUN_WALL_SECONDS=4.208
+check "nor a run that says it waited and was over before it could have" "0 1 0 0" "$(s31)"
+RUN_WALL_SECONDS=176.412
+
+s31_log 120 170 vda
+check "one disk verified out of two is not every disk" "0 0 1 0" "$(s31)"
+# A device name that begins like another must not answer for it.
+s31_devs="vda vdab"
+s31_log 120 170 vdab
+check "vdab verified does not make vda verified" "0 0 1 0" "$(s31)"
+s31_devs=""
+s31_log 120 170 vda vdb
+check "no disk listed means none was asked for, which is not a pass" "0 0 1 0" "$(s31)"
+s31_devs="vda vdb"
+
+s31_log 120 170 vda vdb
+echo "WARNING the relay on the source host did not answer its keepalive. error=timeout" >>"$WORK/s31.log"
+check "a keepalive that went unanswered is reported, whatever the run did" "0 0 0 1" "$(s31)"
+
+# A RIG THAT CANNOT DO -use-ssh. vmsync refuses the run before it copies
+# anything, and says so in the line that ends it. That is the rig's answer and
+# not vmsync's, so nothing is failed and nothing is passed.
+s31_refused='ERROR sync failed error=nbd bridge requires SSH port forwarding (direct-tcpip channels) to be permitted on src, but a test connection failed: ssh: rejected: administratively prohibited'
+s31_log "" ""
+echo "$s31_refused" >>"$WORK/s31.log"
+RUN_RC=1
+check "a run refused for want of ssh port forwarding skips all four" "SKIP SKIP SKIP SKIP" "$(s31)"
+check "and records them under the names the checks have" \
+	"[with -use-ssh the sync and its verify succeed] [with -use-ssh the run waited longer than the relay's idle lease] [with -use-ssh every disk is verified after the wait] [with -use-ssh the relay answered every keepalive]" \
+	"$(s31_labels)"
+s31_log 120 170 vda vdb
+check "and under the names a run that passes is graded by" \
+	"[with -use-ssh the sync and its verify succeed] [with -use-ssh the run waited longer than the relay's idle lease] [with -use-ssh every disk is verified after the wait] [with -use-ssh the relay answered every keepalive]" \
+	"$(RUN_RC=0; s31_labels)"
+# Only when that refusal is what ended the run: the words alone, in the log of
+# a run that went on, excuse nothing.
+s31_log 120 170 vda
+echo "$s31_refused" >>"$WORK/s31.log"
+RUN_RC=0
+check "the same words in a run that succeeded excuse nothing" "0 0 1 0" "$(s31)"
+unset s31_refused
+unset -f relay_gap_checks bench_sync_ok log_reason source_qcow_devs s31_log s31 s31_labels
+unset s31_devs RUN_RC RUN_WALL_SECONDS RUN_LOG
+# fo_check and ungraded_row were replaced above; the real ones come back for
+# whatever follows.
+eval "$(extract "$BENCH" fo_check)"
+eval "$(extract "$BENCH" ungraded_row)"
+
+# AND THE STAGE ITSELF: both roads to the relay, each followed by its checks,
+# and nothing synced before the stage knows it has an ssh URI.
+s31_code() { extract "$BENCH" stage_relay_keepalive | grep -v '^[[:space:]]*#'; }
+s31_line() { s31_code | grep -n -- "$1" | sed -n '1s/:.*//p'; }
+check "one run under the fault goes without -use-ssh" 1 \
+	"$(s31_code | grep -c 'relay_gap_sync "\$sc" direct$')"
+check "and one goes with it" 1 \
+	"$(s31_code | grep -c 'relay_gap_sync "\$sc" use-ssh -use-ssh$')"
+check "each run is followed by its checks" yes \
+	"$([ "$(s31_line 'relay_gap_sync "\$sc" direct')" -lt "$(s31_line 'relay_gap_checks "\$sc" "without -use-ssh"')" ] \
+		&& [ "$(s31_line 'relay_gap_checks "\$sc" "without -use-ssh"')" -lt "$(s31_line 'relay_gap_sync "\$sc" use-ssh')" ] \
+		&& [ "$(s31_line 'relay_gap_sync "\$sc" use-ssh')" -lt "$(s31_line 'relay_gap_checks "\$sc" "with -use-ssh"')" ] && echo yes || echo no)"
+check "the stage stands down for want of an ssh URI before its first sync" yes \
+	"$([ "$(s31_line 'SKIP no ssh URI for the source')" -lt "$(s31_line 'relay_gap_sync')" ] && echo yes || echo no)"
+check "and for want of a helper on the source" yes \
+	"$([ "$(s31_line 'SKIP no bridge helper on source')" -lt "$(s31_line 'relay_gap_sync')" ] && echo yes || echo no)"
+check "it ends on an ordinary sync from the usual source URI" yes \
+	"$([ "$(s31_line 'relay_gap_checks "\$sc" "with -use-ssh"')" -lt "$(s31_line 'bench_sync "\$sc" usual-source')" ] && echo yes || echo no)"
+unset -f s31_code s31_line
 echo
 if [ "$SKIPPED" -ne 0 ]; then
 	printf '%d passed, %d failed -- the sweep cases were SKIPPED on this machine, so a clean run here does not mean the sweep is safe\n' "$PASS" "$FAIL"

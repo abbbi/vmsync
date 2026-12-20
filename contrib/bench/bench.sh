@@ -141,7 +141,7 @@ STAGES="matrix,verify,reinit,snapshot,journal,retention"
 # The "want ..." list this was first copied from had checksum third, for
 # historical reasons, which made `--stages all` run stage 13 before stage 3
 # while --help promised stage-number order.
-ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job"
+ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job,relay-keepalive"
 
 # INTERRUPTED: vmsync catches SIGINT/SIGTERM itself (cleanup, then a plain
 # os.Exit(1) -- see cmd/vmsync/main.go's own signal handling), so a Ctrl+C
@@ -238,6 +238,7 @@ Options:
                                                      28  ignore-disk
                                                      29  no-helper
                                                      30  source-job
+                                                     31  relay-keepalive
                            Or one of two shorthands, used on their own rather
                            than inside a list:
                              all             every stage above, in that order
@@ -256,12 +257,16 @@ Options:
                            commit-barrier, interrupted-reinit, colocated,
                            leftovers, reinit-order, lock-lease,
                            redefine-probe, reinit-orphan, supervise, exclude,
-                           generation, no-helper and source-job are
-                           opt-in, see below. commit-barrier additionally
+                           generation, no-helper, source-job and
+                           relay-keepalive are opt-in, see below.
+                           commit-barrier additionally
                            needs a source domain with two or more qcow2 disks,
                            and skips cleanly without one. colocated needs
                            TARGET_DISK_PATH set and a target filesystem that
-                           can reflink, and skips cleanly without either)
+                           can reflink, and skips cleanly without either.
+                           relay-keepalive needs the source reached over
+                           ssh, by SOURCE_SSH_URI or by SOURCE_URI itself,
+                           and skips cleanly otherwise)
   --dry-run               print every vmsync command line; touch nothing
                            (no ssh/qemu-io/vmsync calls actually made)
   -h, --help              this text
@@ -5380,7 +5385,7 @@ stage_fence_agent() {
 # counting as one of its own transport runs -- so a full --stages all run
 # reported Stage 1 as FAILED, with a count of "N of M vmsync runs exited
 # non-zero" that no transport combination in the matrix table accounts for.
-NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$)'
+NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$|relay-keepalive$)'
 
 # stage_pattern STAGE -> the regex matching that stage's scenario column.
 # --- Stage 8: verify after a long incremental chain --------------------------
@@ -14886,6 +14891,169 @@ stage_no_helper() {
 	fi
 }
 
+# --- Stage 31: the source relay is still there for the verify ---------------
+#
+# A relay runs on the SOURCE host only when vmsync reaches that host over ssh
+# and the transfer is bridged (-compress or -netbuffer). It ends itself once
+# nothing has connected to it for its idle lease, fifteen minutes, and the
+# verify needs it again after everything the target does with what was copied.
+# On a large disk that takes longer than the lease. What keeps the relay there
+# is vmsync's keepalive (cmd/vmsync/relaykeepalive.go), every 45 seconds.
+#
+# No bench disk makes that wait, so the stage has vmsync make it:
+# -test=relay-gap starts the source relay with a short lease and then waits
+# longer than that lease between the commit and the verify. The keepalive
+# keeps its real period. A vmsync whose keepalive does not reach the relay
+# fails the verify of the run with "connect source nbd ... server
+# disconnected".
+#
+# Two runs, because the keepalive reaches the relay by a different road in
+# each: straight to the source host's bridge port, and with -use-ssh through
+# the ssh connection. The wait is one for the whole run, so on a domain with
+# several disks every one of them is verified after it, and each is asked for
+# by name.
+
+# How this stage reaches the source: over ssh, set by stage_relay_keepalive
+# and read by relay_gap_sync.
+RELAY_SOURCE_URI=""
+
+# relay_source_uri -- a libvirt URI that reaches the source over ssh, or
+# nothing. SOURCE_SSH_URI from bench.conf, else SOURCE_URI when that is an ssh
+# one already. A harness that runs on the source host reaches it without ssh
+# (SOURCE_URI=qemu:///system), and vmsync then has no relay there at all.
+relay_source_uri() {
+	local uri="${SOURCE_SSH_URI:-$SOURCE_URI}"
+	case "$uri" in
+	*+ssh://*) printf '%s\n' "$uri" ;;
+	esac
+}
+
+# relay_gap_sync SCENARIO PHASE [ARGS] -- one sync through a relay on the
+# source, under the fault. The conf's own bridge flags are dropped
+# (nobridge_sync) and -compress put back, because a relay needs a bridged
+# transfer and ARGS decide about -use-ssh.
+relay_gap_sync() {
+	local scenario="$1" phase="$2"
+	shift 2
+	# vmsync_common_args reads SOURCE_URI when the command line is built, so
+	# this local is what points the one run below at the ssh URI.
+	local SOURCE_URI="$RELAY_SOURCE_URI"
+	nobridge_sync "$scenario" "$phase" -compress -verify=fast -test=relay-gap "$@"
+}
+
+# relay_gap_checks SCENARIO VIA -- what the run relay_gap_sync just made has to
+# show. VIA says which road the run took and leads every label, so the two
+# runs' rows stay apart in the report.
+relay_gap_checks() {
+	local sc="$1" via="$2" ok dev label fault lease waited unverified=""
+	local -a devs=()
+	local l_ok="$via the sync and its verify succeed"
+	local l_waited="$via the run waited longer than the relay's idle lease"
+	local l_disks="$via every disk is verified after the wait"
+	local l_alive="$via the relay answered every keepalive"
+
+	# THE RIG, NOT VMSYNC. -use-ssh carries the bridge through ssh port
+	# forwarding, and an sshd that refuses it (AllowTcpForwarding no, or
+	# `restrict` / `no-port-forwarding` on the key) makes vmsync refuse the run
+	# before anything is copied. No run can then say anything about the
+	# keepalive on that road, so the four checks are recorded as not attempted,
+	# under their own names, instead of failed.
+	if ! bench_sync_ok && grep_q 'sync failed error=nbd bridge requires SSH port forwarding' "$RUN_LOG"; then
+		warn "SKIP stage 31 $via: the sshd on the source host refuses ssh port forwarding, which -use-ssh needs, so vmsync refused the run. $(log_reason "$RUN_LOG")"
+		for label in "$l_ok" "$l_waited" "$l_disks" "$l_alive"; do
+			ungraded_row "$sc" "$label" "SKIP" "the sshd on the source host refuses ssh port forwarding; which -use-ssh needs"
+		done
+		return 0
+	fi
+
+	if bench_sync_ok; then ok=0; else ok=1; fi
+	fo_check "$sc" "$l_ok" "$ok" \
+		"exit=$RUN_RC. The run waited longer than the source relay's idle lease before its verify, so a verify that could not reach the source means the keepalive did not keep that relay in use. $(log_reason "$RUN_LOG")"
+
+	# NOT VACUOUS: the run has to have waited, and for longer than the lease
+	# it gave the relay. Both numbers are the run's own, read off the fault's
+	# line, so this stage holds no copy of them that could fall out of step.
+	fault="$(grep -m1 'TEST FAULT relay-gap' "$RUN_LOG" 2>/dev/null || true)"
+	lease="$(printf '%s\n' "$fault" | sed -n 's/.* relay_idle_lease_seconds=\([0-9][0-9]*\).*/\1/p')"
+	waited="$(printf '%s\n' "$fault" | sed -n 's/.* waiting_seconds=\([0-9][0-9]*\).*/\1/p')"
+	ok=1
+	if [ -n "$lease" ] && [ -n "$waited" ] && [ "$waited" -gt "$lease" ] \
+		&& awk -v wall="$RUN_WALL_SECONDS" -v waited="$waited" 'BEGIN { exit !(wall >= waited) }'; then
+		ok=0
+	fi
+	fo_check "$sc" "$l_waited" "$ok" \
+		"the run took ${RUN_WALL_SECONDS}s and the fault's line in $RUN_LOG is: ${fault:-absent}. Without a wait longer than the lease the relay was never at risk, and the check above passed for nothing"
+
+	# Every disk, by name: one verify line somewhere in the log would also be
+	# there on a run that verified the first disk and lost the relay for the
+	# second.
+	mapfile -t devs < <(source_qcow_devs)
+	for dev in ${devs[@]+"${devs[@]}"}; do
+		grep -Eq "verify: images match.* disk=${dev}( |\$)" "$RUN_LOG" 2>/dev/null || unverified="$unverified $dev"
+	done
+	ok=1
+	if [ ${#devs[@]} -gt 0 ] && [ -z "$unverified" ]; then ok=0; fi
+	fo_check "$sc" "$l_disks" "$ok" \
+		"$SOURCE_DOMAIN has ${#devs[@]} qcow2 disk(s) and $RUN_LOG has no 'verify: images match' for:${unverified:- (no disk could be listed; so none was asked for)}"
+
+	# Only a run that waited had a relay to ask. On one that ended before its
+	# wait, "no warning in the log" would pass a question nobody put.
+	if [ -z "$fault" ]; then
+		ungraded_row "$sc" "$l_alive" "SKIP" "the run ended before its wait; so there was no relay to ask"
+		return 0
+	fi
+	if grep_q 'did not answer its keepalive' "$RUN_LOG"; then ok=1; else ok=0; fi
+	fo_check "$sc" "$l_alive" "$ok" \
+		"$RUN_LOG warns that the relay on the source did not answer its keepalive, on a rig where nothing should stop it from answering"
+}
+
+stage_relay_keepalive() {
+	log "=== Stage 31: the source relay is still there for the verify ==="
+	local sc=relay-keepalive ok helper
+
+	if [ "$DRY_RUN" = yes ]; then
+		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
+		return 0
+	fi
+	RELAY_SOURCE_URI="$(relay_source_uri)"
+	if [ -z "$RELAY_SOURCE_URI" ]; then
+		warn "SKIP stage 31: needs a libvirt URI that reaches the source over ssh, because only then does vmsync run a relay on the source host. SOURCE_URI in $CONF is '$SOURCE_URI' and SOURCE_SSH_URI is '${SOURCE_SSH_URI:-unset}'. Set SOURCE_SSH_URI to the same libvirt over ssh, for example qemu+ssh://USER@${SOURCE_HOST:-source-host}/system -- on a harness that runs on the source host, that is an ssh connection to the host itself."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP no ssh URI for the source (SOURCE_SSH_URI)"
+		return 0
+	fi
+	if [ -z "${SOURCE_HOST:-}" ]; then
+		warn "SKIP stage 31: needs SOURCE_HOST in $CONF -- it asks the source host whether vmsync-bridge-helper is there."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP SOURCE_HOST unset"
+		return 0
+	fi
+	helper="$(bridge_helper_path)"
+	if ! run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "test -x '$helper'" </dev/null >/dev/null 2>&1; then
+		warn "SKIP stage 31: no executable $helper on the source host $SOURCE_HOST. The relay on the source is that binary, so this rig has no relay to keep alive."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP no bridge helper on source"
+		return 0
+	fi
+	stage_needs_target_shutoff "$CSV" "$sc" "stage relay-keepalive" || return 0
+
+	# --- 31a: the keepalive goes straight to the source's bridge port -------
+	relay_gap_sync "$sc" direct
+	relay_gap_checks "$sc" "without -use-ssh"
+
+	# --- 31b: and through the ssh connection --------------------------------
+	relay_gap_sync "$sc" use-ssh -use-ssh
+	relay_gap_checks "$sc" "with -use-ssh"
+
+	# --- 31c: the pair goes back to its usual source URI --------------------
+	#
+	# The two runs above recorded the host of the ssh URI as the replica's
+	# source, which is not always the name the conf's own URI records. An
+	# ordinary sync writes the usual one back for the stages after this, and
+	# has to find a chain it can continue.
+	bench_sync "$sc" usual-source
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "an ordinary sync from the usual source URI continues the chain" "$ok" \
+		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. The two runs under the fault each left a checkpoint this one should extend. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+}
+
 stage_pattern() {
 	case "$1" in
 	# Anchored to the named sub-tests rather than a bare ^verify- , so a
@@ -14944,6 +15112,7 @@ stage_pattern() {
 	# target with no helper to compare against), and both belong to its verdict.
 	no-helper) printf '^(no-helper|precondition)$' ;;
 	source-job) printf '^(source-job|precondition)$' ;;
+	relay-keepalive) printf '^(relay-keepalive|precondition)$' ;;
 	supervise) printf '^(supervise|precondition)$' ;;
 	exclude) printf '^(exclude|precondition)$' ;;
 	*) printf '$^' ;; # matches nothing
@@ -14994,6 +15163,7 @@ stage_number() {
 	ignore-disk) printf '28' ;;
 	no-helper) printf '29' ;;
 	source-job) printf '30' ;;
+	relay-keepalive) printf '31' ;;
 	*) printf '?' ;;
 	esac
 }
@@ -15715,6 +15885,17 @@ generate_report() {
                 else
                         section_no_rows_note source-job "opt in with \`--stages source-job\`; it starts backup jobs on the source as another tool, as a vmsync on another machine and as a dead vmsync on this one, and proves vmsync only ever aborts the last. It then plants another tool's checkpoint between two of vmsync's and proves the next sync gets past it. Needs SOURCE_HOST and TAMPER_DISK_DEV, a running source and a shut-off target"
                 fi
+
+                echo
+                echo "## Stage 31: the source relay is still there for the verify"
+                echo
+                if awk -F, 'NR>1 && $1=="relay-keepalive" { found=1 } END { exit !found }' "$CSV"; then
+                        echo "| result | check | exit | wall (s) | detail | log |"
+                        echo "|---|---|---|---|---|---|"
+                        awk -F, "$REPORT_AWK"'NR>1 && $1=="relay-keepalive" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
+                else
+                        section_no_rows_note relay-keepalive "opt in with \`--stages relay-keepalive\`; it reaches the source over ssh so that vmsync runs a relay there, makes the wait before the verify longer than that relay's idle lease, and proves the verify still reaches the source, once without -use-ssh and once with it, for every disk of the domain. It needs SOURCE_SSH_URI in bench.conf unless SOURCE_URI is an ssh one, and takes about three minutes a run"
+                fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."
         } >"$report"
@@ -15796,6 +15977,7 @@ for s in "${stage_list[@]}"; do
         ignore-disk) stage_ignore_disk || stage_rc=$? ;;
         no-helper) stage_no_helper || stage_rc=$? ;;
         source-job) stage_source_job || stage_rc=$? ;;
+        relay-keepalive) stage_relay_keepalive || stage_rc=$? ;;
         supervise) stage_supervise || stage_rc=$? ;;
         exclude) stage_exclude || stage_rc=$? ;;
         *) die "unknown stage '$s' in --stages (want one of: $ALL_STAGES -- or the shorthands 'all' and 'all-but-matrix', which stand alone rather than inside a list)" ;;

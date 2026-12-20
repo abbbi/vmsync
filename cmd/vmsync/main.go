@@ -1239,6 +1239,14 @@ func main() {
 			libvirtsync.TestFaultCorruptAfterCommit))
 		os.Exit(2)
 	}
+	// -test=relay-gap waits between the copy and the verify, so without a
+	// verify nothing would need the source relay after the wait and the run
+	// would pass whatever the keepalive did. See TestFaultRelayGap.
+	if cfg.TestFault == libvirtsync.TestFaultRelayGap && cfg.Verify == "" {
+		trace.Error("invalid test configuration", "error", fmt.Errorf("-test=%s needs -verify: the fault makes the wait before the verify longer than the source relay's idle lease, and without a verify nothing needs that relay afterwards",
+			libvirtsync.TestFaultRelayGap))
+		os.Exit(2)
+	}
 	// Absolute, or it is not the directory anybody meant. A relative value
 	// resolves against whatever the SSH session's working directory happens to
 	// be -- root's home, normally -- so the exports would work, the sockets
@@ -6353,6 +6361,9 @@ func run(cfg syncConfig) (runErr error) {
 				// export -source-nbd-bind placed there.
 				srcBridgeCfg := bridgeCfg
 				srcBridgeCfg.ConnectHost = util.ConnectHostFromBindSameHost(cfg.SourceNBDBind)
+				if cfg.TestFault == libvirtsync.TestFaultRelayGap {
+					srcBridgeCfg.IdleTimeout = testRelayLease
+				}
 				cmd, serr := nbdbridge.StartRemote(ctx, sourceSSHClient, "src-"+cfg.SourceDomain, port, cfg.SourceNBDPort, srcBridgeCfg)
 				if serr != nil {
 					return serr
@@ -6390,6 +6401,16 @@ func run(cfg syncConfig) (runErr error) {
 		sourceBridgeCounters = counters
 		metricsMu.Unlock()
 		trace.Info("source nbd port in use", "side", "source", "kind", "bridge_local", "host", "127.0.0.1", "port", localPort)
+
+		// Keeps the relay just started on the source in use until this run is
+		// over, -verify included: see relaykeepalive.go. Through the bridge
+		// (effectiveSourceHost and port), because a connection made straight to
+		// the export never reaches the relay. Deferred after stopLocal, so the
+		// probing stops before the bridge it goes through does.
+		stopRelayKeepalive := startRelayKeepalive(sourceRelayKeepalive, func() error {
+			return nbdsync.WaitForTCPExport(effectiveSourceHost, effectiveSourcePort, mark.ExportName(qcowDisks[0].TargetDev), sourceRelayProbeTimeout)
+		}, sourceRelayKeepaliveSaid)
+		defer stopRelayKeepalive()
 	}
 	var wg sync.WaitGroup
 	// Two phases now report into this, so a disk could in principle push
@@ -6598,6 +6619,14 @@ func run(cfg syncConfig) (runErr error) {
 	if cfg.TestFault == libvirtsync.TestFaultFailLastDisk && len(qcowDisks) < 2 {
 		return fmt.Errorf("-test=%s needs a domain with at least two qcow2 disks and %s has %d: the fault proves that one disk failing stops the OTHERS from committing, and with one disk there is nothing to stop. Point the run at a multi-disk domain",
 			libvirtsync.TestFaultFailLastDisk, cfg.SourceDomain, len(qcowDisks))
+	}
+
+	// -test=relay-gap outwaits the idle lease of the relay on the source, and
+	// that relay exists only for a source reached over ssh with a bridged
+	// transfer. Without one the wait would pass for want of anything to end.
+	if cfg.TestFault == libvirtsync.TestFaultRelayGap && !(bridgeCfg.Enabled() && sourceNeedsSSH) {
+		return fmt.Errorf("-test=%s needs a relay on the source host and this run has none: the source has to be reached over ssh (a qemu+ssh -source-uri) with -compress or -netbuffer. Without one there is no idle lease to outwait, and the run would pass having tested nothing",
+			libvirtsync.TestFaultRelayGap)
 	}
 
 	// -test=die-writing-base only means anything on a run that writes BASES.
@@ -8624,6 +8653,15 @@ func run(cfg syncConfig) (runErr error) {
 	// refused because this run lost the target lock, is exactly when the next
 	// run most needs to know a disk was touched.
 	recordReplicaWrittenAt("post-commit", tgtMgr, measureReplicaWrittenAt("post-commit"))
+
+	// -test=relay-gap: the wait a large disk puts between its copy and its
+	// verify, made here because every source connection of phase one is
+	// closed by now and phase two opens the next ones. See TestFaultRelayGap.
+	if cfg.TestFault == libvirtsync.TestFaultRelayGap && allDisksReady && commitErr == nil {
+		trace.Warning("TEST FAULT relay-gap: waiting between the commit and -verify for longer than the idle lease the source relay was started with. Only the keepalive keeps that relay there for the verify",
+			"relay_idle_lease_seconds", int(testRelayLease.Seconds()), "waiting_seconds", int(testRelayGap.Seconds()), "keepalive_every_seconds", int(sourceRelayKeepalive.Seconds()))
+		waitOutRelayGap(ctx, testRelayGap)
+	}
 
 	// Phase two: everything that needs the delta to be in the base --
 	// restore points and -verify. Skipped when a disk failed to copy or a

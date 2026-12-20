@@ -20,6 +20,7 @@ package nbdbridge
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	"vmsync/pkg/netbuffer"
 	"vmsync/pkg/streamrelay"
@@ -67,6 +68,14 @@ type Config struct {
 	// on loopback, the helper's connection is refused, and the only trace
 	// is in the helper's log file on the far host.
 	ConnectHost string
+
+	// IdleTimeout is the idle lease the relay is started with: how long it
+	// keeps listening with nothing connected before it ends itself. Zero
+	// passes nothing and leaves the helper's own default, which is what every
+	// real run does: a helper has to be safe under a driver that has never
+	// heard of the flag. Only vmsync's -test=relay-gap sets it, to make that
+	// lease short enough to outwait.
+	IdleTimeout time.Duration
 }
 
 // NetBufferEnabled reports whether --netbuffer was set.

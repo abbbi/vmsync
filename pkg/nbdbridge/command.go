@@ -103,6 +103,9 @@ func BuildStartCommand(cfg Config, bridgePort, realPort int, pidFile, logFile st
 		// (-netbuffer is also an optional-value flag on the helper side).
 		args = append(args, "-netbuffer="+cfg.NetBufferBlock+","+cfg.NetBufferSize)
 	}
+	if cfg.IdleTimeout > 0 {
+		args = append(args, "-idle-timeout", cfg.IdleTimeout.String())
+	}
 	// THE HELPER RECORDS ITS OWN PID, via -pidfile, and this command does
 	// not. It used to end in `& echo $! > pidFile`, which looks equivalent
 	// and is not: the redirection runs after the fork, in a shell that

@@ -59,12 +59,18 @@ import (
 // supervise.go's -stall-after already does for target commands; that is the
 // escalation if one is ever seen.
 //
-// Fifteen minutes is far longer than any legitimate gap. vmsync starts a
-// bridge immediately before the export it fronts and connects within seconds;
-// while a copy runs the connection is open, which suspends the lease
-// entirely. The value is generous because the cost of being wrong is
+// Fifteen minutes is far longer than any gap a relay on the TARGET sees.
+// vmsync starts one immediately before the export it fronts and connects
+// within seconds; while a copy runs the connection is open, which suspends the
+// lease entirely. The value is generous because the cost of being wrong is
 // asymmetric: expiring early kills a sync, expiring late just leaves a
 // listener a little longer.
+//
+// The relay on the SOURCE is the exception. It carries the copy and then
+// -verify, with all of the target's hashing and committing in between, which
+// on a large disk outlasts any lease worth having. vmsync therefore connects
+// to it on a timer for as long as its run lasts (sourceRelayKeepalive in
+// cmd/vmsync), and a test there keeps that period well under this value.
 //
 // DELIBERATELY A DEFAULT RATHER THAN SOMETHING vmsync PASSES. A helper has to
 // be safe when started by something that has never heard of this flag --
