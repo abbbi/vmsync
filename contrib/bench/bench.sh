@@ -2652,6 +2652,160 @@ ext_snapshot_precondition() {
         return 0
 }
 
+# ext_snapshot_take NAME [ARGS] -- an external, disk-only snapshot of
+# TAMPER_DISK_DEV, and of that disk alone. ARGS go to snapshot-create-as:
+# --no-metadata makes the overlay and leaves no record of it in libvirt.
+#
+# Naming ONE disk in --diskspec does not limit the snapshot to it. libvirt
+# snapshots every disk it is not told to skip, and gives the unnamed ones an
+# auto-derived overlay name (<base>.<snapshot name>) -- so a lone
+# "--diskspec vda,snapshot=external" on a two-disk domain silently redirects
+# vdb onto an overlay too. snapshot=no is the only way to say it; there is no
+# "these disks only" form.
+#
+# The stage is scoped to one disk and takes one disk: TAMPER_DISK_DEV is the
+# only disk the precondition established is safe to redirect, and the only one
+# the assertions look at. Snapshotting the rest would be an unasked-for
+# redirect of a production source's disks to prove nothing extra.
+ext_snapshot_take() {
+	local name="$1"
+	shift
+	local -a snapspec=(--diskspec "${TAMPER_DISK_DEV},snapshot=external")
+	local other alldevs
+	alldevs="$(domain_disk_devs "$SOURCE_URI" "$SOURCE_DOMAIN")"
+	# An empty enumeration is not "a single-disk domain", it is "domblklist
+	# did not answer" -- and the two differ by the whole domain getting
+	# snapshotted. Refuse rather than fall back to that.
+	if [ -z "$alldevs" ]; then
+		warn "could not enumerate $SOURCE_DOMAIN's disks, so the other disks cannot be excluded from the snapshot -- aborting stage 4 rather than redirecting disks this stage never meant to touch"
+		results_row "$CSV" ext-snapshot precondition 1 "" "" "" "" "" "FAIL disk enumeration failed, snapshot not attempted"
+		return 1
+	fi
+	while read -r other; do
+		[ -n "$other" ] || continue
+		[ "$other" = "$TAMPER_DISK_DEV" ] && continue
+		snapspec+=(--diskspec "${other},snapshot=no")
+	done <<<"$alldevs"
+
+	log "creating an external, disk-only snapshot '$name' on source disk $TAMPER_DISK_DEV (${#snapspec[@]} diskspec(s): every other disk excluded with snapshot=no${*:+; $*})"
+	virsh_uri "$SOURCE_URI" snapshot-create-as --domain "$SOURCE_DOMAIN" --name "$name" \
+		"${snapspec[@]}" --disk-only --atomic "$@" ||
+		{
+			warn "failed to create external snapshot '$name' on $SOURCE_DOMAIN -- aborting stage 4 (--atomic means either it's fully created or fully rolled back; nothing should be left half-done)"
+			return 1
+		}
+}
+
+# ext_snapshot_merge OVERLAY -- merge TAMPER_DISK_DEV's overlay back into the
+# file underneath with blockcommit, then delete the overlay file. For a
+# snapshot libvirt has no record of, or whose record is to be left behind:
+# snapshot-delete can do neither.
+#
+# A failure is a die(), like the stage's own snapshot-delete: a half-merged
+# chain on the SOURCE is not something to carry into the stages after this.
+ext_snapshot_merge() {
+	local overlay="$1" active
+	virsh_uri "$SOURCE_URI" blockcommit "$SOURCE_DOMAIN" "$TAMPER_DISK_DEV" --active --pivot --wait >/dev/null ||
+		die "blockcommit failed for $SOURCE_DOMAIN/$TAMPER_DISK_DEV -- STOP: the source domain's disk chain may now be in an inconsistent state, inspect it by hand ('virsh -c $SOURCE_URI dumpxml $SOURCE_DOMAIN' for the chain, 'virsh -c $SOURCE_URI blockjob $SOURCE_DOMAIN $TAMPER_DISK_DEV' for a merge still running) before continuing"
+	active="$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$TAMPER_DISK_DEV")" || true
+	case "$active" in
+	"" | *"$EXTSNAP_PREFIX"*)
+		die "blockcommit reported success but $SOURCE_DOMAIN's $TAMPER_DISK_DEV is on '${active:-<unreadable>}' -- STOP: the source has not been returned to a flat chain, inspect it by hand before re-running"
+		;;
+	esac
+	# Only a file this stage named, and only once nothing runs on it.
+	case "$overlay" in
+	*"$EXTSNAP_PREFIX"*) run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "rm -f '$overlay'" </dev/null >/dev/null 2>&1 || warn "could not delete the merged overlay $overlay on $SOURCE_HOST; nothing references it, and the precondition will report it on the next run" ;;
+	esac
+}
+
+# --- 4f, 4g: what -ignore-external-snapshot sees ------------------------------
+#
+# The flag skips a run while the source sits on an external snapshot, so that
+# another tool's snapshot is neither copied on top of nor held up by a copy.
+# vmsync decides that from the DISK: the file a disk was on when the last sync
+# made its checkpoint is now a backing file of the file it is on. It used to
+# count libvirt's snapshot records, and a snapshot can exist without a record
+# and a record can outlive its snapshot. The two phases are those two cases.
+#
+# Both leave the source as they found it: flat, with no record.
+ext_snapshot_flag_phase() {
+	local sc=ext-snapshot ok name overlay before after count
+
+	# --- 4f: a snapshot libvirt keeps no record of ---------------------------
+	#
+	# --no-metadata, which is how backup scripts take theirs: the overlay is
+	# real and `virsh snapshot-list` is empty.
+	log "--- 4f: a snapshot taken with --no-metadata is still a snapshot ---"
+	name="${EXTSNAP_PREFIX}$$-nometa"
+	ext_snapshot_take "$name" --no-metadata || return 1
+	overlay="$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$TAMPER_DISK_DEV")" || true
+
+	# The fixture, checked: on an overlay, and unknown to libvirt. Without
+	# both, the run below would be testing what the phases above already do.
+	ok=1
+	case "$overlay" in
+	*"$EXTSNAP_PREFIX"*) virsh_uri "$SOURCE_URI" snapshot-list --domain "$SOURCE_DOMAIN" --name 2>/dev/null | grep_q -x "$name" || ok=0 ;;
+	esac
+	fo_check "$sc" "the source runs on an overlay libvirt has no record of" "$ok" \
+		"$TAMPER_DISK_DEV is on '${overlay:-<unreadable>}' and 'virsh snapshot-list' $(virsh_uri "$SOURCE_URI" snapshot-list --domain "$SOURCE_DOMAIN" --name 2>/dev/null | grep_q -x "$name" && echo "lists" || echo "does not list") '$name'"
+
+	before="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+	bench_sync "$sc" unrecorded-flag -ignore-external-snapshot
+	after="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+	ok=1
+	if [ "$RUN_RC" = 0 ] && grep_q 'ignore-external-snapshot is set, skipping sync' "$RUN_LOG" && [ -n "$before" ] && [ "$after" = "$before" ]; then ok=0; fi
+	fo_check "$sc" "-ignore-external-snapshot skips a run on a snapshot that has no record" "$ok" \
+		"exit=$RUN_RC, the replica's last_checkpoint was '$before' and is '$after'. $TAMPER_DISK_DEV runs on $overlay and libvirt lists no snapshot: a vmsync that counts libvirt's records sees none and syncs on top of it. $(log_reason "$RUN_LOG")"
+
+	# Without the flag the same snapshot is copied on top of, and that has to
+	# be visible: it is the sync that makes a later rollback cost a -reinit.
+	bench_sync "$sc" unrecorded-sync -verify=fast
+	count="$(prom_sum "$RUN_PROM" vmsync_external_snapshot_count)"
+	ok=1
+	if [ "$RUN_RC" = 0 ] && [ "$count" -ge 1 ]; then ok=0; fi
+	fo_check "$sc" "without the flag the sync runs on top of it and the metric counts the disk" "$ok" \
+		"exit=$RUN_RC, vmsync_external_snapshot_count=$count with $TAMPER_DISK_DEV on $overlay. $(log_reason "$RUN_LOG")"
+	if grep_q 'WARNING.*runs on top of an external snapshot' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "and it warns that the snapshot is being copied on top of" "$ok" \
+		"no WARNING about running on top of an external snapshot in $RUN_LOG, so nothing tells an operator that rolling this snapshot back will cost a -reinit"
+
+	ext_snapshot_merge "$overlay"
+	bench_sync "$sc" unrecorded-merged -verify=fast
+	ok=1
+	if [ "$RUN_RC" = 0 ] && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; fi
+	fo_check "$sc" "once it is merged back the chain goes on incrementally" "$ok" \
+		"exit=$RUN_RC after blockcommit merged the overlay back; a sync that is not incremental means the bitmap did not come down with the merge. $(log_reason "$RUN_LOG")"
+
+	# --- 4g: a record whose snapshot is gone -------------------------------
+	#
+	# A snapshot taken WITH a record and merged back with blockcommit, which
+	# leaves the record behind. The disk is flat again; libvirt still lists a
+	# snapshot.
+	log "--- 4g: a record whose snapshot was merged back is not a snapshot ---"
+	name="${EXTSNAP_PREFIX}$$-record"
+	ext_snapshot_take "$name" || return 1
+	overlay="$(disk_source_path "$SOURCE_URI" "$SOURCE_DOMAIN" "$TAMPER_DISK_DEV")" || true
+	ext_snapshot_merge "$overlay"
+
+	if virsh_uri "$SOURCE_URI" snapshot-list --domain "$SOURCE_DOMAIN" --name 2>/dev/null | grep_q -x "$name"; then ok=0; else ok=1; fi
+	fo_check "$sc" "the source is flat again and libvirt still lists the merged snapshot" "$ok" \
+		"'virsh snapshot-list' no longer lists '$name' after the merge, so there is no leftover record for the run below to be misled by"
+
+	before="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+	bench_sync "$sc" leftover-record-flag -ignore-external-snapshot -verify=fast
+	after="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+	ok=1
+	if [ "$RUN_RC" = 0 ] && grep_q 'starting incremental pull backup' "$RUN_LOG" && [ -n "$after" ] && [ "$after" != "$before" ]; then ok=0; fi
+	fo_check "$sc" "-ignore-external-snapshot does not skip for a record with no snapshot behind it" "$ok" \
+		"exit=$RUN_RC, the replica's last_checkpoint was '$before' and is '$after'. The disk is flat and only the record of '$name' is left: a vmsync that counts records skips this domain on every run, with exit 0, for as long as the record stays. $(log_reason "$RUN_LOG")"
+
+	# The record is this stage's own.
+	virsh_uri "$SOURCE_URI" snapshot-delete --domain "$SOURCE_DOMAIN" --snapshotname "$name" --metadata >/dev/null 2>&1 ||
+		warn "could not drop the record of snapshot '$name' on $SOURCE_DOMAIN. The disk is flat, so this is bookkeeping only; clear it with 'virsh -c $SOURCE_URI snapshot-delete --domain $SOURCE_DOMAIN --snapshotname $name --metadata', or the precondition refuses the next run"
+	return 0
+}
+
 stage_external_snapshot() {
         log "=== Stage 4: external snapshot lifecycle (sync while a snapshot exists, then after it's removed) ==="
 
@@ -2684,46 +2838,7 @@ stage_external_snapshot() {
         local snap_name="${EXTSNAP_PREFIX}$$"
         local overlay_path=""
         if [ "$DRY_RUN" != yes ]; then
-                # Naming ONE disk in --diskspec does not limit the snapshot to
-                # it. libvirt snapshots every disk it is not told to skip, and
-                # gives the unnamed ones an auto-derived overlay name
-                # (<base>.<snapshot name>) -- so a lone
-                # "--diskspec vda,snapshot=external" on a two-disk domain
-                # silently redirects vdb onto an overlay too.
-                #
-                # snapshot-delete below now unwinds whatever this creates, on
-                # every disk, so the exclusions are no longer what keeps the
-                # source clean. They are here because the stage is scoped to
-                # one disk and should take one disk: TAMPER_DISK_DEV is the
-                # only disk the precondition established is safe to redirect,
-                # and it is the only disk the assertions look at. Snapshotting
-                # the rest would be an unasked-for redirect of a production
-                # source's disks to prove nothing extra.
-                #
-                # snapshot=no is the only way to say it; there is no "these
-                # disks only" form.
-                local -a snapspec=(--diskspec "${TAMPER_DISK_DEV},snapshot=external")
-                local other alldevs
-                alldevs="$(domain_disk_devs "$SOURCE_URI" "$SOURCE_DOMAIN")"
-                # An empty enumeration is not "a single-disk domain", it is
-                # "domblklist did not answer" -- and the two differ by the
-                # whole domain getting snapshotted. Refuse rather than fall
-                # back to the shape that caused the leak in the first place.
-                if [ -z "$alldevs" ]; then
-                        warn "could not enumerate $SOURCE_DOMAIN's disks, so the other disks cannot be excluded from the snapshot -- aborting stage 4 rather than redirecting disks this stage never meant to touch"
-                        results_row "$CSV" ext-snapshot precondition 1 "" "" "" "" "" "FAIL disk enumeration failed, snapshot not attempted"
-                        return 1
-                fi
-                while read -r other; do
-                        [ -n "$other" ] || continue
-                        [ "$other" = "$TAMPER_DISK_DEV" ] && continue
-                        snapspec+=(--diskspec "${other},snapshot=no")
-                done <<<"$alldevs"
-
-                log "creating an external, disk-only snapshot '$snap_name' on source disk $TAMPER_DISK_DEV (${#snapspec[@]} diskspec(s): every other disk excluded with snapshot=no)"
-                virsh_uri "$SOURCE_URI" snapshot-create-as --domain "$SOURCE_DOMAIN" --name "$snap_name" \
-                        "${snapspec[@]}" --disk-only --atomic \
-                        || { warn "failed to create external snapshot '$snap_name' on $SOURCE_DOMAIN -- aborting stage 4 (--atomic means either it's fully created or fully rolled back; nothing should be left half-done)"; return 1; }
+                ext_snapshot_take "$snap_name" || return 1
                 # "|| true": same reasoning as the tamper test's own lookup -- fall
                 # through to a specific, actionable message rather than dying here
                 # with none.
@@ -2837,6 +2952,11 @@ stage_external_snapshot() {
                         log "   PASS: synced and verified correctly after the external snapshot was removed, checkpoint chain resumed advancing"
                         results_row "$CSV" ext-snapshot after-snapshot-result 0 "" "" "" "" "" "PASS synced+verified after snapshot removed"
                 fi
+        fi
+
+        # 4f and 4g, on the pair as the sub-tests above left it: synced, flat.
+        if [ "$DRY_RUN" != yes ]; then
+                ext_snapshot_flag_phase || return 1
         fi
 
         # 4e, last and on its own domain: the sub-tests above proved the

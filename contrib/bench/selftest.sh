@@ -3259,6 +3259,8 @@ eval "$(extract "$BENCH" ungraded_row)"
 # the line they end on. Prints one line per sync the stage made, then its
 # precondition rows.
 eval "$(extract "$BENCH" stage_relay_keepalive)"
+# The transport section above dropped its own log(); the stage calls one.
+log() { :; }
 s31_stage() {
 	local uri="$1" libvirt="$2" ssh_rc="$3" run_rc="${4:-0}" said="${5:-}"
 	fresh_csv
@@ -3350,6 +3352,196 @@ check "and for want of a helper on the source" yes \
 check "it ends on an ordinary sync from the usual source URI" yes \
 	"$([ "$(s31_line 'relay_gap_checks "\$sc" "with -use-ssh"')" -lt "$(s31_line 'bench_sync "\$sc" usual-source')" ] && echo yes || echo no)"
 unset -f s31_code s31_line
+
+echo
+echo "=== stage 4: what -ignore-external-snapshot sees (4f, 4g) ==="
+
+# THE SNAPSHOT ITSELF. libvirt snapshots every disk it is not told to skip, so
+# the one helper every phase goes through has to name every disk: the tampered
+# one as external, the rest as snapshot=no.
+eval "$(extract "$BENCH" ext_snapshot_take)"
+log() { :; }
+warn() { :; }
+SOURCE_URI=qemu:///system
+SOURCE_DOMAIN=s4
+TAMPER_DISK_DEV=vdb
+s4_take() {
+	# $1: what domblklist answers; $2: virsh's exit status; then the helper's args
+	local devs="$1" rc="$2"
+	shift 2
+	fresh_csv
+	domain_disk_devs() { [ -z "$devs" ] || printf '%s\n' $devs; }
+	virsh_uri() {
+		shift
+		echo "virsh $*"
+		return "$rc"
+	}
+	ext_snapshot_take "$@"
+	echo "rc=$?"
+	awk -F, 'NR>1 { print $2 ":" $9 }' "$CSV"
+}
+check "the tampered disk is snapshotted and every other disk is told to stay" \
+	"virsh snapshot-create-as --domain s4 --name n1 --diskspec vdb,snapshot=external --diskspec vda,snapshot=no --diskspec vdc,snapshot=no --disk-only --atomic rc=0" \
+	"$(s4_take "vda vdb vdc" 0 n1 | tr '\n' ' ' | sed 's/ $//')"
+check "extra arguments reach snapshot-create-as, which is how --no-metadata is asked for" \
+	"virsh snapshot-create-as --domain s4 --name n2 --diskspec vdb,snapshot=external --disk-only --atomic --no-metadata rc=0" \
+	"$(s4_take "vdb" 0 n2 --no-metadata | tr '\n' ' ' | sed 's/ $//')"
+check "a domain whose disks cannot be listed is not snapshotted at all" \
+	"rc=1 precondition:FAIL disk enumeration failed; snapshot not attempted" \
+	"$(s4_take "" 0 n3 | tr '\n' ' ' | sed 's/ $//')"
+check "a snapshot libvirt refuses stops the caller" "rc=1" "$(s4_take "vdb" 1 n4 | grep '^rc=')"
+unset -f s4_take domain_disk_devs
+
+# THE MERGE. It is the one step that can leave the SOURCE damaged, so every
+# way it can go wrong ends the harness, and the overlay file is deleted only
+# when it is one this stage named and nothing runs on it any more.
+eval "$(extract "$BENCH" ext_snapshot_merge)"
+EXTSNAP_PREFIX="vmsync-bench-extsnap-"
+SOURCE_HOST=src
+SOURCE_LOCAL=yes
+s4_merge() {
+	# $1: blockcommit's exit status; $2: the file the disk is on afterwards; $3: the overlay
+	local rc="$1" now="$2"
+	: >"$WORK/s4-ran"
+	(
+		virsh_uri() { return "$rc"; }
+		disk_source_path() { printf '%s' "$now"; }
+		run_shell_on() { echo "ran: $3" >>"$WORK/s4-ran"; }
+		die() {
+			echo "DIED"
+			exit 1
+		}
+		warn() { :; }
+		ext_snapshot_merge "$3"
+		echo "merged"
+	)
+	cat "$WORK/s4-ran"
+}
+check "a merge that worked deletes the overlay it merged" \
+	"merged ran: rm -f '/d/s4.vmsync-bench-extsnap-9'" \
+	"$(s4_merge 0 /d/s4.qcow2 /d/s4.vmsync-bench-extsnap-9 | tr '\n' ' ' | sed 's/ $//')"
+check "a blockcommit that failed stops the harness" "DIED" "$(s4_merge 1 /d/s4.qcow2 /d/s4.vmsync-bench-extsnap-9)"
+check "a disk still on a bench overlay after the merge stops the harness" "DIED" \
+	"$(s4_merge 0 /d/s4.vmsync-bench-extsnap-9 /d/s4.vmsync-bench-extsnap-9)"
+check "a disk whose file cannot be read after the merge stops the harness" "DIED" \
+	"$(s4_merge 0 "" /d/s4.vmsync-bench-extsnap-9)"
+check "a file this stage did not name is never deleted" "merged" "$(s4_merge 0 /d/s4.qcow2 /d/somebody-elses.qcow2)"
+unset -f s4_merge ext_snapshot_merge
+
+# THE PHASE, driven run by run. Each of its four syncs is played from three
+# words: the exit status, what the log says (skip, incr, full or none) and
+# whether the replica's checkpoint moved (move or stay). The defaults are what
+# a build that looks at the disk does. A build that counts libvirt's records
+# differs in exactly two runs, and every other variation is a run that only
+# half did what the check asks for.
+#
+# s4_phase prints each check's label and the ok it was given.
+eval "$(extract "$BENCH" ext_snapshot_flag_phase)"
+eval "$(extract "$COMMON" prom_sum)"
+TARGET_URI=qemu+ssh://root@tgt/system
+TARGET_DOMAIN=s4
+s4_phase() {
+	local cp=10 taken="" merged=0
+	RUN_LOG="$WORK/s4.log"
+	RUN_PROM="$WORK/s4.prom"
+	ext_snapshot_take() {
+		taken="$1"
+		merged=0
+	}
+	ext_snapshot_merge() { merged=1; }
+	# On the overlay until it is merged.
+	disk_source_path() { if [ "$merged" = 0 ]; then printf '/d/s4.%s' "$taken"; else printf '/d/s4.qcow2'; fi; }
+	# libvirt lists the snapshot taken with a record, never the --no-metadata one.
+	virsh_uri() {
+		case "$*" in
+		*snapshot-list*) case "$taken" in *-record) printf '%s\n' "$taken" ;; esac ;;
+		esac
+		return 0
+	}
+	vmsync_meta_field() { [ "${S4_META:-readable}" = unreadable ] || printf 'cp-%d' "$cp"; }
+	log_reason() { :; }
+	played() {
+		RUN_RC="$1"
+		case "$2" in
+		skip) echo "INFO the source domain runs on an external snapshot taken since the last sync and -ignore-external-snapshot is set, skipping sync" >"$RUN_LOG" ;;
+		incr) echo "INFO starting incremental pull backup" >"$RUN_LOG" ;;
+		full) echo "INFO starting full pull backup (no incremental bitmap)" >"$RUN_LOG" ;;
+		none) : >"$RUN_LOG" ;;
+		esac
+		[ "$3" = stay ] || cp=$((cp + 1))
+	}
+	bench_sync() {
+		printf 'ran %s: %s\n' "$2" "${*:3}"
+		rm -f "$RUN_PROM"
+		case "$2" in
+		unrecorded-flag) played ${S4_UNRECORDED_FLAG:-0 skip stay} ;;
+		unrecorded-sync)
+			played ${S4_UNRECORDED_SYNC:-0 incr move}
+			[ "${S4_WARNED:-yes}" = yes ] && echo "WARNING this sync runs on top of an external snapshot taken since the last sync." >>"$RUN_LOG"
+			printf 'vmsync_external_snapshot_count{vm="s4"} %s\n' "${S4_METRIC:-1}" >"$RUN_PROM"
+			;;
+		unrecorded-merged) played ${S4_MERGED:-0 incr move} ;;
+		leftover-record-flag) played ${S4_LEFTOVER_FLAG:-0 incr move} ;;
+		esac
+	}
+	fo_check() { printf '%s=%s\n' "$2" "$3"; }
+	ext_snapshot_flag_phase
+	echo "phase rc=$?"
+}
+# s4_said LABEL -- the ok one check was given.
+s4_said() { s4_phase | sed -n "s/^$1=//p"; }
+
+check "a build that looks at the disk passes all seven checks" "0 0 0 0 0 0 0" \
+	"$(s4_phase | grep -v '^phase rc=' | sed -n 's/^.*=\([01]\)$/\1/p' | tr '\n' ' ' | sed 's/ $//')"
+check "and the phase ends cleanly" "phase rc=0" "$(s4_phase | tail -1)"
+# WHICH runs carry the flag is the test. The two that ask what the flag sees
+# have it; the one that has to copy on top of the snapshot must not, or it
+# would be skipped and its metric and warning never looked at.
+check "the two runs that ask what the flag sees are given it, and the one that must copy is not" \
+	"ran unrecorded-flag: -ignore-external-snapshot|ran unrecorded-sync: -verify=fast|ran unrecorded-merged: -verify=fast|ran leftover-record-flag: -ignore-external-snapshot -verify=fast" \
+	"$(s4_phase | grep '^ran ' | tr '\n' '|' | sed 's/|$//')"
+
+s4_skip="-ignore-external-snapshot skips a run on a snapshot that has no record"
+check "4f: a flagged run that synced on top of the unrecorded snapshot fails" 1 "$(S4_UNRECORDED_FLAG="0 incr move" s4_said "$s4_skip")"
+check "4f: one that says it skipped and moved the replica's checkpoint fails" 1 "$(S4_UNRECORDED_FLAG="0 skip move" s4_said "$s4_skip")"
+check "4f: one that moved nothing and never said it skipped fails" 1 "$(S4_UNRECORDED_FLAG="0 none stay" s4_said "$s4_skip")"
+check "4f: one that says it skipped and exited non-zero fails" 1 "$(S4_UNRECORDED_FLAG="1 skip stay" s4_said "$s4_skip")"
+check "4f: a checkpoint that cannot be read proves nothing stayed put" 1 "$(S4_META=unreadable s4_said "$s4_skip")"
+
+s4_metric="without the flag the sync runs on top of it and the metric counts the disk"
+check "4f: a metric that counts no disk on the snapshot fails" 1 "$(S4_METRIC=0 s4_said "$s4_metric")"
+check "4f: a sync on top of it that failed fails, whatever the metric says" 1 "$(S4_UNRECORDED_SYNC="1 incr move" s4_said "$s4_metric")"
+check "4f: a sync on top of a snapshot that says nothing fails" 1 \
+	"$(S4_WARNED=no s4_said "and it warns that the snapshot is being copied on top of")"
+
+s4_merged="once it is merged back the chain goes on incrementally"
+check "4f: a full copy after the merge fails" 1 "$(S4_MERGED="0 full move" s4_said "$s4_merged")"
+check "4f: a failed sync after the merge fails" 1 "$(S4_MERGED="1 incr move" s4_said "$s4_merged")"
+
+s4_noskip="-ignore-external-snapshot does not skip for a record with no snapshot behind it"
+check "4g: a flagged run that skipped for the leftover record fails" 1 "$(S4_LEFTOVER_FLAG="0 skip stay" s4_said "$s4_noskip")"
+check "4g: one that copied in full fails" 1 "$(S4_LEFTOVER_FLAG="0 full move" s4_said "$s4_noskip")"
+check "4g: one that says incremental and left the replica's checkpoint where it was fails" 1 "$(S4_LEFTOVER_FLAG="0 incr stay" s4_said "$s4_noskip")"
+check "4g: one that exited non-zero fails" 1 "$(S4_LEFTOVER_FLAG="1 incr move" s4_said "$s4_noskip")"
+unset s4_skip s4_metric s4_merged s4_noskip
+
+# The fixture checks are checks of the FIXTURE: without them the two runs
+# above could be passing on a snapshot libvirt lists, or on no leftover at all.
+check "the unrecorded snapshot is checked to be on an overlay libvirt does not list" 1 \
+	"$(extract "$BENCH" ext_snapshot_flag_phase | grep -c 'fo_check "\$sc" "the source runs on an overlay libvirt has no record of"')"
+check "and the leftover record is checked to be listed still" 1 \
+	"$(extract "$BENCH" ext_snapshot_flag_phase | grep -c 'fo_check "\$sc" "the source is flat again and libvirt still lists the merged snapshot"')"
+# 4f asks for no record and 4g for one: the only difference in how they are taken.
+check "4f takes its snapshot with --no-metadata" 1 \
+	"$(extract "$BENCH" ext_snapshot_flag_phase | grep -c 'ext_snapshot_take "\$name" --no-metadata || return 1$')"
+check "4g takes its snapshot with a record" 1 \
+	"$(extract "$BENCH" ext_snapshot_flag_phase | grep -c 'ext_snapshot_take "\$name" || return 1$')"
+check "the stage runs the phase, and not on a dry run" 1 \
+	"$(extract "$BENCH" stage_external_snapshot | grep -A1 'if \[ "\$DRY_RUN" != yes \]; then$' | grep -c 'ext_snapshot_flag_phase || return 1')"
+unset -f s4_phase s4_said ext_snapshot_flag_phase ext_snapshot_take ext_snapshot_merge disk_source_path virsh_uri vmsync_meta_field log_reason played bench_sync prom_sum
+unset SOURCE_URI SOURCE_DOMAIN TAMPER_DISK_DEV EXTSNAP_PREFIX SOURCE_HOST SOURCE_LOCAL TARGET_URI TARGET_DOMAIN RUN_LOG RUN_PROM RUN_RC
+# fo_check was replaced above; the real one comes back for whatever follows.
+eval "$(extract "$BENCH" fo_check)"
 echo
 if [ "$SKIPPED" -ne 0 ]; then
 	printf '%d passed, %d failed -- the sweep cases were SKIPPED on this machine, so a clean run here does not mean the sweep is safe\n' "$PASS" "$FAIL"

@@ -1087,24 +1087,6 @@ func Connect(uri string) (*Manager, error) {
 	return &Manager{Conn: conn, URI: uri}, nil
 }
 
-// ExternalSnapshotCountViaReconnect is ExternalSnapshotCount for a caller
-// that has no open connection to sourceURI yet -- used for the
-// -ignore-external-snapshot preflight check in cmd/vmsync, which runs before
-// run() ever opens its own source connection.
-func ExternalSnapshotCountViaReconnect(sourceURI, domainName string) (int, error) {
-	mgr, err := Connect(sourceURI)
-	if err != nil {
-		return 0, fmt.Errorf("reconnect source libvirt: %w", err)
-	}
-	defer mgr.Close()
-	dom, err := mgr.LookupDomain(domainName)
-	if err != nil {
-		return 0, fmt.Errorf("lookup domain %s on reconnect: %w", domainName, err)
-	}
-	defer dom.Free()
-	return ExternalSnapshotCount(dom)
-}
-
 func StopBackupViaReconnect(sourceURI, domainName string, mark BackupMark) error {
 	mgr, err := Connect(sourceURI)
 	if err != nil {
@@ -5052,21 +5034,6 @@ func StartPullBackupTCP(
 		return fmt.Errorf("start pull backup (tcp %s:%d): %w (xml=%s)", bindAddr, port, err, backupXML)
 	}
 	return nil
-}
-
-// ExternalSnapshotCount returns how many external snapshots (as opposed to
-// internal, in-file ones) currently exist on dom -- the condition
-// IsCheckpointBlockedBySnapshot exists to react to after the fact. This is a
-// direct query (VIR_DOMAIN_SNAPSHOT_LIST_EXTERNAL), not an inference from a
-// failed call, so it's accurate on its own even on runs that never attempt
-// CreateCheckpoint at all -- used for the vmsync_external_snapshot_count
-// metric.
-func ExternalSnapshotCount(dom *libvirt.Domain) (int, error) {
-	n, err := dom.SnapshotNum(libvirt.DOMAIN_SNAPSHOT_LIST_EXTERNAL)
-	if err != nil {
-		return 0, fmt.Errorf("count external snapshots: %w", err)
-	}
-	return n, nil
 }
 
 // IsCheckpointBlockedBySnapshot reports whether err is a rejection of

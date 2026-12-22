@@ -219,13 +219,13 @@ type RunMetric struct {
 	// them means either paging on a guest that was merely busy, or waiting
 	// out a ticket queue on one that is genuinely hung.
 	FSThawTimedOut bool
-	// ExternalSnapshotCount is how many external disk snapshots were present
-	// on the source domain during this run (see
-	// libvirtsync.ExternalSnapshotCount). Libvirt refuses to create a new
-	// checkpoint while any exist, so a run can be syncing correctly (see
-	// libvirtsync.IsCheckpointBlockedBySnapshot's fallback) while its
-	// checkpoint chain sits stalled -- this metric is what explains that
-	// from the outside, purely diagnostic.
+	// ExternalSnapshotCount is how many disks of the source domain ran on an
+	// external snapshot taken since the previous sync (see
+	// libvirtsync.SourceSnapshotOverlays), so this run copied on top of it.
+	// Non-zero is the notice that a rollback of that snapshot, or a merge of
+	// it by qemu-img commit, will cost a -reinit. It goes back to zero on the
+	// next run even if the snapshot stays, because that run compares with the
+	// checkpoint this one made.
 	ExternalSnapshotCount int
 	// WarningCount/ErrorCount are how many trace.Warning/trace.Error calls
 	// this run made (from trace.WarningCount()/trace.ErrorCount()) -- a
@@ -424,7 +424,7 @@ func WriteTextfile(path string, disks []DiskMetric, run RunMetric) error {
 	fmt.Fprintf(&b, "vmsync_last_run_timestamp_seconds{source_host=%q,target_host=%q,vm=%q} %d\n",
 		run.SourceHost, run.TargetHost, run.VM, run.Timestamp)
 
-	fmt.Fprintln(&b, "# HELP vmsync_external_snapshot_count Number of external disk snapshots existing on the source domain. Libvirt blocks new checkpoint creation while any exist; incremental syncs still succeed against the existing checkpoint, but the checkpoint chain won't advance until it's zero again.")
+	fmt.Fprintln(&b, "# HELP vmsync_external_snapshot_count Number of source disks that ran on an external snapshot taken since the previous sync, so this run copied on top of it. If that snapshot is rolled back, or merged with qemu-img commit, the next sync needs a -reinit.")
 	fmt.Fprintln(&b, "# TYPE vmsync_external_snapshot_count gauge")
 	fmt.Fprintf(&b, "vmsync_external_snapshot_count{source_host=%q,target_host=%q,vm=%q} %d\n",
 		run.SourceHost, run.TargetHost, run.VM, run.ExternalSnapshotCount)

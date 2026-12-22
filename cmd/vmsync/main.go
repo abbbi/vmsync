@@ -1331,12 +1331,18 @@ func main() {
 	// domain pays for the extra libvirt round trip) but before everything
 	// else, so a skip here does the least possible work, same reasoning as
 	// the run-lock skip above.
+	//
+	// The disks are asked, not libvirt's list of snapshots, which misses a
+	// snapshot taken with --no-metadata and keeps one whose overlay was merged
+	// back: see libvirtsync.SourceSnapshotOverlays. A check that fails does
+	// not skip, because a skip is silent and a domain skipped for a reason
+	// nobody can see stops replicating without a word.
 	if cfg.IgnoreExternalSnapshot {
-		snapCount, err := libvirtsync.ExternalSnapshotCountViaReconnect(cfg.SourceURI, cfg.SourceDomain)
+		overlays, err := libvirtsync.SourceSnapshotOverlaysViaReconnect(cfg.SourceURI, cfg.SourceDomain)
 		if err != nil {
-			trace.Warning("unable to check for existing external snapshots on source domain, proceeding with sync", "domain", cfg.SourceDomain, "error", err)
-		} else if snapCount > 0 {
-			trace.Info("external snapshot(s) exist on source domain and -ignore-external-snapshot is set, skipping sync", "domain", cfg.SourceDomain, "snapshot count", snapCount)
+			trace.Warning("unable to tell whether the source domain runs on an external snapshot, proceeding with sync", "domain", cfg.SourceDomain, "error", err)
+		} else if len(overlays) > 0 {
+			trace.Info("the source domain runs on an external snapshot taken since the last sync and -ignore-external-snapshot is set, skipping sync", "domain", cfg.SourceDomain, "disks", libvirtsync.SnapshotOverlaysText(overlays))
 			os.Exit(0)
 		}
 	}
@@ -6123,14 +6129,24 @@ func run(cfg syncConfig) (runErr error) {
 		trace.Info("creating incremental", "checkpoint", checkpointName, "parent", parent)
 	}
 
-	if snapCount, err := libvirtsync.ExternalSnapshotCount(srcDom); err != nil {
-		trace.Warning("unable to check for existing external snapshots on source domain", "error", err)
+	// Before this run's own checkpoint, because the comparison is with the
+	// checkpoint the LAST sync made: see libvirtsync.SourceSnapshotOverlays.
+	//
+	// A WARNING, since this is the one moment vmsync can say it. The copy
+	// below is correct, and it puts this run's bitmap in the snapshot's
+	// overlay. libvirt carries it down when it merges the snapshot. A rollback
+	// or a merge by qemu-img commit throws it away with the overlay, and every
+	// sync after that fails until a -reinit. It is said once per snapshot: the
+	// next run compares with the checkpoint made here, on that overlay.
+	if overlays, err := libvirtsync.SourceSnapshotOverlays(srcDom); err != nil {
+		trace.Warning("unable to tell whether the source domain runs on an external snapshot", "error", err)
 	} else {
 		metricsMu.Lock()
-		externalSnapshotCount = snapCount
+		externalSnapshotCount = len(overlays)
 		metricsMu.Unlock()
-		if snapCount > 0 {
-			trace.Info("external snapshot(s) detected on source domain", "vm", cfg.SourceDomain, "count", snapCount)
+		if len(overlays) > 0 {
+			trace.Warning("this sync runs on top of an external snapshot taken since the last sync. It stays incremental if the snapshot is kept, or merged back by libvirt (virsh blockcommit, virsh snapshot-delete). If the snapshot is rolled back, or merged with qemu-img commit, the next sync will need a -reinit. -ignore-external-snapshot skips a run like this one",
+				"vm", cfg.SourceDomain, "disks", libvirtsync.SnapshotOverlaysText(overlays))
 		}
 	}
 
@@ -6256,18 +6272,18 @@ func run(cfg syncConfig) (runErr error) {
 			// comment records that window; this is what makes it diagnosable.
 			//
 			// The virError code and domain are numeric, and the external
-			// snapshot count comes from dom.SnapshotNum rather than from a
-			// message, so both survive translation. Together they are enough
+			// snapshot count comes from the disks' own chains rather than from
+			// a message, so both survive translation. Together they are enough
 			// to replace the prose test with a structured one -- which cannot
 			// be written until one failure on such a host says which code
 			// libvirt uses here. Logged on a path that is already failing, so
 			// it costs a line in a run that was going to end anyway.
 			if parent != "" {
-				snaps, snapErr := libvirtsync.ExternalSnapshotCount(srcDom)
+				overlays, snapErr := libvirtsync.SourceSnapshotOverlays(srcDom)
 				if lvErr, ok := checkpointLibvirtError(err); ok {
 					trace.Warning("checkpoint creation failed and was not recognised as snapshot-blocked; if this source carries an external snapshot, the recogniser's English-only text match is why -- report these numbers so it can key on them instead",
 						"vm", cfg.SourceDomain, "virterror_code", int(lvErr.Code), "virterror_domain", int(lvErr.Domain),
-						"external_snapshots", snaps, "snapshot_count_error", snapErr, "message", lvErr.Message)
+						"external_snapshots", len(overlays), "snapshot_count_error", snapErr, "message", lvErr.Message)
 				}
 			}
 			thawSource("checkpoint creation failed")

@@ -486,6 +486,19 @@ overlay file); then sync+verify once more, checking that the checkpoint
 chain actually resumes advancing rather than staying stuck in the
 tolerant-but-not-advancing state.
 
+Two more phases then test what `-ignore-external-snapshot` and the metric
+see, which is the disk and not libvirt's list of snapshots. Each takes its own
+snapshot of the same disk and leaves the source flat, with no record:
+
+| phase | the source | what vmsync has to do |
+| --- | --- | --- |
+| 4f | on a snapshot taken with `--no-metadata`: an overlay libvirt has no record of | with the flag, skip and leave the replica's `last_checkpoint` alone; without it, sync on top, count the disk in `vmsync_external_snapshot_count` and say so in a WARNING; after `blockcommit` merged it back, go on incrementally |
+| 4g | flat again after a `blockcommit`, with the merged snapshot's record still in libvirt | with the flag, sync incrementally all the same |
+
+A vmsync that counts libvirt's records fails four of these: it syncs on top of
+the 4f snapshot under the flag, reports no disk and no warning for it, and
+skips the 4g run for as long as the record stays.
+
 Whether libvirt refuses to create a checkpoint while an external snapshot
 exists is **version-dependent** — newer libvirt/qemu pairs allow it. So
 the during-snapshot run reports which happened rather than requiring one:
