@@ -3247,6 +3247,90 @@ unset s31_devs RUN_RC RUN_WALL_SECONDS RUN_LOG
 eval "$(extract "$BENCH" fo_check)"
 eval "$(extract "$BENCH" ungraded_row)"
 
+# THE STAND-DOWNS, driven through the real stage. Each thing the rig has to
+# provide is taken away in turn: the stage has to stop before its first sync
+# and say which one was missing, because a run that cannot connect fails every
+# check for a reason the keepalive has no part in.
+#
+# s31_stage URI LIBVIRT SSH_RC [RUN_RC [SAID]] -- URI is SOURCE_SSH_URI or
+# UNSET; LIBVIRT says whether libvirt reaches the source by it; SSH_RC is what
+# the ssh to the source host exits with (255: no connection, 1: no helper
+# there, 0: fine); RUN_RC and SAID are how the runs under the fault end and
+# the line they end on. Prints one line per sync the stage made, then its
+# precondition rows.
+eval "$(extract "$BENCH" stage_relay_keepalive)"
+s31_stage() {
+	local uri="$1" libvirt="$2" ssh_rc="$3" run_rc="${4:-0}" said="${5:-}"
+	fresh_csv
+	SOURCE_URI=qemu:///system
+	if [ "$uri" = UNSET ]; then unset SOURCE_SSH_URI; else SOURCE_SSH_URI="$uri"; fi
+	domain_exists() {
+		VIRSH_ERR="error: failed to connect to the hypervisor"
+		[ "$1" = "qemu+ssh://root@src/system" ] && [ "$libvirt" = yes ]
+	}
+	ssh_host_cmd() { return "$ssh_rc"; }
+	stage_needs_target_shutoff() { return 0; }
+	RUN_LOG="$WORK/s31-stage.log"
+	relay_gap_sync() {
+		echo "sync $2"
+		RUN_RC="$run_rc"
+		printf '%s\n' "$said" >"$RUN_LOG"
+	}
+	relay_gap_checks() { :; }
+	bench_sync() {
+		echo "sync $2"
+		RUN_RC=0
+		echo "INFO starting incremental pull backup" >"$RUN_LOG"
+	}
+	bench_sync_ok() { [ "$RUN_RC" = 0 ]; }
+	bench_sync_hint() { :; }
+	log_reason() { :; }
+	stage_relay_keepalive
+	awk -F, 'NR>1 && $2 == "precondition" { print $9 }' "$CSV"
+}
+SOURCE_HOST=src
+SOURCE_DOMAIN=s31
+CONF=/etc/bench.conf
+check "with everything in place the stage makes its three syncs and stands down for nothing" \
+	"sync direct sync use-ssh sync usual-source" \
+	"$(s31_stage qemu+ssh://root@src/system yes 0 | tr '\n' ' ' | sed 's/ $//')"
+check "no ssh URI for the source: stood down, nothing synced" \
+	"SKIP no ssh URI for the source (SOURCE_SSH_URI)" \
+	"$(s31_stage UNSET yes 0)"
+check "libvirt cannot reach the source by the ssh URI: stood down, nothing synced" \
+	"SKIP libvirt cannot reach the source over ssh" \
+	"$(s31_stage qemu+ssh://root@src/system no 0)"
+check "ssh to the source host does not connect: stood down, nothing synced" \
+	"SKIP ssh to the source host does not work" \
+	"$(s31_stage qemu+ssh://root@src/system yes 255)"
+check "ssh connects and the helper is not there: stood down, nothing synced" \
+	"SKIP no bridge helper on source" \
+	"$(s31_stage qemu+ssh://root@src/system yes 1)"
+SOURCE_HOST=""
+check "no SOURCE_HOST to ask: stood down, nothing synced" \
+	"SKIP SOURCE_HOST unset" \
+	"$(s31_stage qemu+ssh://root@src/system yes 0)"
+SOURCE_HOST=src
+
+# VMSYNC'S OWN LOGIN, which nothing above can answer for. The ssh command tries
+# the account's other keys when the one it was given is refused; vmsync offers
+# SSH_KEY and no other. So every check above passes on a host that refuses
+# vmsync, and the first run is the first to know. It ends the stage there.
+s31_login='ERROR sync failed error=connect ssh for source qemu-img execution: ssh dial 192.0.2.1:22: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain'
+check "vmsync cannot log in to the source: stood down after the one run that found out" \
+	"sync direct SKIP vmsync cannot log in to the source host over ssh" \
+	"$(s31_stage qemu+ssh://root@src/system yes 0 1 "$s31_login" | tr '\n' ' ' | sed 's/ $//')"
+# Only that failure, and only when it is what ended the run.
+check "a first run that failed for another reason is graded, and the stage goes on" \
+	"sync direct sync use-ssh sync usual-source" \
+	"$(s31_stage qemu+ssh://root@src/system yes 0 1 'ERROR sync failed error=verify: disk vda could not be compared' | tr '\n' ' ' | sed 's/ $//')"
+check "the same words in a run that succeeded stop nothing" \
+	"sync direct sync use-ssh sync usual-source" \
+	"$(s31_stage qemu+ssh://root@src/system yes 0 0 "$s31_login" | tr '\n' ' ' | sed 's/ $//')"
+unset s31_login
+unset -f s31_stage stage_relay_keepalive domain_exists ssh_host_cmd stage_needs_target_shutoff relay_gap_sync relay_gap_checks bench_sync bench_sync_ok bench_sync_hint log_reason
+unset SOURCE_HOST SOURCE_DOMAIN SOURCE_URI SOURCE_SSH_URI CONF RUN_RC RUN_LOG
+
 # AND THE STAGE ITSELF: both roads to the relay, each followed by its checks,
 # and nothing synced before the stage knows it has an ssh URI.
 s31_code() { extract "$BENCH" stage_relay_keepalive | grep -v '^[[:space:]]*#'; }

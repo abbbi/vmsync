@@ -39,11 +39,21 @@ TARGET_HOST=target-host.example.org
 
 # The source's libvirt reached over ssh, for the one stage that needs it
 # (relay-keepalive): vmsync runs a relay on the source host only when it
-# reaches that host over ssh. When bench.sh runs on the source host itself
-# this is an ssh connection to that same host, so its own key has to be
-# accepted there. Leave it unset when SOURCE_URI above is a qemu+ssh:// one
-# already: the stage then uses SOURCE_URI. Unset with a local SOURCE_URI,
-# the stage stands down.
+# reaches that host over ssh.
+#
+# When bench.sh runs on the source host itself, THIS MACHINE HAS TO REACH
+# ITSELF OVER SSH, without a prompt, in two ways: as the user in this URI
+# with the system ssh client (libvirt), and with SSH_USER and SSH_KEY below
+# (vmsync). That is its own public key in its own authorized_keys, and its
+# own host key in its own known_hosts. `ssh` getting through is not proof:
+# it also tries the account's other keys, and vmsync offers SSH_KEY alone,
+# so the public half of SSH_KEY has to be in authorized_keys on the source
+# host too. README.md, stage 31, has the two commands that check it; the
+# stage stands down where it is not in place.
+#
+# Leave it unset when SOURCE_URI above is a qemu+ssh:// one already: the
+# stage then uses SOURCE_URI. Unset with a local SOURCE_URI, the stage
+# stands down.
 #SOURCE_SSH_URI="qemu+ssh://root@source-host.example.org/system"
 
 # The VM to test. This harness syncs SOURCE_DOMAIN to TARGET_DOMAIN

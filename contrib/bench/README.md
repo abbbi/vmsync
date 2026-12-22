@@ -14,6 +14,16 @@ again after it's removed) -- not just that the flags are accepted.
 Bench should be given a running test VM, ideally with multiple disks
 to exercise all paths.
 
+It needs to be tun on a machine that has libvirt installed, as well as
+libxml2 package. It also needs another machine with libvirt installed 
+as replica target.
+
+One stage, `relay-keepalive` (31), also needs the machine that runs the bench
+to reach the **source** host over ssh. When the bench runs on the source host,
+that machine has to accept an ssh connection from itself, without a prompt.
+The section on stage 31 says what has to be in place and how to check it. The
+stage stands down, and says why, where it is not.
+
 ## Before you run this anywhere
 
 **This is a genuinely destructive tool.** Read this whole section first.
@@ -140,6 +150,8 @@ vmsync itself to work at all).
 ./bench.sh --stages lock-lease   # 21 opt-in: a dead driver must not keep the target's run lock
 ./bench.sh --stages redefine-probe # 22 PROBE: can libvirt clear an orphaned bitmap on a live domain?
 ./bench.sh --stages reinit-orphan  # 23 does -reinit actually clear one?
+./bench.sh --stages source-job     # 30 opt-in: vmsync only aborts its own backup job
+./bench.sh --stages relay-keepalive # 31 opt-in: the source relay is still there for the verify
 ```
 
 Stages 2, 3, 4, 9, 10 and 11 each run their own baseline `-reinit` full
@@ -420,6 +432,12 @@ itself is working. After `N` induced failures, a final run with
 the incremental one it would otherwise attempt, which also overwrites the
 target's metadata with a fresh, consistent value.
 
+It then asks the same of a pair with **no target VM**, which is what a first
+sync leaves when it fails: the count lives in the target VM's metadata, so
+nothing is ever counted there. The stage undefines the target VM under a
+working replica, checks that a plain sync is refused, and that one with
+`-reinit-after-failures` rebuilds and defines the VM again.
+
 **Stage 4 (external snapshot lifecycle)** confirms sync+verify keep
 working correctly across the one scenario vmsync itself has special-cased
 handling for: an external, disk-only snapshot sitting on top of the
@@ -488,7 +506,7 @@ place vmsync ever undefines or redefines the target domain (a fix earlier
 in this project's own life removed `-reinit`'s own early undefine
 specifically so this function's capture-XML/undefine/redefine/
 rollback-on-failure sequence would be the only thing relied on) — and,
-before this stage existed, nothing exercised it end to end. Two sub-tests:
+before this stage existed, nothing exercised it end to end. Its sub-tests:
 
 - **5a** defines a throwaway domain on the target that deliberately reuses
   the source domain's UUID, then runs a real sync — this reliably
@@ -557,6 +575,27 @@ before this stage existed, nothing exercised it end to end. Two sub-tests:
 
   If the baseline sync left no metadata to begin with, 5c reports `SKIP`
   rather than passing vacuously against two empty snapshots.
+
+- **5d** takes an external snapshot (`--disk-only`) of the **replica**, which
+  is the bench's own, and never of the source. `DefineDomain` refuses a target
+  that has a snapshot, and it runs last, so a vmsync that only asks there
+  copies and commits before every failure, and with `-reinit` sets the replica
+  aside and copies the whole VM first. An external snapshot is the kind nothing
+  else catches: it leaves the replica's disk file alone, so the out-of-band
+  write check has nothing to see.
+
+  | check | what the answer decides |
+  | --- | --- |
+  | **a sync is refused before it copies anything** | the refusal names the snapshot and no backup job was started |
+  | and the source's checkpoint chain did not move | a run that got as far as its checkpoint leaves one more on the source for the next run to undo |
+  | and the refusal is not counted as a failure | run with `-reinit-after-failures=1`: counted, the next run is a forced rebuild the same snapshot refuses |
+  | **a `-reinit` is refused too, with nothing set aside** | no `.vmsync-replaced-*` file appears and `replica_incomplete` stays unset. A rebuild that fails at the redefine has already displaced the replica |
+  | **`-force-clean` removes the replica with its snapshot and rebuilds it** | the one verb that clears this state |
+  | and names the overlay it leaves on the target | the definition it removes was the only thing pointing at that file |
+  | and the next sync is incremental | the pair is whole again |
+
+  The stage deletes the overlay files on its way out, and the snapshot's record
+  too if a check stood down before `-force-clean` could remove it.
 
   **Why fault injection rather than breaking something externally.** 5b
   used to watch the log for the undefine and then cut the target's SSH with
@@ -1281,7 +1320,17 @@ What it asserts, in the order the state moves:
 It forces `-replaced-disk-action=rename` for its own syncs whatever
 `REPLACED_DISK_ACTION` says, because with `delete` there are no aside files and
 three of those assertions have nothing to look at; the setting is restored on
-the way out, and the stage deletes its own aside set when it finishes. Needs
+the way out, and the stage deletes its own aside set when it finishes — **only
+when the closing rebuild succeeded**. A `-reinit` renames each replica disk
+aside *before* writing its new base, so a rebuild that died after the rename
+leaves that set as the only complete copy of the replica, beside part-written
+bases that nothing later in the stage rebuilds; swept unconditionally, that line
+deleted it. On that path — and on every other way out that can leave a set: a
+baseline that failed, a fault that did not fire, a missing `replica_incomplete`
+record, or a `Ctrl+C` anywhere between the fault and the recovery — the files
+are **reported and kept**, with the `mv` that puts them back, in `report.md` as
+well as the log. The three sweeps in the body sit at the only three moments
+where a set is provably litter, which is why there is no fourth. Needs
 `TARGET_VMSYNC_BIN` (vmsync on the *target* host) because `-promote` refuses a
 remote libvirt URI by design, and skips rather than failing without it.
 
@@ -1414,6 +1463,18 @@ every other timestamp the replica carries. The co-located aside is planted rathe
 than produced by a second pair, for the same reason stage 18 plants its own. The
 stage leaves the replica complete and removes everything it planted.
 
+That holds on **every** way out, not only the ordinary one. The per-replica
+removal at the end of the body covers completion — it reads the disk list the
+stage captured, which survives a closing sync that failed, where re-deriving the
+paths from the target's definition might find nothing — and a sweep in the
+`RETURN` trap covers the two early returns, the rebuild that failed and the
+aside count that came out wrong. Both record their own result before returning,
+so nothing downstream still needs the files. Nowhere else in this stage is a
+sweep safe: from the rebuild to the reclaim assertions the displaced set *is*
+the subject, and while `replica_incomplete` is set it is the documented operator
+recovery, so a sweep there would do the exact thing the interlock forbids and
+turn a broken reclaim green.
+
 ### Stage 20 (`reinit-order`), opt-in — the only stage that starts a target
 
 Proves that a reinit refused because the target is running has destroyed nothing,
@@ -1442,6 +1503,25 @@ are written even though nothing else is; the stage finishes with a `-reinit` to
 leave a freshly written replica. If a sub-test fails in the way 20f describes, the
 target is transient by then and destroying it removes the domain outright — the
 stage says so at WARNING and the final `-reinit` defines it again from the source.
+
+**It forces `-replaced-disk-action=rename` for its whole body**, whatever the
+harness is configured for, and that is a safety net rather than something the
+stage reads. Every sub-test above is about a refusal *holding*; under `delete` a
+refusal that did not hold would have the reinit remove the replica's disks
+outright, destroying both the thing being checked and the fixture every later
+stage inherits. Under `rename` the same failure leaves them beside the replica,
+recoverable and visible.
+
+The cost is that the stage's two **successful** reinits — the baseline and the
+closing one — each displace a full-size copy of every replica disk, and both
+sets are swept. The baseline's goes as soon as it is made, so a set does not sit
+on the target through the paused boot and the three reinits after it; the
+closing one goes from the `RETURN` trap, which is also what covers the stage's
+three early returns, all of which come after the baseline has displaced a set.
+Left unswept they accumulate run after run, and the first assertion downstream
+that counts aside files then fails against **stage 20's** leftovers rather than
+against anything vmsync did — which is exactly what happened to stage 28's
+aside count.
 
 ### Stage 21 (`lock-lease`), opt-in
 
@@ -1649,6 +1729,8 @@ sync's chain starts at `vmsync-cpt-000001`.
 | **qemu's own list is what found the planted orphan** | the end-to-end proof of the whole mechanism. On the census route the planted bitmap must appear in the line naming what qemu holds that the image does not carry — which is what shows the monitor read, and not the qcow2 directory, is what made a live orphan findable. **N/A** rather than SKIP on the image route: nothing is missing there, that host simply flushed the fresh bitmap into the file |
 | the sync after it is incremental | that the rebuild left a chain the next run can use. Clearing the orphan and leaving nothing to carry on from has fixed nothing. Decided by the **log**, not the exit code, since that run also verifies |
 | **the replica still matches the source** | **the only check here about data.** The run above carries `-verify=fast`, which reads the replica back and compares it against the source. If adopting and deleting had disturbed the tracking that survives it, this incremental would copy too little and the replica would be silently stale — this is what finds that. `fast` stops at the first differing range, so a clean result means the whole image compared |
+| **`-reinit` gets past a checkpoint whose bitmap is gone** | the opposite damage: libvirt lists `vmsync-cpt-2510010000-dead-099002` and no disk carries its bitmap. A source host that lost power comes back like this, libvirt refuses to delete such a checkpoint, and no other verb gets the pair out of it. Planted with a `REDEFINE`, so the source keeps running. **N/A** if this libvirt deletes it normally |
+| that checkpoint is gone afterwards | that the rebuild dropped the record. Left behind, it gives the next sync a chain with two ends, which it refuses |
 
 **Why not `qemu-img check`.** It was tried here and removed. It needs the domain
 **down**, so running it means shutting down the very thing whose *live*
@@ -1975,19 +2057,207 @@ Without one of them the stage stands down, naming which to arrange, and plants
 nothing. The alternative is a disk left in the live definition, refusing every
 sync for the rest of the run **and the next one**.
 
-Measured on a bare throwaway fixture (q35, no guest OS, `PROBE_MAY_STOP_SOURCE=yes`):
-**28 checks pass and 1 skips** — the skip is 28g, which needs a second qcow2
-disk. Two consecutive runs both pass and leave the fixture as they found it.
+Measured on a bare throwaway fixture (q35, no guest OS, one spare
+`pcie-root-port`, `PROBE_MAY_STOP_SOURCE=yes`): **39 checks pass and nothing
+skips**. Two consecutive runs both pass, which is the thing worth measuring
+here: each leaves the source carrying only its own disk, the replica's disk
+directory holding only its own image and no displaced set, and the replica's
+definition naming neither planted disk — so the second run's exact-aside count
+is counting only what the second run made.
 
 **It stands down** rather than running if the source already carries a non-qcow2
 disk, or already has a disk at `vdz`. Planting a second would leave two to clean
-up and make every assertion ambiguous about which disk was refused.
+up and make every assertion ambiguous about which disk was refused. The aside
+phase below stands down on its own, without taking the stage with it, if `vdy`
+is taken or `TARGET_DISK_PATH` is unset.
+
+#### The aside: the replica file of a disk that stops being copied
+
+A pair that replicated a disk and then excludes it leaves a **full-size file on
+the DR host that no later run asks about**: every per-disk step iterates the
+disks being copied, and the leftover reporting recognises a displaced set only
+by the `<base>.vmsync-replaced-<unix>` shape, which a file still under the
+ordinary disk name does not have. vmsync renames it aside instead, and this
+phase is what holds it to that.
+
+**On a disk the bench plants, never one the fixture already had.** Excluding
+somebody's own disk renames its replica aside and writes the next checkpoints
+without a bitmap for it — `CreateCheckpoint` takes the *filtered* disk list — so
+the only way back is a full re-copy. That is not a thing a test may do to a disk
+it was merely given. The phase attaches its own 8 MiB qcow2 at `vdy`, proves the
+claim on that, and deletes it.
+
+**It runs before the raw plant**, and both reasons are properties of the
+fixture. There is one spare `pcie-root-port` on the rigs this runs on, so the
+two plants cannot coexist; and an excluded disk still attached when a **flagless**
+sync runs rejoins the replicated set with no replica under the ordinary name,
+which vmsync refuses with *"this replica's disk for … is missing from the
+target"*. The stage ends with exactly that flagless sync, so the phase has to be
+finished and detached before it.
+
+**Taking the disk into the pair costs a `-reinit`**, which is the engine's own
+remedy rather than a shortcut. An incremental run stats every replicated disk on
+the target and refuses the whole run for one whose replica file is missing — and
+a disk attached after the pair was built always is. Full-versus-incremental is
+one run-wide decision, so there is no per-disk fallback to fall back to. The
+reinit then renames every *existing* replica aside on its way through, which is
+why the phase sweeps before it asserts a count.
+
+| check | what the answer decides |
+| --- | --- |
+| the planted qcow2 disk is one vmsync will replicate | the fixture. `--subdriver qcow2` is what puts `<driver type='qcow2'/>` in the definition, and that attribute is the only thing that makes the disk replicable — read from the same document the engine reads |
+| a reinit takes the newly attached disk into the pair | the premise, and the one step a plain sync cannot do |
+| **the adopted disk has a replica file of its own** | without it there is nothing for the exclusion to displace and every check below passes on an absence |
+| **a sync stays incremental after the source's disk file is renamed** | the planted disk is snapshotted and flattened with `virsh blockpull`, which leaves it on the overlay's file alone. libvirt carries the checkpoint's bitmap across, so only the name has changed. A vmsync that names the replica after the source's file refuses every sync from then on, until a full copy |
+| and the replica keeps the file its definition names | the replica's own file is still there and no second one appeared. A second file means a full copy was made under the new name; a renamed one leaves the definition naming a file that is gone until the run ends, and a promotion in between cannot start |
+| a sync excluding a previously replicated disk succeeds | that the exclusion is honoured for a disk that *was* being copied, not only for one that never was |
+| **its replica file no longer sits under the ordinary disk name** | the unreported full-size orphan this phase exists for |
+| it was renamed aside rather than deleted | it is the last replica of a disk somebody has just said they manage another way, so it has to go where an operator can still find it |
+| and the run that made it reports it as a displaced set | on *that* run, not the next: an aside nothing names is the same orphan under a different spelling |
+| **a later run still attributes the set to this replica** | the sweep attributes a set by a base name the replica owns, and after the rename that base is in neither the definition nor the disk list. A set reported once and then lost is one `-reclaim-leftovers-after` can never reap. Asked while the disk is still attached, because the engine refuses a run whose `-ignore-disk` names a dev the source does not declare |
+| and makes no second aside of the same disk | the ordinary name is gone, so there is nothing left to displace and a run that displaced an already-displaced disk would make one aside per run |
+
+**The rename is undone before the exclusion is tested.** The two rename checks
+run on the planted disk, never on one of the fixture's: a pull copies a disk's
+whole content into a new file and leaves the VM on it. Afterwards the phase
+copies the planted disk back onto its original file name with `virsh blockcopy`,
+because the exclusion checks look for the replica by the name of the source's
+file. If the name cannot be put back, those checks are recorded as skipped.
+
+**The phase deletes its own aside, and nothing else can.** Once the disk is
+detached the set is unattributable for good: the engine matches a displaced set
+against the replica's own disk paths, and after the exclusion that entry names
+the **source's** path, so `sweep_replaced_disks` builds its glob in the wrong
+directory and no `-reinit`, `-force-clean` or `-reclaim-leftovers-after` will
+report or reap it either. The teardown sits outside every assertion block, so a
+phase that stood down after planting still gives the disk and the root port
+back.
 
 **If a run dies badly enough to leave the planted disk attached**, every later
 stage's syncs are refused and nothing names the cause — the disk is raw, so
 `source_qcow_devs` cannot see it and stage 15's count, the base fingerprints and
 the target paths all still look right. The warning the stage prints on its way
 out gives the exact `virsh detach-disk` that removes it.
+
+### Stage 31 (`relay-keepalive`), opt-in — the source relay is still there for the verify
+
+The claim: **a verify still reaches the source after a wait longer than the
+source relay's idle lease**, without `-use-ssh` and with it.
+
+vmsync runs a relay on the source host when it reaches that host over ssh and
+the transfer is bridged (`-compress` or `-netbuffer`). The relay ends itself
+when nothing has connected to it for fifteen minutes. The verify needs it again
+after the target has hashed and committed what was copied, and on a large disk
+that takes longer. vmsync therefore connects to the relay every 45 seconds.
+
+No bench disk makes that wait, so the stage has vmsync make it.
+`-test=relay-gap` starts the source relay with a two-minute lease and waits 170
+seconds between the commit and the verify. The keepalive keeps its real period.
+
+| the run | what it has to show |
+| --- | --- |
+| `-compress -verify=fast`, the keepalive straight to the source's bridge port | the sync and its verify succeed; the run waited longer than the lease; **every** qcow2 disk of the domain was verified after the wait; no keepalive went unanswered |
+| the same with `-use-ssh`, the keepalive through the ssh connection | the same four |
+| an ordinary sync from the usual source URI | it is incremental: the two runs above each left a checkpoint it can extend |
+
+A vmsync whose keepalive does not reach the relay fails the first row of the run
+concerned, with *connect source nbd ... server disconnected*.
+
+`-use-ssh` carries the bridge through ssh port forwarding. Where the source's
+sshd refuses that (`AllowTcpForwarding no`, or `restrict` / `no-port-forwarding`
+on the key), vmsync refuses the run before it copies anything. That is the rig's
+answer and not vmsync's, so the four checks of that run are recorded as skipped,
+under their own names, and the stage's verdict says how many were.
+
+**The machine that runs the bench has to reach the source host over ssh, and
+when it is the source host, that means reaching itself.** A harness on the
+source host uses `SOURCE_URI=qemu:///system`, and vmsync then has no relay on
+the source at all. Set `SOURCE_SSH_URI` in `bench.conf` to the same libvirt
+over ssh:
+
+```sh
+SOURCE_SSH_URI="qemu+ssh://root@source-host.example.org/system"
+```
+
+When `SOURCE_URI` is an ssh URI already, it is used and nothing has to be set.
+
+Two things open that ssh connection, each in its own way, and both have to get
+through without a prompt:
+
+| who connects | how | what has to be in place on the source host |
+| --- | --- | --- |
+| libvirt, for the `qemu+ssh://` URI | the system `ssh` client, as the user in the URI, with the keys and `~/.ssh/config` of the account that runs the bench | one of those keys in that user's `authorized_keys`, and the host's own key already in the account's `known_hosts` |
+| vmsync, for its commands on the source and for `-use-ssh` | its own ssh client, with `SSH_USER`, `SSH_KEY`, `SSH_PORT` and `SSH_KNOWN_HOSTS` from `bench.conf`, the same ones it reaches the target with. `SSH_USER` comes before the user in the URI. It offers `SSH_KEY`, and the keys of an ssh-agent when there is one, and **no other key of the account** | that key in that user's `authorized_keys`, and the host's own key in that known-hosts file (`~/.ssh/known_hosts` when `SSH_KNOWN_HOSTS` is empty) |
+
+On a harness that runs on the source host, both lines describe the machine
+logging in to itself: its own public key in its own `authorized_keys`, and its
+own host key in its own `known_hosts`.
+
+**`ssh root@source-host` getting through does not show that vmsync will.** The
+`ssh` command tries the key it is given and then the account's other keys.
+vmsync offers `SSH_KEY` alone. A bench that reaches its target with a key made
+for the target usually has that key in the target's `authorized_keys` and not
+in the source's, and vmsync then ends with *connect ssh for source ... unable to
+authenticate* on a host `ssh` logs in to. Put the public half of `SSH_KEY` in
+`authorized_keys` on the source host, as `SSH_USER`:
+
+```sh
+ssh-keygen -y -f /root/.ssh/id_vmsync_bench >> /root/.ssh/authorized_keys
+```
+
+Check both connections before a run, with the values of `bench.conf` in place
+of these. The second command gives `ssh` nothing but that one key, which is
+what makes it answer for vmsync:
+
+```sh
+virsh -c "qemu+ssh://root@source-host.example.org/system" list --all
+ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -i /root/.ssh/id_vmsync_bench -p 22 root@source-host.example.org true
+```
+
+The source host also needs `vmsync-bridge-helper` at `BRIDGE_HELPER_PATH`, as
+the target does: the relay is that binary.
+
+The stage asks for each of these before its first sync and stands down, naming
+the one that is missing: no ssh URI, libvirt not reaching the source by it, ssh
+to the source host not connecting, or no helper there. Whether vmsync itself
+can log in is something only vmsync can say, so that one is read off the first
+run: when it ends on *connect ssh for source*, the stage stands down there and
+says which key was offered. It takes about three minutes a run, six in all.
+
+### Stage 30 (`source-job`), opt-in — whose backup job is it
+
+The claim: **vmsync aborts the backup job of a vmsync that died on this machine,
+and no other job.** libvirt runs one backup per domain and ends whatever is
+running without asking whose it is.
+
+The stage starts three backup jobs on the source, one after the other, through
+`virsh`. They differ only in their export name, which is what vmsync marks its
+own jobs with.
+
+| the job on the source | what vmsync has to do |
+| --- | --- |
+| another tool's | stand down with exit 75, under `-reinit` too, and leave the job running |
+| marked by a vmsync on another machine | stand down with exit 75 and name that machine. The run lock is a local file, so it cannot say whether that vmsync is alive |
+| marked by this machine | abort it, say so, and carry on **incrementally** |
+
+It stands down if a backup is already running on the source, since that one may
+be real.
+
+It then plants the other thing a backup tool leaves on the source: a checkpoint.
+libvirt links every new checkpoint to whichever one was created last, so the
+planted one ends up between the checkpoint of the last good sync and the one the
+next sync creates. That sync is made to fail after its copy
+(`-test=failure-define`), which leaves both of vmsync's checkpoints on the
+source.
+
+| what is on the source | what vmsync has to do |
+| --- | --- |
+| another tool's checkpoint between two of vmsync's | find the newer of its two through it, undo the failed run and sync **incrementally** |
+
+Without that, the two look like two ends of the chain and every sync is refused
+until somebody runs `-reinit`. The row is skipped, not failed, when libvirt did
+not put the planted checkpoint between the two. The planted checkpoint is
+deleted on the way out.
 
 ### Stage 29 (`no-helper`), opt-in — syncing with no `vmsync-bridge-helper`
 

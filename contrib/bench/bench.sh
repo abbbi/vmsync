@@ -15009,7 +15009,7 @@ relay_gap_checks() {
 
 stage_relay_keepalive() {
 	log "=== Stage 31: the source relay is still there for the verify ==="
-	local sc=relay-keepalive ok helper
+	local sc=relay-keepalive ok helper reached=0
 
 	if [ "$DRY_RUN" = yes ]; then
 		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
@@ -15022,12 +15022,34 @@ stage_relay_keepalive() {
 		return 0
 	fi
 	if [ -z "${SOURCE_HOST:-}" ]; then
-		warn "SKIP stage 31: needs SOURCE_HOST in $CONF -- it asks the source host whether vmsync-bridge-helper is there."
+		warn "SKIP stage 31: needs SOURCE_HOST in $CONF -- it asks the source host, over ssh, whether vmsync-bridge-helper is there."
 		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP SOURCE_HOST unset"
 		return 0
 	fi
+
+	# THIS MACHINE HAS TO REACH THE SOURCE HOST OVER SSH, and on a harness that
+	# runs on the source host that means reaching itself. Two things open that
+	# connection. libvirt does, for the qemu+ssh URI, through the system ssh
+	# client and as the user in the URI. vmsync does, with the conf's SSH_USER
+	# and SSH_KEY, which is also what ssh_host_cmd connects with. Both are
+	# asked here: a run that cannot connect fails every check below, for a
+	# reason the keepalive has no part in.
+	if ! domain_exists "$RELAY_SOURCE_URI" "$SOURCE_DOMAIN"; then
+		warn "SKIP stage 31: libvirt cannot reach $SOURCE_DOMAIN by $RELAY_SOURCE_URI: $(printf '%s' "$VIRSH_ERR" | tr -s '[:space:]' ' '). This machine has to reach the source host over ssh without a prompt, as the user in that URI -- itself, when it is the source host. README.md, stage 31, says what has to be in place."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP libvirt cannot reach the source over ssh"
+		return 0
+	fi
+	# Over ssh even when the source is this machine, since that connection is
+	# half of what is being asked. 255 is ssh's own status for a connection it
+	# could not make; any other is the answer of the test on the far side.
 	helper="$(bridge_helper_path)"
-	if ! run_shell_on "$SOURCE_HOST" "$SOURCE_LOCAL" "test -x '$helper'" </dev/null >/dev/null 2>&1; then
+	ssh_host_cmd "$SOURCE_HOST" "test -x '$helper'" </dev/null >/dev/null 2>&1 || reached=$?
+	if [ "$reached" = 255 ]; then
+		warn "SKIP stage 31: ssh to the source host $SOURCE_HOST does not work with the SSH_USER and SSH_KEY of $CONF, and vmsync opens that same connection. This machine has to reach the source host over ssh without a prompt -- itself, when it is the source host. README.md, stage 31, says what has to be in place."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP ssh to the source host does not work"
+		return 0
+	fi
+	if [ "$reached" != 0 ]; then
 		warn "SKIP stage 31: no executable $helper on the source host $SOURCE_HOST. The relay on the source is that binary, so this rig has no relay to keep alive."
 		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP no bridge helper on source"
 		return 0
@@ -15036,6 +15058,18 @@ stage_relay_keepalive() {
 
 	# --- 31a: the keepalive goes straight to the source's bridge port -------
 	relay_gap_sync "$sc" direct
+
+	# VMSYNC'S OWN WORD ON THE SSH REQUIREMENT, and the only one that settles
+	# it. The ssh above went through the system ssh client, which goes on to
+	# the account's other keys when the one it was given is refused. vmsync
+	# offers the conf's SSH_KEY, and what an ssh-agent holds, and nothing
+	# else: a host that `ssh` logs in to can still refuse it. That is the rig
+	# and not the keepalive, and no later run could go differently.
+	if ! bench_sync_ok && grep_q 'sync failed error=connect ssh for source' "$RUN_LOG"; then
+		warn "SKIP stage 31: vmsync could not log in to the source host over ssh. It offers the SSH_KEY of $CONF (${SSH_KEY:-unset}) and no other key of this account, so the ssh command getting through from this machine does not show that vmsync will. The public half of that key has to be in authorized_keys on the source host. README.md, stage 31, has the command that checks it. $(log_reason "$RUN_LOG")"
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP vmsync cannot log in to the source host over ssh"
+		return 0
+	fi
 	relay_gap_checks "$sc" "without -use-ssh"
 
 	# --- 31b: and through the ssh connection --------------------------------
