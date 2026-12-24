@@ -53,6 +53,11 @@ func TestEveryTestFaultConstantIsListed(t *testing.T) {
 		TestFaultDieWritingBase,
 		TestFaultStallAfterLock,
 		TestFaultRelayGap,
+		TestFaultStallAfterBackupStart,
+		TestFaultFailBackupStart,
+		TestFaultSlowBackupStart,
+		TestFaultSlowFreeze,
+		TestFaultLateFreezeAnswer,
 	} {
 		if err := ValidateTestFault(f); err != nil {
 			t.Errorf("fault %q is declared as a constant but not accepted by ValidateTestFault -- add it to TestFaults: %v", f, err)

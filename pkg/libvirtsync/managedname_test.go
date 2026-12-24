@@ -23,7 +23,7 @@ import "testing"
 // ask it: ListManagedCheckpoints deciding what to report, the inversion's
 // offline cleanup deciding which dirty BITMAPS it may delete off a disk image,
 // leftoverCheckpointBitmaps producing the stale-bitmap list, and
-// CreateCheckpoint's self-heal gate deciding whether a colliding bitmap is
+// startBackupAnswering's gate deciding whether a colliding bitmap is
 // vmsync's to remove.
 //
 // Two of those four point rm-style operations at qcow2 bitmaps, which is why a

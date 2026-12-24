@@ -1,0 +1,781 @@
+/*
+	Copyright (C) 2026  Orsiris de Jong <ozy@netpower.fr>
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+package main
+
+import (
+	"go/ast"
+	"go/token"
+	"testing"
+)
+
+// run() cannot be executed in a test, so the order of what it does around the
+// freeze is pinned by its shape. What the start does with libvirt is tested in
+// pkg/libvirtsync, and what freezeStartThaw and sourceFreeze do with the thaw
+// in sourcefreeze_test.go. Left to pin here is what only run() decides: what
+// happens before the guest is frozen, that nothing which can wait happens
+// while it is, and that every way out thaws.
+
+// frozenParts are the pieces of run() that hold the guest frozen: the call to
+// freezeStartThaw, the freeze it is handed and the start it is handed.
+type frozenParts struct {
+	call   *ast.CallExpr
+	freeze *ast.FuncLit // what the variable freeze is set to
+	start  *ast.FuncLit // freezeStartThaw's fourth argument
+	// running is the `if freezeState == libvirt.DOMAIN_RUNNING` that sets freeze.
+	running *ast.IfStmt
+}
+
+func frozenWindow(t *testing.T) frozenParts {
+	t.Helper()
+	var p frozenParts
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if isFuncCallNamed(n, "freezeStartThaw") {
+				if p.call != nil {
+					t.Fatalf("%s() calls freezeStartThaw more than once", runFuncName)
+				}
+				p.call = n
+			}
+		case *ast.IfStmt:
+			if exprText(n.Cond) != "freezeState == libvirt.DOMAIN_RUNNING" {
+				return true
+			}
+			for _, s := range n.Body.List {
+				a, ok := s.(*ast.AssignStmt)
+				if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == "freeze" {
+					p.freeze, _ = a.Rhs[0].(*ast.FuncLit)
+					p.running = n
+				}
+			}
+		}
+		return true
+	})
+	if p.call == nil || p.freeze == nil {
+		t.Fatalf("%s() must set freeze under `if freezeState == libvirt.DOMAIN_RUNNING` and call freezeStartThaw once", runFuncName)
+	}
+	if len(p.call.Args) != 6 {
+		t.Fatalf("freezeStartThaw takes %d arguments in %s(), want 6", len(p.call.Args), runFuncName)
+	}
+	p.start, _ = p.call.Args[3].(*ast.FuncLit)
+	if p.start == nil {
+		t.Fatalf("freezeStartThaw's start is not a function literal in %s()", runFuncName)
+	}
+	return p
+}
+
+// assignsTrue returns where name is set to true, in order.
+func assignsTrue(body ast.Node, name string) []token.Pos {
+	var at []token.Pos
+	ast.Inspect(body, func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == name && exprText(a.Rhs[0]) == "true" {
+			at = append(at, a.Pos())
+		}
+		return true
+	})
+	return at
+}
+
+// callsIn lists, in order, the functions and methods called anywhere under n.
+func callsIn(n ast.Node) []string {
+	var calls []string
+	ast.Inspect(n, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			calls = append(calls, exprText(call.Fun))
+		}
+		return true
+	})
+	return calls
+}
+
+// Everything the freeze and the start do is done with the guest frozen, or
+// about to be. Each call there is one of these, and nothing else.
+func TestNothingThatCanWaitSitsInTheFreezeOrTheStart(t *testing.T) {
+	p := frozenWindow(t)
+	for _, part := range []struct {
+		what     string
+		body     *ast.FuncLit
+		harmless map[string]bool
+	}{
+		{"freeze", p.freeze, map[string]bool{
+			"srcFreeze.begin": true, "srcFreeze.took": true, "srcFreeze.holds": true,
+			"errors.New":             true,
+			"injectFreezeFault":      true,                                // -test only, and returns at once in a real run
+			"injectLateFreezeAnswer": true, "lateFreezeAnswerAfter": true, // the same
+			"srcDom.FSFreeze": true,
+			"thawGuest":       true,                        // the thaw of a freeze that took too late
+			"trace.Info":      true, "trace.Warning": true, // the freeze's own outcome
+			"setFreezeFailed": true,
+		}},
+		{"start", p.start, map[string]bool{
+			"time.Now":                true, // the instant the replica holds
+			"libvirtsync.StartBackup": true,
+			"injectStartFault":        true, // -test only, and nil at once in a real run
+			"srcFreeze.holds":         true,
+		}},
+	} {
+		for _, name := range callsIn(part.body.Body) {
+			if !part.harmless[name] {
+				t.Errorf("%s calls %s while the guest is frozen. Only the freeze and the start of the backup belong there: move it before freezeStartThaw or after it", part.what, name)
+			}
+		}
+	}
+
+	// checkpointAt is the instant of the start, so it is taken in the start,
+	// right before libvirt is asked.
+	var instant, started token.Pos
+	ast.Inspect(p.start.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 && exprText(n.Lhs[0]) == "checkpointAt" && exprText(n.Rhs[0]) == "time.Now(...)" {
+				instant = n.Pos()
+			}
+		case *ast.CallExpr:
+			if exprText(n.Fun) == "libvirtsync.StartBackup" {
+				started = n.Pos()
+			}
+		}
+		return true
+	})
+	if instant == token.NoPos || instant > started {
+		t.Error("checkpointAt is not taken in the start, right before libvirtsync.StartBackup, so it is not the instant the replica holds")
+	}
+}
+
+func TestTheIntentIsRecordedAndTheSourceAskedAgainBeforeTheFreeze(t *testing.T) {
+	p := frozenWindow(t)
+	freeze := p.running.Pos()
+
+	// The intent: the pending checkpoint, written on the target.
+	var intent token.Pos
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || exprText(call.Fun) != "libvirtsync.SetDomainMetadataFields" {
+			return true
+		}
+		ast.Inspect(call, func(n ast.Node) bool {
+			if kv, ok := n.(*ast.KeyValueExpr); ok && exprText(kv.Key) == "libvirtsync.MetadataFieldPendingCheckpoint" && exprText(kv.Value) == "checkpointName" {
+				intent = call.Pos()
+			}
+			return true
+		})
+		return true
+	})
+	if intent == token.NoPos {
+		t.Fatalf("%s() does not record checkpointName as the target's pending checkpoint", runFuncName)
+	}
+	if intent > freeze {
+		t.Error("the pending checkpoint is written on the target after the freeze: the guest would sit frozen for as long as the link to the target takes")
+	}
+
+	// The second look at the source's jobs: after the intent, so that nothing
+	// slow separates it from the freeze, and refusing the run when it refuses.
+	asked := false
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		stmt, ok := n.(*ast.IfStmt)
+		if !ok || stmt.Pos() < intent || stmt.Pos() > freeze {
+			return true
+		}
+		init, ok := stmt.Init.(*ast.AssignStmt)
+		if !ok || len(init.Rhs) != 1 {
+			return true
+		}
+		call, ok := init.Rhs[0].(*ast.CallExpr)
+		if !ok || exprText(call.Fun) != "libvirtsync.EnsureSourceIdle" || exprText(stmt.Cond) != "err != nil" {
+			return true
+		}
+		for _, s := range stmt.Body.List {
+			if ret, ok := s.(*ast.ReturnStmt); ok && len(ret.Results) == 1 && exprText(ret.Results[0]) == "err" {
+				asked = true
+			}
+		}
+		return true
+	})
+	if !asked {
+		t.Error("the source is not asked about its jobs between the intent and the freeze, with a refusal ending the run. A backup job another tool started since the first look would hold the frozen guest until the freeze timeout")
+	}
+}
+
+// The one clock: -freeze-timeout, handed to the one function that freezes,
+// starts and thaws.
+func TestTheFreezeAndTheStartShareTheFreezeTimeout(t *testing.T) {
+	p := frozenWindow(t)
+	for i, want := range map[int]string{0: "freezeTimeout", 1: "freeze", 2: "srcFreeze.holds", 4: "thawSource", 5: "callOnSrcDom"} {
+		if got := exprText(p.call.Args[i]); got != want {
+			t.Errorf("freezeStartThaw's argument %d is %s, want %s", i, got, want)
+		}
+	}
+	fromFlag := false
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if !ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || exprText(a.Lhs[0]) != "freezeTimeout" {
+			return true
+		}
+		mul, ok := a.Rhs[0].(*ast.BinaryExpr)
+		if !ok || mul.Op != token.MUL || exprText(mul.Y) != "time.Second" {
+			return true
+		}
+		if conv, ok := mul.X.(*ast.CallExpr); ok && exprText(conv.Fun) == "time.Duration" && len(conv.Args) == 1 && exprText(conv.Args[0]) == "cfg.FreezeTimeoutSec" {
+			fromFlag = true
+		}
+		return true
+	})
+	if !fromFlag {
+		t.Error("freezeTimeout is not time.Duration(cfg.FreezeTimeoutSec) * time.Second, so -freeze-timeout does not set how long a guest stays frozen")
+	}
+
+	// One freeze and one start in the whole of run(), each inside the function
+	// freezeStartThaw is handed, so that neither can be left without its thaw.
+	for _, only := range []struct {
+		call string
+		in   *ast.FuncLit
+	}{{"srcDom.FSFreeze", p.freeze}, {"libvirtsync.StartBackup", p.start}} {
+		inside, all := 0, 0
+		for _, name := range callsIn(only.in.Body) {
+			if name == only.call {
+				inside++
+			}
+		}
+		for _, name := range callsIn(runBody(t)) {
+			if name == only.call {
+				all++
+			}
+		}
+		if inside != 1 || all != 1 {
+			t.Errorf("%s() calls %s %d times, %d of them inside what freezeStartThaw is handed: want once, inside", runFuncName, only.call, all, inside)
+		}
+	}
+}
+
+// The freeze tells srcFreeze of every step. That is what lets a thaw asked for
+// before the freeze stop it, and one asked for during it wait for its answer.
+func TestTheFreezeTellsTheTrackerOfEveryStep(t *testing.T) {
+	p := frozenWindow(t)
+	stmts := p.freeze.Body.List
+
+	// First of all: no freeze once a thaw has been asked for.
+	first, ok := stmts[0].(*ast.IfStmt)
+	if !ok || exprText(first.Cond) != "!srcFreeze.begin(...)" || len(first.Body.List) != 1 {
+		t.Fatal("freeze does not begin with `if !srcFreeze.begin() { return ... }`: a signal that arrived first would be followed by a freeze nobody thaws")
+	}
+	if ret, ok := first.Body.List[0].(*ast.ReturnStmt); !ok || len(ret.Results) != 1 || exprText(ret.Results[0]) != "errors.New(...)" {
+		t.Error("a freeze that may not begin does not end the run with an error")
+	}
+
+	// The freeze, and right after it, before anything is logged, its answer.
+	at := -1
+	for i, s := range stmts {
+		if a, ok := s.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && exprText(a.Rhs[0]) == "srcDom.FSFreeze(...)" {
+			at = i
+		}
+	}
+	if at < 0 || at+4 >= len(stmts) {
+		t.Fatal("freeze has no `err := srcDom.FSFreeze(nil, 0)` followed by what is done about its answer")
+	}
+	// Only the fault that keeps the answer back may stand between the freeze
+	// and the tracker, and it returns at once in a real run.
+	late, ok := stmts[at+1].(*ast.ExprStmt)
+	if !ok || exprText(late.X) != "injectLateFreezeAnswer(...)" {
+		t.Fatal("the statement after the freeze is not injectLateFreezeAnswer(...), the one thing that may come before the tracker is told")
+	}
+	if arg := late.X.(*ast.CallExpr).Args; len(arg) != 3 || exprText(arg[0]) != "cfg.TestFault" || exprText(arg[1]) != "err == nil" || exprText(arg[2]) != "lateFreezeAnswerAfter(...)" {
+		t.Error("injectLateFreezeAnswer is not called with (cfg.TestFault, err == nil, lateFreezeAnswerAfter(freezeTimeout))")
+	} else if d := arg[2].(*ast.CallExpr).Args; len(d) != 1 || exprText(d[0]) != "freezeTimeout" {
+		t.Error("the late answer is not timed from freezeTimeout")
+	}
+	at++
+	told, ok := stmts[at+1].(*ast.IfStmt)
+	if !ok || exprText(told.Cond) != "srcFreeze.took(...)" {
+		t.Fatal("the tracker is not told right after the freeze (`if srcFreeze.took(err == nil) { ... }`): until it knows, nobody can thaw this guest")
+	}
+	if arg := told.Cond.(*ast.CallExpr).Args; len(arg) != 1 || exprText(arg[0]) != "err == nil" {
+		t.Error("srcFreeze.took is not told whether the freeze took (err == nil)")
+	}
+	if got := callsIn(told.Body); len(got) != 1 || got[0] != "thawGuest" {
+		t.Errorf("a freeze that took after everybody stopped waiting must be thawed there and then, by thawGuest; found %v", got)
+	}
+
+	// A freeze that failed is not the run's failure. One that was undone
+	// meanwhile is: nothing is to be started on a guest that is not frozen any
+	// more.
+	if f, ok := stmts[at+2].(*ast.IfStmt); !ok || exprText(f.Cond) != "err != nil" || !callsNamed(f.Body, "setFreezeFailed") {
+		t.Error("a freeze that failed is not recorded with setFreezeFailed right after the tracker was told")
+	} else if ret, ok := f.Body.List[len(f.Body.List)-1].(*ast.ReturnStmt); !ok || len(ret.Results) != 1 || exprText(ret.Results[0]) != "nil" {
+		t.Error("a freeze that failed fails the run: a guest with no agent could never be copied")
+	}
+	if l, ok := stmts[len(stmts)-2].(*ast.IfStmt); !ok || exprText(l.Cond) != "!srcFreeze.holds(...)" {
+		t.Error("freeze does not end by checking that the guest is still frozen (`if !srcFreeze.holds() { return ... }`): a guest a signal thawed meanwhile would get a backup started on it")
+	} else if ret, ok := l.Body.List[0].(*ast.ReturnStmt); !ok || len(ret.Results) != 1 || exprText(ret.Results[0]) != "errors.New(...)" {
+		t.Error("a guest thawed again before its backup could start does not end the run")
+	}
+}
+
+// thawSource is what the signal handler, the freeze timeout and run() all call.
+func TestThawSourceAsksTheTrackerWhoThaws(t *testing.T) {
+	var thaw *ast.FuncLit
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == "thawSource" {
+			thaw, _ = a.Rhs[0].(*ast.FuncLit)
+		}
+		return true
+	})
+	if thaw == nil || len(thaw.Body.List) != 3 {
+		t.Fatalf("thawSource is not a closure of three statements in %s(): the claim, the freeze that never answered, the thaw", runFuncName)
+	}
+	claim, ok := thaw.Body.List[0].(*ast.AssignStmt)
+	if !ok || len(claim.Lhs) != 2 || exprText(claim.Lhs[0]) != "thawNow" || exprText(claim.Lhs[1]) != "unanswered" || exprText(claim.Rhs[0]) != "srcFreeze.claim(...)" {
+		t.Fatal("thawSource does not start with `thawNow, unanswered := srcFreeze.claim(...)`")
+	}
+	if arg := claim.Rhs[0].(*ast.CallExpr).Args; len(arg) != 1 || exprText(arg[0]) != "freezeAnswerWait(...)" {
+		t.Error("a freeze still out is not waited for as long as freezeAnswerWait says")
+	} else if w := arg[0].(*ast.CallExpr).Args; len(w) != 1 || exprText(w[0]) != "cfg.TestFault" {
+		t.Error("freezeAnswerWait is not asked with cfg.TestFault")
+	}
+	never, ok := thaw.Body.List[1].(*ast.IfStmt)
+	if !ok || exprText(never.Cond) != "unanswered" {
+		t.Fatal("thawSource has no `if unanswered { ... }`")
+	}
+	recorded := false
+	ast.Inspect(never.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && exprText(c.Fun) == "setThawState" && len(c.Args) == 1 && exprText(c.Args[0]) == "thawTimedOut" {
+			recorded = true
+		}
+		return true
+	})
+	if !recorded || !callsNamed(never.Body, "queueThaw") || callsNamed(never.Body, "thawGuest") {
+		t.Error("a freeze that never answered must be recorded as a thaw that did not answer (thawTimedOut) and have a thaw left queued for it (queueThaw), without the thaw that cannot work yet")
+	}
+	if _, ok := never.Body.List[len(never.Body.List)-1].(*ast.ReturnStmt); !ok {
+		t.Error("a freeze that never answered falls through to a thaw")
+	}
+	now, ok := thaw.Body.List[2].(*ast.IfStmt)
+	if !ok || exprText(now.Cond) != "thawNow" || len(callsIn(now.Body)) != 1 || callsIn(now.Body)[0] != "thawGuest" {
+		t.Error("thawSource does not end with `if thawNow { thawGuest(trigger) }`: the guest is thawed by somebody the tracker did not choose, or by nobody")
+	}
+}
+
+// queueThaw is what leaves a thaw in libvirt for a freeze that is still out.
+func TestTheQueuedThawIsAPlainThawLeftBehindAndItsOutcomeIsSaid(t *testing.T) {
+	var queue *ast.FuncLit
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == "queueThaw" {
+			queue, _ = a.Rhs[0].(*ast.FuncLit)
+		}
+		return true
+	})
+	if queue == nil {
+		t.Fatalf("%s() has no queueThaw closure", runFuncName)
+	}
+	var left *ast.CallExpr
+	var thawed *ast.FuncLit
+	ast.Inspect(queue.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if exprText(n.Fun) == "leaveThawQueued" {
+				left = n
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 && exprText(n.Lhs[0]) == "thawed" {
+				thawed, _ = n.Rhs[0].(*ast.FuncLit)
+			}
+		}
+		return true
+	})
+	if left == nil || len(left.Args) != 4 || thawed == nil {
+		t.Fatal("queueThaw must define thawed and call leaveThawQueued(queuedThawWait, <the thaw>, thawed, callOnSrcDom)")
+	}
+	for i, want := range map[int]string{0: "queuedThawWait", 2: "thawed", 3: "callOnSrcDom"} {
+		if got := exprText(left.Args[i]); got != want {
+			t.Errorf("leaveThawQueued's argument %d is %s, want %s", i, got, want)
+		}
+	}
+	// One plain thaw, not ThawFs: its retries and its alarm are for a guest
+	// that is frozen, and this one is not frozen yet.
+	if call, ok := left.Args[1].(*ast.FuncLit); !ok || len(callsIn(call.Body)) != 1 || callsIn(call.Body)[0] != "srcDom.FSThaw" {
+		t.Error("the thaw left queued is not a single srcDom.FSThaw(nil, 0)")
+	}
+	ok := false
+	ast.Inspect(thawed.Body, func(n ast.Node) bool {
+		if c, isCall := n.(*ast.CallExpr); isCall && exprText(c.Fun) == "setThawState" && len(c.Args) == 1 && exprText(c.Args[0]) == "thawOK" {
+			ok = true
+		}
+		return true
+	})
+	if !ok {
+		t.Error("a queued thaw that takes is not recorded as thawOK, so the run stays an error over a guest that is thawed")
+	}
+	// Left queued, or refused: both are said at ERROR, since either can end with a frozen guest.
+	said := 0
+	ast.Inspect(queue.Body, func(n ast.Node) bool {
+		if stmt, isIf := n.(*ast.IfStmt); isIf {
+			cond := exprText(stmt.Cond)
+			if (cond == "errors.Is(...)" || cond == "err != nil") && callsNamed(stmt.Body, "trace.Error") {
+				said++
+			}
+		}
+		return true
+	})
+	if said != 2 {
+		t.Errorf("queueThaw says %d of its two bad outcomes at ERROR: a thaw left queued, and a thaw libvirt refused", said)
+	}
+}
+
+// libvirt can have made the checkpoint and the job before its answer arrives,
+// and a refused start can leave the checkpoint. Both cleanups must already be
+// armed when the start is asked. And of everything run() defers there, the thaw
+// runs first and the verdict on it right after.
+func TestTheCleanupsAreArmedBeforeTheStartAndTheThawRunsFirst(t *testing.T) {
+	p := frozenWindow(t)
+	for _, flag := range []string{"checkpointAdvanced", "backupActive"} {
+		at := assignsTrue(runBody(t), flag)
+		if len(at) != 1 || at[0] > p.call.Pos() {
+			t.Errorf("%s must be set to true once, before freezeStartThaw: found %d, armed before it: %v", flag, len(at), len(at) == 1 && at[0] < p.call.Pos())
+		}
+	}
+	// The order they are deferred in, last deferred first to run.
+	var order []string
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		d, ok := n.(*ast.DeferStmt)
+		if !ok || d.Pos() < p.running.Pos() || d.Pos() > p.call.Pos() {
+			return true
+		}
+		for _, name := range []string{"cleanupOrphanedCheckpoint", "abortBackup", "withThawFailure", "thawSource"} {
+			if callsNamed(d, name) {
+				order = append(order, name)
+			}
+		}
+		return false
+	})
+	want := []string{"cleanupOrphanedCheckpoint", "abortBackup", "withThawFailure", "thawSource"}
+	if len(order) != len(want) {
+		t.Fatalf("deferred between the freeze being prepared and freezeStartThaw: %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Errorf("deferred in the order %v, want %v: the thaw is deferred last so that it runs first, before cleanups that take seconds, and the verdict on the thaw right before it so that it runs right after", order, want)
+			break
+		}
+	}
+}
+
+// A guest that was not thawed is the run's error, whatever else it achieved.
+func TestAGuestThatWasNotThawedIsTheRunsError(t *testing.T) {
+	found := false
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		d, ok := n.(*ast.DeferStmt)
+		if !ok {
+			return true
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
+			a, ok := n.(*ast.AssignStmt)
+			if !ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || exprText(a.Lhs[0]) != "runErr" {
+				return true
+			}
+			call, ok := a.Rhs[0].(*ast.CallExpr)
+			if ok && exprText(call.Fun) == "withThawFailure" && len(call.Args) == 2 && exprText(call.Args[0]) == "runErr" && exprText(call.Args[1]) == "thaw.state(...)" {
+				found = true
+			}
+			return true
+		})
+		return true
+	})
+	if !found {
+		t.Errorf("%s() does not defer `runErr = withThawFailure(runErr, thaw.state())`: a run could report success over a guest it left frozen", runFuncName)
+	}
+
+	// And main() does not count a run whose only failure is the thaw toward a
+	// rebuild of a replica that is good.
+	body := funcBodyNamed(reclaimWiringFile(t, runSourceFile), "main")
+	if body == nil {
+		t.Fatalf("no func main in %s", runSourceFile)
+	}
+	exempt := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		stmt, ok := n.(*ast.IfStmt)
+		if !ok || !callsNamed(stmt.Body, "libvirtsync.RecordTargetSyncFailure") {
+			return true
+		}
+		ast.Inspect(stmt.Cond, func(n ast.Node) bool {
+			not, ok := n.(*ast.UnaryExpr)
+			if !ok || not.Op != token.NOT {
+				return true
+			}
+			if is, ok := not.X.(*ast.CallExpr); ok && exprText(is.Fun) == "errors.Is" && len(is.Args) == 2 && exprText(is.Args[0]) == "err" && exprText(is.Args[1]) == "errThawFailed" {
+				exempt = true
+			}
+			return true
+		})
+		return true
+	})
+	if !exempt {
+		t.Error("main() counts a run that only failed to thaw its guest toward -reinit-after-failures: `!errors.Is(err, errThawFailed)` is not among the conditions of RecordTargetSyncFailure")
+	}
+}
+
+// -freeze-timeout is an option of main()'s, refused when nothing could be
+// frozen in the time it gives.
+func TestTheFreezeTimeoutIsAnOptionAndIsValidated(t *testing.T) {
+	file := reclaimWiringFile(t, runSourceFile)
+	declared, validated := false, false
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch exprText(call.Fun) {
+		case "fs.IntVar":
+			if len(call.Args) == 4 && exprText(call.Args[1]) == `"freeze-timeout"` && exprText(call.Args[2]) == "defaultFreezeTimeoutSec" {
+				if addr, ok := call.Args[0].(*ast.UnaryExpr); ok && exprText(addr.X) == "cfg.FreezeTimeoutSec" {
+					declared = true
+				}
+			}
+		case "validateFreezeTimeout":
+			if len(call.Args) == 1 && exprText(call.Args[0]) == "cfg.FreezeTimeoutSec" {
+				validated = true
+			}
+		}
+		return true
+	})
+	if !declared {
+		t.Error(`no fs.IntVar(&cfg.FreezeTimeoutSec, "freeze-timeout", defaultFreezeTimeoutSec, ...) in main.go`)
+	}
+	if !validated {
+		t.Error("cfg.FreezeTimeoutSec is never handed to validateFreezeTimeout")
+	}
+	body := funcBodyNamed(file, "main")
+	refuses := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		stmt, ok := n.(*ast.IfStmt)
+		if !ok {
+			return true
+		}
+		if init, ok := stmt.Init.(*ast.AssignStmt); ok && len(init.Rhs) == 1 && exprText(init.Rhs[0]) == "validateFreezeTimeout(...)" &&
+			exprText(stmt.Cond) == "err != nil" && callsNamed(stmt.Body, "os.Exit") {
+			refuses = true
+		}
+		return true
+	})
+	if !refuses {
+		t.Error("main() does not exit on a -freeze-timeout that validateFreezeTimeout refuses")
+	}
+}
+
+// What the start is handed decides which checkpoint is made, what the copy is
+// incremental from and which job is this run's. All of it is this run's own.
+func TestTheStartIsHandedThisRunsOwnMarkParentAndDisks(t *testing.T) {
+	var started *ast.CallExpr
+	var mark *ast.CompositeLit
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if exprText(n.Fun) == "libvirtsync.StartBackup" {
+				started = n
+			}
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 && exprText(n.Lhs[0]) == "mark" {
+				mark, _ = n.Rhs[0].(*ast.CompositeLit)
+			}
+		}
+		return true
+	})
+	if started == nil || mark == nil {
+		t.Fatalf("%s() must build mark from a libvirtsync.BackupMark literal and call libvirtsync.StartBackup", runFuncName)
+	}
+	want := []string{"srcDom", "mark", "parent", "cfg.SourceNBDBind", "cfg.SourceNBDPort", "qcowDisks"}
+	if len(started.Args) != len(want) {
+		t.Fatalf("libvirtsync.StartBackup takes %d arguments, want %d", len(started.Args), len(want))
+	}
+	for i, w := range want {
+		if got := exprText(started.Args[i]); got != w {
+			t.Errorf("libvirtsync.StartBackup's argument %d is %s, want %s", i, got, w)
+		}
+	}
+	fields := map[string]string{}
+	for _, e := range mark.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			fields[exprText(kv.Key)] = exprText(kv.Value)
+		}
+	}
+	if exprText(mark.Type) != "libvirtsync.BackupMark" || len(fields) != 2 || fields["Host"] != "markHost" || fields["Checkpoint"] != "checkpointName" {
+		t.Errorf("mark is %s%v, want libvirtsync.BackupMark{Host: markHost, Checkpoint: checkpointName}: the checkpoint it names is the one the start creates", exprText(mark.Type), fields)
+	}
+}
+
+// A refused start is looked into with the guest running again.
+func TestAFailedStartIsDiagnosedOnlyAfterTheThaw(t *testing.T) {
+	p := frozenWindow(t)
+	var failed *ast.IfStmt
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		if stmt, ok := n.(*ast.IfStmt); ok && failed == nil && stmt.Pos() > p.call.End() && exprText(stmt.Cond) == "startErr != nil" {
+			failed = stmt
+		}
+		return true
+	})
+	if failed == nil {
+		t.Fatalf("%s() has no `if startErr != nil` after freezeStartThaw", runFuncName)
+	}
+	last, ok := failed.Body.List[len(failed.Body.List)-1].(*ast.ReturnStmt)
+	if !ok || len(last.Results) != 1 || exprText(last.Results[0]) != "startErr" {
+		t.Error("a failed start does not end the run with its own error")
+	}
+	if !callsNamed(failed.Body, "libvirtsync.SourceSnapshotOverlays") {
+		t.Error("a failed start is no longer asked whether a snapshot explains it")
+	}
+}
+
+// checkpointAdvanced is armed before the start. A start that made no
+// checkpoint has to take it back, or the run records a checkpoint that does
+// not exist as the replica's.
+func TestAStartThatMadeNoCheckpointTakesTheFlagBack(t *testing.T) {
+	p := frozenWindow(t)
+	taken := false
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		stmt, ok := n.(*ast.IfStmt)
+		if !ok || stmt.Pos() < p.call.End() || exprText(stmt.Cond) != "!advanced" {
+			return true
+		}
+		ast.Inspect(stmt.Body, func(n ast.Node) bool {
+			a, ok := n.(*ast.AssignStmt)
+			if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == "checkpointAdvanced" && exprText(a.Rhs[0]) == "false" {
+				taken = true
+			}
+			return true
+		})
+		return true
+	})
+	if !taken {
+		t.Errorf("%s() has no `if !advanced { ... checkpointAdvanced = false ... }` after freezeStartThaw", runFuncName)
+	}
+}
+
+// What an incremental reads and whether the source counts as stopped are both
+// settled before the freeze, from what the run already knows.
+func TestWhatIsSettledBeforeTheFreeze(t *testing.T) {
+	p := frozenWindow(t)
+	settled := map[string]string{}
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if !ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || a.Pos() > p.running.Pos() {
+			return true
+		}
+		switch name := exprText(a.Lhs[0]); name {
+		case "sourceStoppedAtCheckpoint":
+			settled[name] = exprText(a.Rhs[0])
+		case "bitmapForRead":
+			settled[name] += exprText(a.Rhs[0]) + ";"
+		}
+		return true
+	})
+	if got, want := settled["sourceStoppedAtCheckpoint"], "freezeState == libvirt.DOMAIN_SHUTOFF"; got != want {
+		t.Errorf("sourceStoppedAtCheckpoint is %q, want %q: SHUTOFF and nothing else, read from the state asked for the freeze", got, want)
+	}
+	if got, want := settled["bitmapForRead"], "checkpointName;parent;"; got != want {
+		t.Errorf("bitmapForRead is assigned %q, want %q: a full copy reads the new checkpoint's bitmap, an incremental its parent's", got, want)
+	}
+}
+
+// The faults take effect where their names say: the slow freeze right before
+// the freeze is asked for, the two about the start once libvirt has accepted
+// it, and only then, since over a real refusal they would hide it.
+func TestTheFaultsAreInjectedWhereTheirNamesSay(t *testing.T) {
+	p := frozenWindow(t)
+
+	var slowFreeze, froze token.Pos
+	var freezeArgs []ast.Expr
+	ast.Inspect(p.freeze.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			switch exprText(c.Fun) {
+			case "injectFreezeFault":
+				slowFreeze, freezeArgs = c.Pos(), c.Args
+			case "srcDom.FSFreeze":
+				froze = c.Pos()
+			}
+		}
+		return true
+	})
+	if slowFreeze == token.NoPos || slowFreeze > froze || len(freezeArgs) != 2 || exprText(freezeArgs[0]) != "cfg.TestFault" || exprText(freezeArgs[1]) != "freezeTimeout" {
+		t.Error("freeze does not call injectFreezeFault(cfg.TestFault, freezeTimeout) before srcDom.FSFreeze")
+	}
+
+	var started token.Pos
+	var injected *ast.IfStmt
+	ast.Inspect(p.start.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			if exprText(n.Fun) == "libvirtsync.StartBackup" {
+				started = n.Pos()
+			}
+		case *ast.IfStmt:
+			if callsNamed(n.Body, "injectStartFault") {
+				injected = n
+			}
+		}
+		return true
+	})
+	if injected == nil || injected.Pos() < started || exprText(injected.Cond) != "err == nil" || injected.Else != nil {
+		t.Fatal("start must call injectStartFault under `if err == nil`, after libvirtsync.StartBackup")
+	}
+	var call *ast.CallExpr
+	ast.Inspect(injected.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && exprText(c.Fun) == "injectStartFault" {
+			call = c
+		}
+		return true
+	})
+	want := []string{"cfg.TestFault", "srcFreeze.holds(...)", "freezeTimeout"}
+	if len(call.Args) != len(want) {
+		t.Fatalf("injectStartFault takes %d arguments, want %d", len(call.Args), len(want))
+	}
+	for i, w := range want {
+		if got := exprText(call.Args[i]); got != w {
+			t.Errorf("injectStartFault's argument %d is %s, want %s", i, got, w)
+		}
+	}
+}
+
+// -test=stall-after-backup-start holds the run still with the backup job
+// running and the guest thawed, so it comes after freezeStartThaw has returned.
+func TestTheStallComesAfterTheStartAndItsThaw(t *testing.T) {
+	p := frozenWindow(t)
+	var stall *ast.IfStmt
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		if stmt, ok := n.(*ast.IfStmt); ok && exprText(stmt.Cond) == "cfg.TestFault == libvirtsync.TestFaultStallAfterBackupStart" {
+			stall = stmt
+		}
+		return true
+	})
+	if stall == nil {
+		t.Fatalf("%s() has no `if cfg.TestFault == libvirtsync.TestFaultStallAfterBackupStart`", runFuncName)
+	}
+	if stall.Pos() < p.call.End() {
+		t.Error("the stall comes before freezeStartThaw has returned, so the guest is still frozen while the run stands still")
+	}
+	waits := false
+	ast.Inspect(stall.Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && exprText(c.Fun) == "time.After" && len(c.Args) == 1 && exprText(c.Args[0]) == "testStallAfterBackupStart" {
+			waits = true
+		}
+		return true
+	})
+	if !waits {
+		t.Error("the stall does not wait for testStallAfterBackupStart")
+	}
+}

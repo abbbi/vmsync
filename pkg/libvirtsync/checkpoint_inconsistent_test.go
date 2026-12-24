@@ -46,11 +46,11 @@ func TestIsCheckpointInconsistent(t *testing.T) {
 			true,
 		},
 		{
-			// StartPullBackupTCP wraps with %w before anything sees the
+			// beginPullBackup wraps with %w before anything sees the
 			// error, so this is the shape the production caller actually
 			// classifies. A type assertion instead of errors.As would
 			// report false here and the guard would never fire.
-			"wrapped once, as StartPullBackupTCP wraps it",
+			"wrapped once, as beginPullBackup wraps it",
 			fmt.Errorf("start pull backup (tcp 127.0.0.1:10809): %w (xml=<domainbackup/>)",
 				libvirt.Error{Code: libvirt.ERR_CHECKPOINT_INCONSISTENT, Message: realMessage}),
 			true,

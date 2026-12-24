@@ -498,6 +498,9 @@ type syncConfig struct {
 	// drill is a promotion too.
 	FenceSource        string
 	ShutdownTimeoutSec int
+	// FreezeTimeoutSec is the longest the source guest may stay frozen,
+	// counted from the moment its freeze is asked for. See freezeStartThaw.
+	FreezeTimeoutSec int
 }
 
 // flagGroups is the order and grouping -help prints, replacing the flat
@@ -533,7 +536,7 @@ var flagGroups = []struct {
 	}},
 	{"SYNC", "what a sync run does", []string{
 		"start", "reinit", "force-clean", "reinit-after-failures",
-		"ignore-external-snapshot", "timestamp-tolerance-sec",
+		"ignore-external-snapshot", "timestamp-tolerance-sec", "freeze-timeout",
 	}},
 	{"STORAGE", "which of the replica's disks exist, where they live and who owns them", []string{
 		"target-disk-path", "replaced-disk-action", "target-disk-owner",
@@ -1126,6 +1129,10 @@ func main() {
 		trace.Error("invalid -test", "error", err)
 		os.Exit(2)
 	}
+	if err := validateFreezeTimeout(cfg.FreezeTimeoutSec); err != nil {
+		trace.Error("invalid -freeze-timeout", "error", err)
+		os.Exit(2)
+	}
 	if cfg.TestFault != "" {
 		libvirtsync.TestFault = cfg.TestFault
 		// The stall fault does not fail the run, it never ends it at all, so
@@ -1520,7 +1527,8 @@ func main() {
 			!errors.Is(err, libvirtsync.ErrVerifyStateRefusesSync) &&
 			!errors.Is(err, libvirtsync.ErrServedLive) &&
 			!errors.Is(err, libvirtsync.ErrTargetCannotBeRedefined) &&
-			!errors.Is(err, nbdsync.ErrExportUnreachable) {
+			!errors.Is(err, nbdsync.ErrExportUnreachable) &&
+			!errors.Is(err, errThawFailed) {
 			if count, rerr := libvirtsync.RecordTargetSyncFailure(cfg.TargetURI, cfg.TargetDomain); rerr != nil {
 				trace.Warning("failed to record sync failure in target metadata", "error", rerr)
 			} else if count == 0 {
@@ -1622,8 +1630,8 @@ type thawTracker struct {
 // not the guest's state, and the abandoned call is the only thing that can
 // actually speak to the latter.
 //
-// thawOK and thawRefused cannot contend with each other: thawOnce admits a
-// single attempt, and that attempt returns once.
+// thawOK and thawRefused cannot contend with each other: sourceFreeze lets
+// one caller thaw, and that attempt returns once.
 // It returns whether this call RESOLVED a timeout -- that is, whether the
 // abandoned goroutine has just come back with an answer run() had already
 // given up on. Reported here rather than left to the caller to infer from a
@@ -2685,8 +2693,8 @@ func applyTargetDiskOwner(ctx context.Context, client util.CommandRunner, cfg sy
 // checkpointLibvirtError unwraps err down to the libvirt.Error underneath it,
 // if there is one.
 //
-// errors.As rather than a type assertion: CreateCheckpoint wraps with %w, and
-// re-wraps again on its self-heal retries, so the libvirt.Error is never the
+// errors.As rather than a type assertion: libvirtsync.StartBackup wraps with
+// %w, and re-wraps again when it retries, so the libvirt.Error is never the
 // outermost value. A type assertion on the wrapper reports "not a libvirt
 // error" for every one of them.
 //
@@ -2825,17 +2833,19 @@ func run(cfg syncConfig) (runErr error) {
 	// be the bug: run()'s own goroutine keeps executing independently of
 	// any signal, so its own deferred cleanup is not guaranteed to be
 	// skipped just because the signal handler is heading for os.Exit --
-	// the two can genuinely run concurrently, and a signal landing between
-	// CreateCheckpoint succeeding and checkpointAdvanced being set could
-	// make an unguarded reader observe a stale "not advanced", skip
+	// the two can genuinely run concurrently, and a signal landing while
+	// checkpointAdvanced is being set, right before the checkpoint is made,
+	// could make an unguarded reader observe a stale "not advanced", skip
 	// deleting a checkpoint that genuinely exists, and leave it orphaned
 	// for the next run to trip over.
 	var checkpointMu sync.Mutex
 	var checkpointCleanupOnce sync.Once
 	var checkpointName string
 	var parent string
-	// checkpointAdvanced is true once CreateCheckpoint below has actually
-	// created checkpointName in libvirt. It stays false for the rest of run()
+	// checkpointAdvanced is true from the moment libvirtsync.StartBackup is
+	// asked to create checkpointName in libvirt: set BEFORE the call, since
+	// the checkpoint can exist before the call answers, and even when it
+	// answers with a refusal. It goes back to false for the rest of run()
 	// when checkpoint creation was skipped because an external snapshot
 	// blocked it (see IsCheckpointBlockedBySnapshot) -- in that case the sync
 	// still proceeds incrementally against the existing parent checkpoint,
@@ -2873,19 +2883,12 @@ func run(cfg syncConfig) (runErr error) {
 	// the handler react to the actual transition instead of a stale
 	// snapshot of it.
 	copyCommitted := make(chan struct{})
-	// freezeMu guards freezed against the signal handler's own goroutine
-	// (thawSource, defined further down), exactly like checkpointMu guards
-	// checkpointName/checkpointAdvanced above and for the same reason: a
-	// signal landing between FSFreeze succeeding (freezed set true) and
-	// FSThaw actually running a few statements later must be able to see
-	// that the guest is frozen right now, not a stale pre-freeze snapshot
-	// -- otherwise the interrupt-cleanup path skips thawing entirely and
-	// the production guest's filesystem stays frozen indefinitely, with no
-	// recovery short of an operator noticing and running virsh
-	// domfsthaw/fsfreeze-thaw by hand.
-	var freezeMu sync.Mutex
-	var freezed bool = false
-	var thawOnce sync.Once
+	// srcFreeze follows this run's freeze of the source guest. Three parties
+	// can have to thaw it -- run() itself, the freeze timeout, and the signal
+	// handler's goroutine (thawSource, defined further down) -- and a signal can
+	// arrive before the freeze is asked for, or while it is still out. See
+	// sourceFreeze for what each of those needs.
+	var srcFreeze sourceFreeze
 	// fsFreezeFailed needs a mutex because the metrics closure reads it from
 	// the SIGNAL HANDLER's goroutine while this one is still running the
 	// sync.
@@ -3977,71 +3980,93 @@ func run(cfg syncConfig) (runErr error) {
 			})
 		})
 	}
-	// thawSource is the interrupt-cleanup counterpart to the filesystem
-	// freeze taken further down, immediately before checkpoint creation.
-	// Without this, a signal landing in that window -- freeze succeeded,
-	// checkpoint creation still in flight -- had no cleanup step that even
-	// knew the guest was frozen, let alone one that thawed it: none of
-	// abortBackup/cleanupTargetNBD/cleanupSourceBridge/
-	// resumeSource touch the filesystem-freeze state at all. The result was
-	// a production guest left frozen indefinitely (until an operator
-	// happens to notice and runs virsh fsfreeze-thaw by hand), for
-	// something the guest agent itself has no timeout to recover from on
-	// its own. thawOnce guards actual execution; freezeMu guards the
-	// cross-goroutine read of freezed itself (see its own declaration).
-	// Clearing freezed under the same lock right away means whichever of
-	// the two triggers -- run()'s own normal-path calls further down, or
-	// this closure firing from the signal handler -- gets there first is
-	// also the only one that logs/acts, avoiding a confusing redundant
-	// thaw attempt if both happen to race.
-	thawSource := func(trigger string) {
-		thawOnce.Do(func() {
-			freezeMu.Lock()
-			wasFrozen := freezed
-			freezed = false
-			freezeMu.Unlock()
-			if !wasFrozen {
-				return
-			}
-			trace.Info("thawing source filesystem", "trigger", trigger)
-			if err := callOnSrcDom("thaw source filesystem", thawCallTimeout, func() error {
-				// Runs on the goroutine callWithTimeout started, which
-				// OUTLIVES the timeout. So this may report back long after
-				// the call was given up on -- and when it does, it is the
-				// authoritative answer and supersedes the timeout.
-				if libvirtsync.ThawFs(srcDom, true) {
-					if setThawState(thawRefused) {
-						// The timeout above resolved, and badly. Said out
-						// loud so the journal does not leave an operator to
-						// guess which of the two lines is current.
-						trace.Error("the thaw that timed out has now reported back, and it FAILED: this guest's filesystems ARE frozen and it blocks on every write until somebody runs virsh domfsthaw against it",
-							"trigger", trigger)
-					}
-					return nil
-				}
-				if setThawState(thawOK) {
-					// The retraction. Without this the journal carries an
-					// ERROR saying the guest may be frozen and, a few lines
-					// later, an INFO saying it thawed, with nothing to tell
-					// an operator which one won.
-					trace.Warning("the thaw that timed out has now completed: the guest is NOT frozen, and the timeout reported above can be disregarded",
-						"trigger", trigger, "timeout", thawCallTimeout)
+	// thawGuest thaws the source guest. It is called by whoever sourceFreeze
+	// told to, and records what came of it (thawTracker): a guest left frozen is
+	// the one outcome of a run that somebody has to act on at once.
+	thawGuest := func(trigger string) {
+		trace.Info("thawing source filesystem", "trigger", trigger)
+		if err := callOnSrcDom("thaw source filesystem", thawCallTimeout, func() error {
+			// Runs on the goroutine callWithTimeout started, which
+			// OUTLIVES the timeout. So this may report back long after
+			// the call was given up on -- and when it does, it is the
+			// authoritative answer and supersedes the timeout.
+			if libvirtsync.ThawFs(srcDom, true) {
+				if setThawState(thawRefused) {
+					// The timeout above resolved, and badly. Said out
+					// loud so the journal does not leave an operator to
+					// guess which of the two lines is current.
+					trace.Error("the thaw that timed out has now reported back, and it FAILED: this guest's filesystems ARE frozen and it blocks on every write until somebody runs virsh domfsthaw against it",
+						"trigger", trigger)
 				}
 				return nil
-			}); err != nil {
-				// A timeout is NOT a failure. The call did not come back in
-				// time, which is a different fact from the guest agent
-				// refusing: the thaw may well land a moment later, and this
-				// state is superseded if it does.
-				//
-				// It is still reported, because an unresolved timeout has to
-				// reach a person -- but as an unknown to check, not as the
-				// certainty that a refusal is.
-				setThawState(thawTimedOut)
-				trace.Error("thaw source filesystem did not complete in time; the guest MAY still have its filesystems frozen -- if a later line reports the thaw completing, this was a slow guest agent and can be disregarded, otherwise run virsh domfsthaw against it",
-					"trigger", trigger, "timeout", thawCallTimeout, "error", err)
 			}
-		})
+			if setThawState(thawOK) {
+				// The retraction. Without this the journal carries an
+				// ERROR saying the guest may be frozen and, a few lines
+				// later, an INFO saying it thawed, with nothing to tell
+				// an operator which one won.
+				trace.Warning("the thaw that timed out has now completed: the guest is NOT frozen, and the timeout reported above can be disregarded",
+					"trigger", trigger, "timeout", thawCallTimeout)
+			}
+			return nil
+		}); err != nil {
+			// A timeout is NOT a failure. The call did not come back in
+			// time, which is a different fact from the guest agent
+			// refusing: the thaw may well land a moment later, and this
+			// state is superseded if it does.
+			//
+			// It is still reported, because an unresolved timeout has to
+			// reach a person -- but as an unknown to check, not as the
+			// certainty that a refusal is.
+			setThawState(thawTimedOut)
+			trace.Error("thaw source filesystem did not complete in time; the guest MAY still have its filesystems frozen -- if a later line reports the thaw completing, this was a slow guest agent and can be disregarded, otherwise run virsh domfsthaw against it",
+				"trigger", trigger, "timeout", thawCallTimeout, "error", err)
+		}
+	}
+
+	// queueThaw leaves a thaw waiting in libvirt for a freeze that has not
+	// answered, because this process will not be there when it does. See
+	// leaveThawQueued for what that covers, which is not everything: the run
+	// stays recorded as one whose thaw did not answer unless that thaw is seen
+	// to take.
+	queueThaw := func(trigger string) {
+		thawed := func() {
+			setThawState(thawOK)
+			trace.Info("the thaw queued behind the guest's freeze has run, so the guest is not frozen", "trigger", trigger)
+		}
+		err := leaveThawQueued(queuedThawWait, func() error { return srcDom.FSThaw(nil, 0) }, thawed, callOnSrcDom)
+		if errors.Is(err, ErrCallTimedOut) {
+			trace.Error("the guest's freeze was asked for and has not answered, so the guest cannot be thawed yet. A thaw was left queued in libvirt, which runs it when the freeze lands, also after this process has gone, provided that is within thirty seconds. A freeze slower than that leaves the guest FROZEN until somebody runs virsh domfsthaw against it",
+				"trigger", trigger)
+		} else if err != nil {
+			trace.Error("the guest's freeze was asked for and has not answered, and libvirt refused the thaw that was to wait behind it. If that freeze lands, the guest stays FROZEN until somebody runs virsh domfsthaw against it",
+				"trigger", trigger, "error", err)
+		}
+	}
+
+	// thawSource is how the guest gets thawed, from wherever that is decided:
+	// run() once the backup job has started or failed, the freeze timeout, a
+	// return on the way (deferred), and the signal handler. It can be called
+	// any number of times and from any goroutine: sourceFreeze lets exactly one
+	// caller thaw, and none when the guest is not frozen.
+	//
+	// A signal can land while the freeze is still being asked for. That guest
+	// cannot be thawed yet and will be frozen in a moment, so the call waits
+	// for the freeze to answer rather than leave a frozen guest behind a
+	// process that is exiting. When the answer has still not come it leaves a
+	// thaw queued in libvirt (queueThaw), and the freeze's own caller thaws
+	// the guest as well, if the freeze takes while this process is still
+	// there (see freeze in run()).
+	thawSource := func(trigger string) {
+		thawNow, unanswered := srcFreeze.claim(freezeAnswerWait(cfg.TestFault))
+		if unanswered {
+			setThawState(thawTimedOut)
+			queueThaw(trigger)
+			return
+		}
+		if thawNow {
+			thawGuest(trigger)
+		}
 	}
 
 	// cleanupOrphanedCheckpoint deletes checkpointName if, and only if, it
@@ -4075,8 +4100,8 @@ func run(cfg syncConfig) (runErr error) {
 		checkpointCleanupOnce.Do(func() {
 			// Snapshot all three under checkpointMu, once, rather than
 			// reading each separately -- a signal (or run()'s own defer)
-			// landing between CreateCheckpoint succeeding and
-			// checkpointAdvanced being set must see either the
+			// landing while the start of the backup is arming
+			// checkpointAdvanced must see either the
 			// fully-pre-checkpoint state or the fully-post-checkpoint
 			// state, never a stale mix of the two.
 			checkpointMu.Lock()
@@ -5046,7 +5071,7 @@ func run(cfg syncConfig) (runErr error) {
 		// The probe's validity is a function of how long it is trusted. On the
 		// target it was trusted for the whole run -- the verify exports bind
 		// after the copy finishes -- so it was stale by the time it mattered.
-		// Here StartPullBackupTCP runs seconds later, so the probe is
+		// Here the backup job starts seconds later, so the probe is
 		// accurate, and the volumes are different too: the source takes one
 		// port per RUN (the export) rather than four per disk, so four
 		// concurrent syncs use four of a hundred.
@@ -6013,8 +6038,8 @@ func run(cfg syncConfig) (runErr error) {
 
 	// Undo a previous run that advanced the source's chain but never got the
 	// target to accept it. Must come BEFORE the consistency check below,
-	// which is what would otherwise refuse -- and before CreateCheckpoint,
-	// since deleting the tip changes what the next checkpoint is called.
+	// which is what would otherwise refuse -- and before this run's own
+	// checkpoint, since deleting the tip changes what the next one is called.
 	if orphan, planErr := planCheckpointRecovery(metadataEntryPendingCheckpoint, metadataEntryCheckpoint, existing); planErr != nil {
 		return planErr
 	} else if orphan != "" {
@@ -6150,79 +6175,15 @@ func run(cfg syncConfig) (runErr error) {
 		}
 	}
 
-	// A fresh state check, not the srcState captured before this point --
-	// srcState comes from DomainActive (true for RUNNING and PAUSED alike),
-	// so it goes stale the moment -verify suspends a running domain above.
-	// FSFreeze needs the guest agent to actually service the request, which
-	// requires the vCPUs to be scheduled -- attempting it against a paused
-	// domain (whether paused by -verify just now, or already paused before
-	// this run started) always fails, and isn't a real degradation anyway:
-	// a paused domain's disk is already static, at least as consistent as
-	// a successful freeze would have made it.
-	freezeState, _, err := srcDom.GetState()
-	if err != nil {
-		return fmt.Errorf("check source domain state before filesystem freeze: %w", err)
-	}
-	if freezeState == libvirt.DOMAIN_RUNNING {
-		if err := srcDom.FSFreeze(nil, 0); err != nil {
-			// Warning rather than Error, and deliberately not retried: unlike
-			// a failed thaw, this degrades the COPY, not the running guest.
-			// The run goes on and produces a usable crash-consistent
-			// checkpoint. Retrying would delay the checkpoint on every run of
-			// every guest with no agent -- a permanent condition, not a
-			// transient one -- to buy nothing.
-			//
-			// Say what it costs, though. "Filesystem freeze failed" alone
-			// reads as a step that did not happen; what it means is that
-			// everything this checkpoint captures is at the mercy of whatever
-			// the guest had not flushed.
-			trace.Warning("Filesystem freeze failed: this checkpoint is CRASH-CONSISTENT only, not application-consistent -- a database restored from it recovers as if the host had lost power", "error", err)
-			setFreezeFailed()
-		} else {
-			freezeMu.Lock()
-			freezed = true
-			freezeMu.Unlock()
-			// Registered right here, not up where thawSource itself is
-			// declared -- same reasoning as abortBackup's own defer being
-			// registered at the point the backup job actually starts: the
-			// hazard (a frozen guest filesystem) exists starting exactly
-			// now, and thawSource's own thawOnce/freezeMu-guarded check
-			// already makes this safe to also call explicitly below and
-			// from the signal handler without double-thawing.
-			defer thawSource("cleanup")
-			trace.Info("Successfully freezed file systems using guest agent")
-		}
-	} else {
-		trace.Info("VM is not in running state, skipping filesystem freeze")
-	}
-
-	// Captured before the call, not after: this is the instant the replica's
-	// contents will correspond to, because everything the guest writes from
-	// the moment the checkpoint exists belongs to the NEXT one. Recorded on
-	// the target further down so a later failover can state its data-loss
-	// window honestly instead of measuring from the end of the copy.
-	checkpointAt := time.Now()
-	// Whether the SOURCE was already stopped at this instant, recorded on the
-	// target further down. A stopped source cannot write after the checkpoint,
-	// which makes the replica provably complete -- the only honest basis for a
-	// promotion to report zero data loss, as opposed to trusting that whoever
-	// typed -promote-mode=planned really did run a final sync.
-	//
-	// SHUTOFF specifically, not DomainActive's "not shut off": a PAUSED source
-	// is not writing right now but can be resumed the moment this run ends, so
-	// treating it as stopped would license a zero that a resume immediately
-	// falsifies.
-	sourceStoppedAtCheckpoint := false
-	if state, _, stateErr := srcDom.GetState(); stateErr == nil {
-		sourceStoppedAtCheckpoint = state == libvirt.DOMAIN_SHUTOFF
-	} else {
-		trace.Warning("could not read the source domain's state at checkpoint time; this replica will not claim a verified zero data-loss window", "vm", cfg.SourceDomain, "error", stateErr)
-	}
 	// Record the intent BEFORE advancing the source's chain, so the target
 	// carries a note of what it is about to be asked to accept. See
 	// MetadataFieldPendingCheckpoint for why the order is the mechanism: if
 	// this write fails the run stops here, with the source's chain untouched
 	// and nothing to reconcile.
+	//
+	// BEFORE THE FREEZE as well. These are calls to the target, over a link
+	// the source host does not control, and the guest must not sit frozen
+	// while they wait on it.
 	//
 	// Only for an incremental against an existing target, and on a -reinit the
 	// target domain may not exist yet so there is nowhere to write. Same
@@ -6243,60 +6204,143 @@ func run(cfg syncConfig) (runErr error) {
 	if parent != "" {
 		targetExists, existsErr := libvirtsync.DomainExists(tgtMgr.Conn, cfg.TargetDomain)
 		if existsErr != nil {
-			thawSource("checking the target domain before recording the pending checkpoint failed")
 			return fmt.Errorf("check whether target domain %s exists before advancing the source's chain: %w", cfg.TargetDomain, existsErr)
 		}
 		if targetExists {
 			if err := libvirtsync.SetDomainMetadataFields(tgtMgr, cfg.TargetDomain, map[string]string{
 				libvirtsync.MetadataFieldPendingCheckpoint: checkpointName,
 			}); err != nil {
-				thawSource("recording the pending checkpoint failed")
 				return fmt.Errorf("record pending checkpoint %s on target %s before advancing the source's chain: %w -- refusing to advance, so the pair stays consistent", checkpointName, cfg.TargetDomain, err)
 			}
 		}
 	}
 
-	if err := libvirtsync.CreateCheckpoint(srcDom, checkpointName, parent, qcowDisks); err != nil {
-		// A full sync (parent == "") has no earlier checkpoint to fall back
-		// on -- without a checkpoint at all there's no bitmap to establish a
-		// baseline for future incremental syncs, so that case still fails
-		// outright, same as any other CreateCheckpoint error.
-		if parent == "" || !libvirtsync.IsCheckpointBlockedBySnapshot(err) {
-			// Say what libvirt actually reported before giving up, because the
-			// discriminator above cannot be trusted on every host.
-			// IsCheckpointBlockedBySnapshot matches libvirt's ENGLISH prose,
-			// and libvirtd formats its errors server-side in the DAEMON's
-			// locale -- so on a non-English host it returns false for a
-			// genuinely snapshot-blocked checkpoint and this run fails where
-			// the same source would sync incrementally elsewhere. Its own doc
-			// comment records that window; this is what makes it diagnosable.
-			//
-			// The virError code and domain are numeric, and the external
-			// snapshot count comes from the disks' own chains rather than from
-			// a message, so both survive translation. Together they are enough
-			// to replace the prose test with a structured one -- which cannot
-			// be written until one failure on such a host says which code
-			// libvirt uses here. Logged on a path that is already failing, so
-			// it costs a line in a run that was going to end anyway.
-			if parent != "" {
-				overlays, snapErr := libvirtsync.SourceSnapshotOverlays(srcDom)
-				if lvErr, ok := checkpointLibvirtError(err); ok {
-					trace.Warning("checkpoint creation failed and was not recognised as snapshot-blocked; if this source carries an external snapshot, the recogniser's English-only text match is why -- report these numbers so it can key on them instead",
-						"vm", cfg.SourceDomain, "virterror_code", int(lvErr.Code), "virterror_domain", int(lvErr.Domain),
-						"external_snapshots", len(overlays), "snapshot_count_error", snapErr, "message", lvErr.Message)
-				}
-			}
-			thawSource("checkpoint creation failed")
+	// Asked once more, as the last thing before the freeze. A backup job that
+	// another tool started since the first check makes libvirt hold this run's
+	// own start for thirty seconds before refusing it, and from the freeze on
+	// such a wait is spent with the guest frozen. What is left is a job that
+	// starts between this line and the start, a few milliseconds, and
+	// -freeze-timeout bounds what that can cost the guest.
+	//
+	// An incremental only. A full copy has already marked the replica
+	// incomplete, and was asked again right before it did: standing down now
+	// would leave that mark with no failure to account for it. Its start is
+	// bounded by -freeze-timeout all the same, and a start given up on is a
+	// failure like any other.
+	if parent != "" {
+		if err := libvirtsync.EnsureSourceIdle(srcDom, cfg.SourceDomain, markHost, qcowDisks); err != nil {
 			return err
 		}
-		trace.Warning("checkpoint creation blocked by an existing external snapshot on the source domain; syncing incrementally against the existing checkpoint without advancing the checkpoint chain", "attempted_checkpoint", checkpointName, "parent", parent, "error", err)
-	} else {
-		checkpointMu.Lock()
-		checkpointAdvanced = true
-		checkpointMu.Unlock()
 	}
-	thawSource("checkpoint creation complete")
 
+	incrementalMode := parent != ""
+	bitmapForRead := checkpointName
+	if incrementalMode {
+		// Read blocks changed since previous checkpoint.
+		bitmapForRead = parent
+		trace.Info("starting incremental pull backup", "parent_checkpoint", parent, "new_checkpoint", checkpointName)
+	} else {
+		trace.Info("starting full pull backup (no incremental bitmap)")
+	}
+
+	// A fresh state check, not the srcState captured before this point --
+	// srcState comes from DomainActive (true for RUNNING and PAUSED alike),
+	// so it goes stale the moment -verify suspends a running domain above.
+	freezeState, _, err := srcDom.GetState()
+	if err != nil {
+		return fmt.Errorf("check source domain state before filesystem freeze: %w", err)
+	}
+	// Whether the SOURCE was already stopped at this instant, recorded on the
+	// target further down. A stopped source cannot write after the checkpoint,
+	// which makes the replica provably complete -- the only honest basis for a
+	// promotion to report zero data loss, as opposed to trusting that whoever
+	// typed -promote-mode=planned really did run a final sync.
+	//
+	// SHUTOFF specifically, not DomainActive's "not shut off": a PAUSED source
+	// is not writing right now but can be resumed the moment this run ends, so
+	// treating it as stopped would license a zero that a resume immediately
+	// falsifies.
+	//
+	// Read from the state just asked for the freeze, and not asked again once
+	// the guest is frozen: a frozen guest is not kept waiting for an answer
+	// the run already has.
+	sourceStoppedAtCheckpoint := freezeState == libvirt.DOMAIN_SHUTOFF
+
+	// -freeze-timeout: how long the guest may stay frozen, counted from the
+	// moment the freeze is asked for. See freezeStartThaw.
+	freezeTimeout := time.Duration(cfg.FreezeTimeoutSec) * time.Second
+
+	// freeze asks the guest agent to freeze the guest's filesystems, and stays
+	// nil for a guest that is not running. FSFreeze needs the agent to service
+	// the request, which requires the vCPUs to be scheduled -- attempting it
+	// against a paused domain (whether paused by -verify just now, or already
+	// paused before this run started) always fails, and isn't a real
+	// degradation anyway: a paused domain's disk is already static, at least
+	// as consistent as a successful freeze would have made it.
+	//
+	// It runs on a goroutine freezeStartThaw can give up on, and tells
+	// srcFreeze of every step, which is what lets the freeze timeout and the
+	// signal handler thaw a guest whose freeze is still being asked for.
+	var freeze func() error
+	if freezeState == libvirt.DOMAIN_RUNNING {
+		freeze = func() error {
+			// A thaw has been asked for already: a signal is stopping this
+			// run. A guest frozen now would be frozen for nobody.
+			if !srcFreeze.begin() {
+				return errors.New("this run is being stopped, so the guest is not frozen and nothing is copied")
+			}
+			injectFreezeFault(cfg.TestFault, freezeTimeout)
+			err := srcDom.FSFreeze(nil, 0)
+			injectLateFreezeAnswer(cfg.TestFault, err == nil, lateFreezeAnswerAfter(freezeTimeout))
+			if srcFreeze.took(err == nil) {
+				// Whoever wanted this guest thawed stopped waiting before the
+				// freeze answered, so nobody else is going to thaw it.
+				thawGuest("the freeze took after the run had stopped waiting for it")
+			}
+			if err != nil {
+				// Warning rather than Error, and deliberately not retried:
+				// unlike a failed thaw, this degrades the COPY, not the
+				// running guest. The run goes on and produces a usable
+				// crash-consistent checkpoint. Retrying would delay the
+				// checkpoint on every run of every guest with no agent -- a
+				// permanent condition, not a transient one -- to buy nothing.
+				//
+				// Say what it costs, though. "Filesystem freeze failed" alone
+				// reads as a step that did not happen; what it means is that
+				// everything this checkpoint captures is at the mercy of
+				// whatever the guest had not flushed.
+				trace.Warning("Filesystem freeze failed: this checkpoint is CRASH-CONSISTENT only, not application-consistent -- a database restored from it recovers as if the host had lost power", "error", err)
+				setFreezeFailed()
+				return nil
+			}
+			trace.Info("Successfully freezed file systems using guest agent")
+			if !srcFreeze.holds() {
+				return errors.New("the guest was thawed again before its backup job could start, so this run stops here and nothing is copied")
+			}
+			return nil
+		}
+	} else {
+		trace.Info("VM is not in running state, skipping filesystem freeze")
+	}
+
+	// Both cleanups are armed BEFORE the freeze and the start, not after the
+	// start returns: libvirt can already have created the checkpoint and the
+	// backup job (and opened its NBD TCP export) on the server side before the
+	// client-side call returns to us, especially over a remote connection where
+	// the response can be delayed or lost in transit after the server already
+	// acted on the request -- and a start that is refused can still have left
+	// the checkpoint behind (see libvirtsync.StartBackup). A signal landing
+	// while still blocked inside the call, or a start given up on at the
+	// freeze timeout, would otherwise skip cleanup entirely, orphaning a
+	// checkpoint the next run would trust and a running backup job with its
+	// exposed NBD export -- blocking any future backup/checkpoint attempt
+	// against this domain until an operator intervenes by hand.
+	//
+	// Arming early is safe for both. cleanupOrphanedCheckpoint deletes the
+	// checkpoint only if it exists, and StopBackup only touches a job
+	// carrying this run's own mark, so neither can remove anything that is
+	// not this run's.
+	//
 	// runErr is checked here, at the call site, rather than inside
 	// cleanupOrphanedCheckpoint itself: runErr is only meaningful once
 	// run() has actually returned (it's this function's own named return
@@ -6307,54 +6351,106 @@ func run(cfg syncConfig) (runErr error) {
 	// cleanupOrphanedCheckpoint's own doc comment for why this is now a
 	// single shared closure instead of two independently-racing copies of
 	// the same logic.
+	checkpointMu.Lock()
+	mark := libvirtsync.BackupMark{Host: markHost, Checkpoint: checkpointName}
+	checkpointAdvanced = true
+	checkpointMu.Unlock()
 	defer func() {
 		if runErr != nil {
 			cleanupOrphanedCheckpoint("sync failed")
 		}
 	}()
-
-	incrementalMode := parent != ""
-	incrementalCheckpoint := ""
-	exportBitmap := ""
-	bitmapForRead := checkpointName
-	if incrementalMode {
-		// Read blocks changed since previous checkpoint.
-		incrementalCheckpoint = parent
-		exportBitmap = parent
-		bitmapForRead = parent
-		if checkpointAdvanced {
-			trace.Info("starting incremental pull backup", "parent_checkpoint", parent, "new_checkpoint", checkpointName)
-		} else {
-			trace.Info("starting incremental pull backup", "parent_checkpoint", parent, "new_checkpoint", "none (checkpoint chain not advancing this run)")
-		}
-	} else {
-		trace.Info("starting full pull backup (no incremental bitmap)")
-	}
-
-	// backupActive is set -- and the cleanup defer armed -- BEFORE calling
-	// StartPullBackupTCP, not after it returns: libvirt's RPC can already
-	// have created the backup job (and opened its NBD TCP export) on the
-	// server side before the client-side call itself returns to us,
-	// especially over a remote connection where the response can be
-	// delayed or lost in transit after the server already acted on the
-	// request. A signal landing while still blocked inside this call would
-	// otherwise see backupActive still false and skip cleanup entirely,
-	// orphaning a running backup job and its exposed NBD export with
-	// nothing left to ever stop it -- indefinitely, and blocking any
-	// future backup/checkpoint attempt against this domain until an
-	// operator intervenes by hand. StopBackup only touches a job carrying
-	// this run's own mark, so arming this before knowing whether the call
-	// succeeds cannot end anybody else's job.
-	checkpointMu.Lock()
-	mark := libvirtsync.BackupMark{Host: markHost, Checkpoint: checkpointName}
-	checkpointMu.Unlock()
 	backupMu.Lock()
 	backupActive = true
 	backupMark = mark
 	backupMu.Unlock()
 	defer abortBackup("cleanup")
-	if err := libvirtsync.StartPullBackupTCP(srcDom, mark, incrementalCheckpoint, exportBitmap, cfg.SourceNBDBind, cfg.SourceNBDPort, qcowDisks); err != nil {
+
+	// A GUEST THAT WAS NOT THAWED IS THIS RUN'S ERROR, whatever else the run
+	// achieved. Registered before the thaw below so that it runs after it, when
+	// what came of the last thaw is known, and after everything registered
+	// further down, which has by then cleaned up after the run it saw.
+	defer func() { runErr = withThawFailure(runErr, thaw.state()) }()
+
+	// The last resort, and registered after the two cleanups above so that it
+	// runs BEFORE them: they can take seconds each, and no guest waits frozen
+	// on them. The thaw the guest normally gets is the one inside
+	// freezeStartThaw; this one is for a return that did not come through it.
+	defer thawSource("cleanup")
+
+	// FROM THE FREEZE TO THE THAW, BOTH INSIDE freezeStartThaw, THE GUEST IS
+	// FROZEN. Nothing that can wait belongs in freeze or in start: no call to
+	// the target, no question to the source, no diagnosis of a failure. What
+	// is there is the freeze, and the one libvirt call that makes the
+	// checkpoint and starts the backup.
+	//
+	// checkpointAt is the instant the replica's contents will correspond to:
+	// the backup job fixes what the copy reads, and the checkpoint begins, in
+	// that one call. Recorded on the target further down so a later failover
+	// can state its data-loss window honestly instead of measuring from the
+	// end of the copy.
+	//
+	// advanced and checkpointAt are written by start and read below only once
+	// start has returned. A start given up on at the freeze timeout may still
+	// write them later, which is why the failure path reads neither.
+	var checkpointAt time.Time
+	advanced := false
+	startErr := freezeStartThaw(freezeTimeout, freeze, srcFreeze.holds, func() error {
+		var err error
+		checkpointAt = time.Now()
+		advanced, err = libvirtsync.StartBackup(srcDom, mark, parent, cfg.SourceNBDBind, cfg.SourceNBDPort, qcowDisks)
+		if err == nil {
+			err = injectStartFault(cfg.TestFault, srcFreeze.holds(), freezeTimeout)
+		}
 		return err
+	}, thawSource, callOnSrcDom)
+	if startErr != nil {
+		// Say what libvirt actually reported before giving up, because the
+		// answer for a snapshot-blocked checkpoint cannot be trusted on every
+		// host. IsCheckpointBlockedBySnapshot matches libvirt's ENGLISH prose,
+		// and libvirtd formats its errors server-side in the DAEMON's
+		// locale -- so on a non-English host it returns false for a
+		// genuinely snapshot-blocked checkpoint and this run fails where
+		// the same source would sync incrementally elsewhere. Its own doc
+		// comment records that window; this is what makes it diagnosable.
+		//
+		// The virError code and domain are numeric, and the external
+		// snapshot count comes from the disks' own chains rather than from
+		// a message, so both survive translation. Together they are enough
+		// to replace the prose test with a structured one -- which cannot
+		// be written until one failure on such a host says which code
+		// libvirt uses here. Logged on a path that is already failing, so
+		// it costs a line in a run that was going to end anyway -- and
+		// asked only now, with the guest thawed, and only of a libvirt that
+		// answered: a start given up on has no libvirt error to report.
+		if parent != "" {
+			if lvErr, ok := checkpointLibvirtError(startErr); ok {
+				overlays, snapErr := libvirtsync.SourceSnapshotOverlays(srcDom)
+				trace.Warning("starting the backup with its checkpoint failed and was not recognised as snapshot-blocked; if this source carries an external snapshot, the recogniser's English-only text match is why -- report these numbers so it can key on them instead",
+					"vm", cfg.SourceDomain, "virterror_code", int(lvErr.Code), "virterror_domain", int(lvErr.Domain),
+					"external_snapshots", len(overlays), "snapshot_count_error", snapErr, "message", lvErr.Message)
+			}
+		}
+		return startErr
+	}
+	if !advanced {
+		// The backup runs against the parent and no checkpoint was made, so
+		// nothing downstream may treat checkpointName as if it exists.
+		checkpointMu.Lock()
+		checkpointAdvanced = false
+		checkpointMu.Unlock()
+	}
+
+	// -test=stall-after-backup-start: the run stands still here, with the
+	// backup job running and the guest thawed, so that the source can be
+	// looked at. See TestFaultStallAfterBackupStart.
+	if cfg.TestFault == libvirtsync.TestFaultStallAfterBackupStart {
+		trace.Warning("TEST FAULT stall-after-backup-start: the backup job has started and the guest is thawed. Holding the run still so that the source can be looked at",
+			"waiting_seconds", int(testStallAfterBackupStart.Seconds()))
+		select {
+		case <-ctx.Done():
+		case <-time.After(testStallAfterBackupStart):
+		}
 	}
 
 	trace.Info("source nbd port in use", "side", "source", "kind", "nbd_export", "host", nbdHost, "port", cfg.SourceNBDPort)
@@ -9219,6 +9315,7 @@ func registerFlags(fs *flag.FlagSet, cfg *syncConfig) (compressArg, fenceSourceA
 	fs.StringVar(&cfg.PromotedBy, "promoted-by", "", "who performed the promotion, recorded for attribution")
 	fs.BoolVar(&cfg.ForcePromote, "force-promote", false, "promote even when the target does not look like a usable replica")
 	fs.IntVar(&cfg.ShutdownTimeoutSec, "shutdown-timeout-sec", 300, "seconds -shutdown-domain/-fence-domain waits for a clean guest shutdown")
+	fs.IntVar(&cfg.FreezeTimeoutSec, "freeze-timeout", defaultFreezeTimeoutSec, "seconds the source guest may stay frozen; past it the guest is thawed and the run fails (see HOWTO)")
 
 	fs.StringVar(&cfg.PrometheusTextfile, "prometheus-textfile", "", "write metrics to this path in Prometheus textfile-collector format")
 	fs.StringVar(&cfg.ResultJSON, "result-json", "", "write this run's degradations to this path as JSON")

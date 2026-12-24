@@ -246,11 +246,75 @@ const (
 	// source with -compress or -netbuffer): there would be nothing to outwait,
 	// and the run would pass having tested nothing.
 	TestFaultRelayGap = "relay-gap"
+
+	// TestFaultStallAfterBackupStart holds the run still for a few seconds
+	// right after the backup job has started and the guest has been thawed.
+	// Like the fault above it is not a failure: the run is expected to
+	// SUCCEED.
+	//
+	// It exists so that something outside the process can look at the source
+	// at the one moment that tells two orders apart. The backup job fixes the
+	// disk the copy reads, so it has to be running before the guest is
+	// allowed to write again: a build that thaws first and starts the job
+	// afterwards shows, at that moment, a thawed guest with a checkpoint and
+	// no job. In a real run the moment lasts milliseconds.
+	TestFaultStallAfterBackupStart = "stall-after-backup-start"
+
+	// TestFaultFailBackupStart makes the start of the backup job report a
+	// failure AFTER libvirt has accepted it, so the checkpoint and the job
+	// both exist while the run believes the start was refused.
+	//
+	// That is the most a refused start can leave behind, and libvirt itself
+	// leaves half of it: a start whose export fails is refused with the
+	// checkpoint already made. Nothing outside the process can stage either,
+	// because a start refused from outside is refused before libvirt makes
+	// anything. The run has to thaw the guest first, then stop the job and
+	// delete the checkpoint, and fail with the replica as it was.
+	TestFaultFailBackupStart = "fail-backup-start"
+
+	// TestFaultSlowBackupStart keeps the start of the backup job from
+	// returning for longer than a frozen guest is allowed to wait
+	// (-freeze-timeout), after libvirt has accepted it.
+	//
+	// A start that slow is one waiting behind somebody else's job, for
+	// thirty seconds, or on storage that does not answer. Neither can be
+	// staged from outside without also holding up everything else the run
+	// does with the source. The run has to give up at the limit, thaw the
+	// guest, and fail without copying, removing the job and the checkpoint
+	// the slow start did make.
+	//
+	// Refused when the guest could not be frozen: the limit protects a
+	// frozen guest and nothing else, so there would be nothing to see.
+	TestFaultSlowBackupStart = "slow-backup-start"
+
+	// TestFaultSlowFreeze makes the freeze of the source guest take twice as
+	// long to take as a guest is allowed to stay frozen (-freeze-timeout),
+	// which is counted from the moment the freeze is asked for.
+	//
+	// A freeze that slow is a guest flushing a great deal, or an agent that
+	// is not answering, and neither can be asked of a test guest. The run
+	// has to give up at the limit without starting a backup job or making a
+	// checkpoint, thaw the guest once its freeze has answered, and fail.
+	TestFaultSlowFreeze = "slow-freeze"
+
+	// TestFaultLateFreezeAnswer freezes the guest and tells nobody until the
+	// run has given up on the freeze and has stopped waiting for its answer.
+	//
+	// It stands for a freeze that is still out when vmsync leaves. The run
+	// then has to ask libvirt for a thaw all the same, which libvirt keeps
+	// waiting behind the freeze and runs when the freeze lands. Here the
+	// freeze has landed already, so that thaw runs at once: what the fault
+	// shows is that vmsync asks for it. The wait for the answer is two
+	// seconds under this fault and not fifteen, so that the guest is frozen
+	// for about -freeze-timeout plus two seconds.
+	//
+	// It does nothing for a guest that could not be frozen.
+	TestFaultLateFreezeAnswer = "late-freeze-answer"
 )
 
 // TestFaults is every accepted -test value, for validation and for the flag's
 // own help text.
-var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap}
+var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap, TestFaultStallAfterBackupStart, TestFaultFailBackupStart, TestFaultSlowBackupStart, TestFaultSlowFreeze, TestFaultLateFreezeAnswer}
 
 // ValidateTestFault reports whether name is an injectable fault. "" is valid
 // and means no injection.
@@ -522,7 +586,7 @@ const (
 	// It exists because the source's chain and the target's record of that
 	// chain are advanced by two different writes, at two different times, by
 	// two different libvirt calls -- and the second one can fail on its own.
-	// CreateCheckpoint adds the checkpoint to the source; only
+	// StartBackup adds the checkpoint to the source; only
 	// UpdateSyncMetadata -> DefineDomain (one DomainDefineXML at the very
 	// end of the run) sets MetadataFieldLastCheckpoint on the target. A run
 	// that copied successfully and then failed that define left the source at
@@ -4320,68 +4384,6 @@ func parseCheckpointXML(name, desc string) Checkpoint {
 	return Checkpoint{Name: name, Parent: cp.Parent.Name, Time: t}
 }
 
-func CreateCheckpoint(dom *libvirt.Domain, checkpointName, parent string, diskTargets []disk.QcowDisk) error {
-	err := createCheckpointOnce(dom, checkpointName, parent, diskTargets)
-	if err == nil {
-		return nil
-	}
-
-	// SELF-HEALING, for one specific refusal and nothing else.
-	//
-	// "Bitmap already exists" means the images carry a bitmap of the name this
-	// checkpoint wants, left by a run whose metadata was dropped without it.
-	// Before this, every sync for the pair failed here forever and the operator
-	// had to go and remove the bitmap by hand. The bitmap is vmsync's own, the
-	// name is one vmsync chose, and there is now a way to remove it on a
-	// running domain -- so the honest thing is to clear it and carry on rather
-	// than to keep failing at the same place with the same advice.
-	//
-	// It is worth doing HERE as well as in -reinit because -reinit cannot
-	// always see it: the orphan audit reads the qcow2 bitmap directory, which
-	// does not carry a bitmap created during the current qemu's life. qemu
-	// refusing this create is the one moment the collision is certain.
-	//
-	// Once, never in a loop. A second identical refusal means the clearing did
-	// not do what it reported, and retrying that forever is how a sync hangs
-	// instead of failing.
-	stale, ok := collidingBitmap(err)
-	if !ok || stale != checkpointName || !IsManagedCheckpointName(stale) {
-		// Some other collision, or a name vmsync did not choose. Not ours to
-		// delete, whatever qemu thinks of it.
-		return err
-	}
-
-	// Every disk this checkpoint covers, because the error names the bitmap and
-	// not the disks it is on, and the orphan was made by a run checkpointing
-	// this same set. A disk that turns out not to carry it makes the DELETE
-	// fail, not the adoption, and ClearOrphanBitmap rolls that back to exactly
-	// this state -- so the wrong guess costs a failed sync, which is what was
-	// already happening, and not a wedged checkpoint record.
-	devs := make([]string, 0, len(diskTargets))
-	for _, d := range diskTargets {
-		devs = append(devs, d.TargetDev)
-	}
-	trace.Warning("qemu refused this checkpoint because the images already carry a bitmap of the same name, left by a run whose checkpoint metadata was dropped without it; adopting that bitmap so it can be deleted, then trying once more",
-		"checkpoint", checkpointName, "bitmap", stale, "disks", strings.Join(devs, ","))
-	if cerr := ClearOrphanBitmap(dom, stale, time.Now().Unix(), diskTargets, devs); cerr != nil {
-		return fmt.Errorf("%w -- and the orphaned bitmap of that name could not be cleared either: %v", err, cerr)
-	}
-	if again := createCheckpointOnce(dom, checkpointName, parent, diskTargets); again != nil {
-		return fmt.Errorf("%w -- the orphaned bitmap of that name was cleared and the checkpoint was refused again: %v", err, again)
-	}
-	trace.Info("cleared an orphaned bitmap of the same name and created the checkpoint",
-		"checkpoint", checkpointName, "bitmap", stale)
-	return nil
-}
-
-func createCheckpointOnce(dom *libvirt.Domain, checkpointName, parent string, diskTargets []disk.QcowDisk) error {
-	cp, err := dom.CreateCheckpointXML(buildCheckpointXML(checkpointName, parent, diskTargets), 0)
-	if err != nil {
-		return fmt.Errorf("create checkpoint %s: %w", checkpointName, err)
-	}
-	return cp.Free()
-}
-
 // collidingBitmap pulls the bitmap name out of qemu's refusal to create a
 // checkpoint over one that already exists, reporting false for any other error.
 //
@@ -4639,7 +4641,7 @@ func ChainTip(existing []Checkpoint) (Checkpoint, error) {
 //
 // Taken across ALL of them rather than from the tip, because libvirt refuses a
 // create whose name is already taken -- "domain moment ... already exists" --
-// and that refusal is not the bitmap collision CreateCheckpoint knows how to
+// and that refusal is not the bitmap collision StartBackup knows how to
 // heal from, so the run would simply die. In a well-formed chain the tip holds
 // the highest number and this is the same answer.
 func highestCheckpointNumber(existing []Checkpoint) (n int, width int, ok bool) {
@@ -5001,41 +5003,6 @@ func checkpointDeletionOrder(existing []Checkpoint) []string {
 	return order
 }
 
-// StartPullBackupTCP starts the backup job the copy reads the source through.
-// mark names its exports, which is what identifies the job as this run's.
-func StartPullBackupTCP(
-	dom *libvirt.Domain,
-	mark BackupMark,
-	incrementalCheckpoint,
-	exportBitmap,
-	bindAddr string,
-	port int,
-	diskTargets []disk.QcowDisk,
-) error {
-	backupXML := buildPullBackupXML(mark, incrementalCheckpoint, exportBitmap, bindAddr, port, diskTargets)
-	if err := dom.BackupBegin(backupXML, "", 0); err != nil {
-		// Named rather than passed through raw, because the raw form is a
-		// bitmap name and a disk name with no statement of what to do, and
-		// the answer is always the same: the incremental history is gone,
-		// so the next run has to start a new one.
-		//
-		// libvirt's own message is kept verbatim in both the log line and
-		// the returned error. It carries which bitmap and which disk, which
-		// is the part that identifies the damage, and this wrapper has no
-		// business paraphrasing a string libvirt wrote in its own locale.
-		if incrementalCheckpoint != "" && IsCheckpointInconsistent(err) {
-			trace.Error("libvirt refused the incremental backup: the checkpoint's dirty bitmap is missing or broken",
-				"checkpoint", incrementalCheckpoint,
-				"libvirt_error", err.Error(),
-				"remedy", "re-run with -reinit to take a fresh full copy and start a new checkpoint chain")
-			return fmt.Errorf("start pull backup (tcp %s:%d): %w -- the incremental checkpoint %q no longer has a usable dirty bitmap on the source, so there is no record of what changed and this sync cannot continue incrementally. Re-run with -reinit to take a fresh full copy and begin a new checkpoint chain (xml=%s)",
-				bindAddr, port, err, incrementalCheckpoint, backupXML)
-		}
-		return fmt.Errorf("start pull backup (tcp %s:%d): %w (xml=%s)", bindAddr, port, err, backupXML)
-	}
-	return nil
-}
-
 // IsCheckpointBlockedBySnapshot reports whether err is a rejection of
 // checkpoint creation because a snapshot exists on the domain.
 //
@@ -5093,10 +5060,10 @@ func StartPullBackupTCP(
 // apart. Unlike StopBackup just below, which has a structured alternative
 // available and uses that instead.
 //
-// Unwraps err fully before checking it: err is CreateCheckpoint's own
-// returned error, which always wraps the real libvirt failure behind a
-// "create checkpoint %s: %w" prefix (see CreateCheckpoint) -- so err.Error()
-// itself always contains "checkpoint" regardless of what actually failed,
+// Unwraps err fully before checking it: err is beginPullBackup's own
+// returned error, which wraps the real libvirt failure in words of its own,
+// and one of its forms says "checkpoint" whatever libvirt said -- so
+// err.Error() itself can contain "checkpoint" regardless of what failed,
 // which would silently defeat the whole point of requiring both terms
 // below. Checking the innermost, fully-unwrapped error instead means
 // "checkpoint" only matches when libvirt's own message is genuinely about
@@ -5115,7 +5082,7 @@ func StartPullBackupTCP(
 // the (much smaller) risk of a false negative on some future, differently
 // worded version of this same message; that failure mode is safe by
 // comparison; it just falls back to failing the run outright, same as any
-// other unrecognized CreateCheckpoint error.
+// other unrecognized refusal to start the backup.
 //
 // That false-negative window is wider than "some future version": it is open
 // NOW on any host whose libvirtd runs in a non-English locale. libvirtd formats

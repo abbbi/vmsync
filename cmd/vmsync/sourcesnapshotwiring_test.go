@@ -155,7 +155,7 @@ func TestTheSnapshotMetricIsTakenFromTheDisksBeforeTheCheckpoint(t *testing.T) {
 	if measured == nil {
 		t.Fatalf("%s() has no `if overlays, err := libvirtsync.SourceSnapshotOverlays(srcDom); ...`: the metric is not read from the disks", runFuncName)
 	}
-	if created := firstCallOf(t, "CreateCheckpoint"); measured.Pos() > created {
+	if created := firstCallOf(t, "StartBackup"); measured.Pos() > created {
 		t.Error("the disks are compared after this run made its checkpoint. That checkpoint is on the overlay, so no snapshot would ever be seen")
 	}
 	if exprText(measured.Cond) != "err != nil" || measured.Else == nil {

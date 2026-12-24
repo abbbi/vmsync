@@ -76,17 +76,31 @@ func sourceIsCheckedAt(t *testing.T) (checks []token.Pos, firstArm token.Pos) {
 	return checks, firstArm
 }
 
-// Both checks have to come before the replica is marked incomplete: standing
-// down after that leaves an untouched replica that cannot be promoted.
+// A check has to come before the replica is marked incomplete: standing down
+// after that leaves an untouched replica that cannot be promoted. The first two
+// do. The third comes right before the freeze, long after a full copy has set
+// that mark, so it must run for an incremental only, which never sets it.
 func TestTheSourceIsCheckedBeforeTheReplicaIsTouched(t *testing.T) {
 	checks, firstArm := sourceIsCheckedAt(t)
-	if len(checks) != 2 {
-		t.Fatalf("%s() calls EnsureSourceIdle %d time(s), want 2: once before anything else, and once more before a rebuild displaces the replica", runFuncName, len(checks))
+	if len(checks) != 3 {
+		t.Fatalf("%s() calls EnsureSourceIdle %d time(s), want 3: once before anything else, once more before a rebuild displaces the replica, and once more before an incremental freezes the guest", runFuncName, len(checks))
 	}
-	for i, pos := range checks {
+	for i, pos := range checks[:2] {
 		if pos > firstArm {
 			t.Errorf("EnsureSourceIdle call %d comes after armReplicaIncomplete", i+1)
 		}
+	}
+	incrementalOnly := false
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		guard, ok := n.(*ast.IfStmt)
+		if ok && guard.Init == nil && exprText(guard.Cond) == `parent != ""` && guard.Else == nil &&
+			guard.Body.Pos() < checks[2] && checks[2] < guard.Body.End() {
+			incrementalOnly = true
+		}
+		return true
+	})
+	if !incrementalOnly {
+		t.Error("the EnsureSourceIdle call before the freeze is not under `if parent != \"\"`: asked of a full copy, it stands down after the replica was marked incomplete")
 	}
 }
 

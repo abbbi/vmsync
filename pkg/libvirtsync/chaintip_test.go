@@ -209,7 +209,7 @@ func TestACyclicChainIsRefused(t *testing.T) {
 // The next NAME must not collide with a checkpoint that already exists.
 //
 // libvirt refuses a create whose name is taken -- "domain moment ... already
-// exists" -- and that is not the bitmap collision CreateCheckpoint knows how to
+// exists" -- and that is not the bitmap collision StartBackup knows how to
 // heal from, so the run simply dies. Taking the number from the highest in use
 // rather than from the tip means a stray higher-numbered checkpoint cannot
 // cause that.
@@ -258,7 +258,7 @@ func TestTheNextNameClearsEveryNumberInUse(t *testing.T) {
 	// the point is that it must clear everything in use, so 000009 forces
 	// 000010.
 	if want := checkpointNameFor(tipToken, 10); name != want {
-		t.Errorf("name = %q, want %q: the number must clear every one in use -- a name already on the domain is refused by libvirt outright, and that refusal is not the bitmap collision CreateCheckpoint can heal from, so the run simply dies -- and the token must be the tip's, carried forward unchanged", name, want)
+		t.Errorf("name = %q, want %q: the number must clear every one in use -- a name already on the domain is refused by libvirt outright, and that refusal is not the bitmap collision StartBackup can heal from, so the run simply dies -- and the token must be the tip's, carried forward unchanged", name, want)
 	}
 }
 

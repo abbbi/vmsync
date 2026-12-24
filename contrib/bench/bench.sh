@@ -141,7 +141,7 @@ STAGES="matrix,verify,reinit,snapshot,journal,retention"
 # The "want ..." list this was first copied from had checksum third, for
 # historical reasons, which made `--stages all` run stage 13 before stage 3
 # while --help promised stage-number order.
-ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job,relay-keepalive"
+ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job,relay-keepalive,frozen-start"
 
 # INTERRUPTED: vmsync catches SIGINT/SIGTERM itself (cleanup, then a plain
 # os.Exit(1) -- see cmd/vmsync/main.go's own signal handling), so a Ctrl+C
@@ -239,6 +239,7 @@ Options:
                                                      29  no-helper
                                                      30  source-job
                                                      31  relay-keepalive
+                                                     32  frozen-start
                            Or one of two shorthands, used on their own rather
                            than inside a list:
                              all             every stage above, in that order
@@ -257,8 +258,9 @@ Options:
                            commit-barrier, interrupted-reinit, colocated,
                            leftovers, reinit-order, lock-lease,
                            redefine-probe, reinit-orphan, supervise, exclude,
-                           generation, no-helper, source-job and
-                           relay-keepalive are opt-in, see below.
+                           generation, no-helper, source-job,
+                           relay-keepalive and frozen-start are opt-in, see
+                           below.
                            commit-barrier additionally
                            needs a source domain with two or more qcow2 disks,
                            and skips cleanly without one. colocated needs
@@ -582,7 +584,7 @@ since a rebuild that clears the orphan and leaves no usable chain has fixed noth
 Last, it runs a -reinit over the opposite damage: a checkpoint libvirt lists and whose
 bitmap does not exist, which is what a source host that lost power comes back with.
 The route taken is recorded either way: the sweep after the chain drop, or the
-self-healing retry inside CreateCheckpoint for when the sweep cannot see the bitmap --
+self-healing retry inside StartBackup for when the sweep cannot see the bitmap --
 the latter now reachable only within one generation, since a rebuilt chain cannot
 collide. WHICH one did
 the work is a finding about the host rather than a detail -- the retry means a fresh
@@ -1610,7 +1612,7 @@ draw_tamper() {
 #
 # vmsync refuses an incremental sync when the target file's mtime is newer than
 # the last recorded sync (cmd/vmsync/main.go, "Target file on system is newer"),
-# and that check fires long before any compare -- before CreateCheckpoint, let
+# and that check fires long before any compare -- before the checkpoint, let
 # alone -verify. It catches one specific thing: somebody wrote to the replica
 # THROUGH THE FILESYSTEM since the last sync.
 #
@@ -2817,7 +2819,7 @@ stage_external_snapshot() {
 
         # A real baseline first (not just "some prior sync, whenever") so the
         # "while a snapshot exists" sync below is guaranteed to be a genuine
-        # INCREMENTAL run. That distinction matters: CreateCheckpoint failing
+        # INCREMENTAL run. That distinction matters: the checkpoint failing
         # is only ever tolerated for an incremental sync (parent != "") -- a
         # full sync (parent == "") has no earlier checkpoint to fall back on,
         # so the exact same failure is fatal there by design (see main.go's own
@@ -5505,7 +5507,7 @@ stage_fence_agent() {
 # counting as one of its own transport runs -- so a full --stages all run
 # reported Stage 1 as FAILED, with a count of "N of M vmsync runs exited
 # non-zero" that no transport combination in the matrix table accounts for.
-NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$|relay-keepalive$)'
+NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$|relay-keepalive$|frozen-start$)'
 
 # stage_pattern STAGE -> the regex matching that stage's scenario column.
 # --- Stage 8: verify after a long incremental chain --------------------------
@@ -11640,7 +11642,7 @@ stage_reinit_orphan() {
 	# harmlessly out of the way. That exercises both halves of the fix at once --
 	# the sweep after the chain drop, and, if the sweep could not see the bitmap
 	# (which on a host where a fresh bitmap is not yet in the image it cannot),
-	# the self-healing retry inside CreateCheckpoint when qemu refuses the name.
+	# the self-healing retry inside StartBackup when qemu refuses the name.
 	# Either way the run has to finish and the bitmap has to be gone.
 	#
 	# It also means a stage that dies halfway leaves the pair in exactly the
@@ -11867,7 +11869,7 @@ stage_reinit_orphan() {
 	# fresh bitmap is in the image yet:
 	#
 	#   the retry          -- the sweep saw nothing, qemu refused the name, and
-	#                         CreateCheckpoint adopted it and tried again.
+	#                         StartBackup adopted it and tried again.
 	#   the census sweep   -- the sweep found it because qemu's own bitmap list
 	#                         was unioned into the audit. The image still could
 	#                         not see it; this is the measured steady state on
@@ -11884,7 +11886,7 @@ stage_reinit_orphan() {
 	# transcript.
 	local route="" evidence=""
 	if evidence="$(grep -m1 'adopting that bitmap so it can be deleted' "$RUN_LOG" 2>/dev/null)"; then
-		route="the self-healing retry in CreateCheckpoint"
+		route="the self-healing retry in StartBackup"
 		log "   ROUTE: $route. The sweep after the chain drop could not see the bitmap, qemu refused the name, and vmsync adopted it and tried again -- so on this host a bitmap made during the running qemu's life is not in the image."
 	elif grep_q 'do not carry yet' "$RUN_LOG" && evidence="$(grep -m1 'cleared the source' "$RUN_LOG" 2>/dev/null)"; then
 		route="the sweep after the chain drop, informed by qemu's own bitmap list"
@@ -14064,7 +14066,7 @@ ignore_disk_renamed_phase() {
 #
 # ON A DISK THIS PHASE PLANTS, never one the fixture already had. Excluding
 # somebody's own disk renames its replica aside and writes the next checkpoints
-# without a bitmap for it (CreateCheckpoint takes the FILTERED disk list), so
+# without a bitmap for it (StartBackup takes the FILTERED disk list), so
 # the only way back is a full re-copy -- a thing no test may do to a disk it was
 # merely given. The planted disk is the bench's to break, and deleting it
 # afterwards costs the fixture nothing.
@@ -15208,6 +15210,256 @@ stage_relay_keepalive() {
 		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. The two runs under the fault each left a checkpoint this one should extend. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
 }
 
+# --- Stage 32: a guest is frozen for the start of its backup, and no longer --
+#
+# THE CLAIM: vmsync keeps a guest frozen for one thing, the start of the backup
+# job that fixes what the copy reads, and gives the guest back the moment that
+# is over -- started, refused, or still not there when -freeze-timeout (three
+# seconds, counted from the moment the freeze is asked for) has passed.
+#
+# WHETHER THE COPY IS THE FROZEN DISK CANNOT BE SEEN FROM HERE. The order that
+# gets it right and the order that gets it wrong differ by what a guest writes
+# within a few milliseconds, and no harness can place a write there. vmsync's
+# own tests pin that order. What a harness can see is what the guest and the
+# source are left with, which is also what goes wrong where it hurts: a guest
+# still frozen after a start that failed, or a checkpoint and a backup job left
+# on the source by a start libvirt accepted and vmsync gave up on.
+#
+# Three faults, since nothing outside the process can make libvirt accept a
+# start and vmsync see it fail (libvirtsync.TestFaultFailBackupStart).
+#
+#   32a  -test=stall-after-backup-start holds the run still right after the
+#        start. The source must show, right then, a backup job carrying this
+#        run's mark for a checkpoint this run made, and the guest thawed.
+#   32b  -test=fail-backup-start reports as refused a start libvirt accepted.
+#        The guest is thawed before anything is cleaned up, the job and the
+#        checkpoint are gone, and the next sync is incremental.
+#   32c  -test=slow-backup-start keeps that start from returning. The guest is
+#        thawed at the limit, and the rest as in 32b. It needs a guest that
+#        can be frozen, so one with an agent.
+#   32d  -test=slow-freeze makes the freeze itself slower than the limit, here
+#        -freeze-timeout 1. The run ends at the limit without starting a
+#        backup, the guest is thawed as soon as its freeze answers, and the
+#        rest as in 32b.
+#   32e  -test=late-freeze-answer freezes the guest and keeps the answer back
+#        until the run has stopped waiting for it. vmsync cannot thaw a guest
+#        whose freeze it has not heard of, so it leaves a thaw with libvirt,
+#        and that thaw is what gives the guest back. The rest as in 32b.
+
+# frozen_start_watch LOG OUT -- wait for the run writing LOG to say it stands
+# still after its backup start, then write to OUT what the source shows right
+# then. Runs in the background beside the sync it watches; the stage ends it.
+frozen_start_watch() {
+	local log_file="$1" out="$2" i=0
+	while [ $i -lt 1200 ]; do
+		if grep -q 'TEST FAULT stall-after-backup-start' "$log_file" 2>/dev/null; then
+			{
+				printf 'job=%s\n' "$(source_job_export)"
+				printf 'newest=%s\n' "$(source_own_checkpoints | tail -1)"
+			} >"$out"
+			return 0
+		fi
+		sleep 0.5
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# frozen_start_thawed_before LOG MARKER -- whether the run froze its guest and
+# asked for the thaw before the first line holding MARKER.
+#   0  it did    1  it thawed later, or never    2  the guest was never frozen
+frozen_start_thawed_before() {
+	local log_file="$1" marker="$2" thaw_at mark_at
+	grep -q 'Successfully freezed file systems' "$log_file" 2>/dev/null || return 2
+	thaw_at="$(grep -n -m1 'thawing source filesystem' "$log_file" 2>/dev/null | cut -d: -f1)"
+	mark_at="$(grep -n -m1 -- "$marker" "$log_file" 2>/dev/null | cut -d: -f1)"
+	[ -n "$thaw_at" ] && [ -n "$mark_at" ] && [ "$thaw_at" -lt "$mark_at" ]
+}
+
+# frozen_start_seconds_frozen LOG [FROM [TO]] -- how long the guest stayed
+# frozen, by the clock of the log's own lines: from the line holding FROM, the
+# freeze taking unless told otherwise, to the line holding TO, the thaw being
+# asked for. Nothing when either line is missing.
+frozen_start_seconds_frozen() {
+	local log_file="$1" froze thawed
+	froze="$(grep -m1 -- "${2:-Successfully freezed file systems}" "$log_file" 2>/dev/null | cut -c1-19)"
+	thawed="$(grep -m1 -- "${3:-thawing source filesystem}" "$log_file" 2>/dev/null | cut -c1-19)"
+	[ -n "$froze" ] && [ -n "$thawed" ] || return 0
+	printf '%s' "$(($(date -d "$thawed" +%s) - $(date -d "$froze" +%s)))"
+}
+
+# frozen_start_left_clean SCENARIO BEFORE PHASE -- what a failed start must leave
+# on the source, and the sync after it. BEFORE is vmsync's checkpoints as they
+# were before the failing run, PHASE the name its checks are filed under.
+frozen_start_left_clean() {
+	local sc="$1" before="$2" phase="$3" ok job after
+	job="$(source_job_export)"
+	after="$(source_own_checkpoints | tr '\n' ' ')"
+	if [ -z "$job" ] && [ "$after" = "$before" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "$phase: no backup job and no checkpoint of that run are left on the source" "$ok" \
+		"the source shows backup job '${job:-none}' and vmsync checkpoints '$after', want no job and '$before'. libvirt had made both before the start was given up on, so both are this run's to remove: left there, the job blocks every backup of $SOURCE_DOMAIN and the checkpoint is one the replica never received"
+	bench_sync "$sc" "after-$phase" -verify=fast
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "$phase: the next sync is incremental and verifies" "$ok" \
+		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. A start that failed must cost the pair nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+}
+
+stage_frozen_start() {
+	log "=== Stage 32: a guest is frozen for the start of its backup, and no longer ==="
+	local sc=frozen-start ok rc before job newest want watch out frozen_for
+
+	if [ "$DRY_RUN" = yes ]; then
+		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
+		return 0
+	fi
+	if [ -z "${TAMPER_DISK_DEV:-}" ]; then
+		warn "SKIP stage 32: needs TAMPER_DISK_DEV in $CONF -- it names the disk whose export tells whose backup job is running on the source."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP TAMPER_DISK_DEV unset"
+		return 0
+	fi
+	if [ "$(dom_state "$SOURCE_URI" "$SOURCE_DOMAIN" 2>/dev/null || true)" != running ]; then
+		warn "SKIP stage 32: $SOURCE_DOMAIN is not running, and only a running guest is frozen."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP source not running"
+		return 0
+	fi
+	stage_needs_target_shutoff "$CSV" "$sc" "stage frozen-start" || return 0
+	if virsh_uri "$SOURCE_URI" backup-dumpxml "$SOURCE_DOMAIN" >/dev/null 2>&1; then
+		warn "SKIP stage 32: a backup job is already running on $SOURCE_DOMAIN. It may be a real one, so this stage does not touch it."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP a backup job is already running"
+		return 0
+	fi
+
+	# The stage needs a pair whose syncs succeed, or a failure below would be
+	# anybody's.
+	bench_sync "$sc" baseline
+	if ! bench_sync_ok; then
+		warn "SKIP stage 32: the baseline sync failed, so a failure below would prove nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP baseline sync failed"
+		return 0
+	fi
+
+	# --- 32a: what the source shows when the guest is given back ------------
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	out="$RUN_DIR/frozen-start.watch"
+	rm -f "$out"
+	frozen_start_watch "$RUN_DIR/logs/$sc.given-back.log" "$out" &
+	watch=$!
+	bench_sync "$sc" given-back -test=stall-after-backup-start -verify=fast
+	kill "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	if grep_q 'unknown -test fault' "$RUN_LOG"; then
+		fo_check "$sc" "a run can be held still right after its backup start" 1 \
+			"this vmsync does not know -test=stall-after-backup-start, so nothing in this stage can be staged with it. $(log_reason "$RUN_LOG")"
+		return 0
+	fi
+	if bench_sync_ok && grep_q 'TEST FAULT stall-after-backup-start' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "a run held still right after its backup start completes and verifies" "$ok" \
+		"exit=$RUN_RC, and the fault took only if $RUN_LOG says 'TEST FAULT stall-after-backup-start'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	job="$(sed -n 's/^job=//p' "$out" 2>/dev/null || true)"
+	newest="$(sed -n 's/^newest=//p' "$out" 2>/dev/null || true)"
+	# uname -n is what vmsync marks its own jobs with, on the machine it runs on.
+	want="vmsync-$(uname -n)-$newest-$TAMPER_DISK_DEV"
+	ok=1
+	case " $before" in
+	*" $newest "*) ;; # the newest checkpoint was there before this run: it made none
+	*) if [ "$job" = "$want" ]; then ok=0; fi ;;
+	esac
+	fo_check "$sc" "when the guest is given back its backup job is running, for a checkpoint this run made" "$ok" \
+		"while the run stood still the source showed backup job '${job:-none}' and newest vmsync checkpoint '${newest:-none}'. Want the job '$want', for a checkpoint that was not among '$before'. The job is what fixes the disk the copy reads: a guest given back before it runs writes into this run's copy"
+	rc=0
+	frozen_start_thawed_before "$RUN_LOG" 'TEST FAULT stall-after-backup-start' || rc=$?
+	if [ "$rc" = 2 ]; then
+		ungraded_row "$sc" "and the guest is thawed by then" N/A "the guest could not be frozen, so there was nothing to thaw. $(grep -m1 'Filesystem freeze failed' "$RUN_LOG" 2>/dev/null | sed 's/.*error=//' | tr ',' ';' | cut -c1-160)"
+	else
+		fo_check "$sc" "and the guest is thawed by then" "$rc" \
+			"$RUN_LOG does not ask for the thaw ('thawing source filesystem') before it says the run stands still, so the guest stayed frozen past the start of its backup"
+	fi
+
+	# --- 32b: a start libvirt accepted, reported as refused -----------------
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	bench_sync "$sc" refused -test=fail-backup-start
+	if [ "$RUN_RC" != 0 ] && grep_q 'TEST FAULT fail-backup-start' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "refused: a start reported as refused fails the run" "$ok" \
+		"exit=$RUN_RC, want a failure whose log says 'TEST FAULT fail-backup-start'. $(log_reason "$RUN_LOG")"
+	rc=0
+	frozen_start_thawed_before "$RUN_LOG" 'stopping libvirt backup job' || rc=$?
+	if [ "$rc" = 2 ]; then
+		ungraded_row "$sc" "refused: the guest is thawed before anything is cleaned up" N/A "the guest could not be frozen, so there was nothing to thaw"
+	else
+		fo_check "$sc" "refused: the guest is thawed before anything is cleaned up" "$rc" \
+			"$RUN_LOG does not ask for the thaw before 'stopping libvirt backup job', so the guest waited frozen on the cleanup of a start that had already failed"
+	fi
+	frozen_start_left_clean "$sc" "$before" refused
+
+	# --- 32c: a start that does not return ----------------------------------
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	bench_sync "$sc" slow -test=slow-backup-start
+	if grep_q 'needs a guest that could be frozen' "$RUN_LOG"; then
+		ungraded_row "$sc" "slow: a start that does not return is given up on and the guest thawed" N/A "the guest could not be frozen, and the limit protects a frozen guest and no other"
+	else
+		if [ "$RUN_RC" != 0 ] && grep_q 'backup job had not started 3s after the freeze was asked for' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "slow: a start that does not return is given up on" "$ok" \
+			"exit=$RUN_RC, want a failure whose log says the 'backup job had not started 3s after the freeze was asked for'. $(log_reason "$RUN_LOG")"
+		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG")"
+		# Three seconds, and one more because the log's clock has whole seconds.
+		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 4 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "slow: the guest is thawed within three seconds of being frozen" "$ok" \
+			"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'Successfully freezed file systems' to 'thawing source filesystem'. Want 3, read as 4 at most"
+	fi
+	frozen_start_left_clean "$sc" "$before" slow
+
+	# --- 32d: a freeze slower than -freeze-timeout ---------------------------
+	#
+	# The limit is counted from the moment the freeze is asked for, so a freeze
+	# that has not taken by then ends the run before any backup is started. One
+	# second here, which also shows that the option is what sets the limit.
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	bench_sync "$sc" slow-freeze -test=slow-freeze -freeze-timeout 1
+	if [ "$RUN_RC" != 0 ] && grep_q 'were still not frozen 1s after the freeze was asked for' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "slow-freeze: a freeze that has not taken by -freeze-timeout ends the run" "$ok" \
+		"exit=$RUN_RC, want a failure whose log says the guest's filesystems 'were still not frozen 1s after the freeze was asked for'. $(log_reason "$RUN_LOG")"
+	if grep_q 'source nbd port in use' "$RUN_LOG"; then ok=1; else ok=0; fi
+	fo_check "$sc" "slow-freeze: no backup job is started for a guest whose freeze is still out" "$ok" \
+		"$RUN_LOG says 'source nbd port in use', so a backup job was started although the run had given up on the freeze: that copy would not be the frozen disk"
+	if grep_q 'Successfully freezed file systems' "$RUN_LOG"; then
+		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG")"
+		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 1 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "slow-freeze: the guest is thawed as soon as its late freeze answers" "$ok" \
+			"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'Successfully freezed file systems' to 'thawing source filesystem'. A freeze that takes after the run gave up has nobody else to thaw it"
+	else
+		ungraded_row "$sc" "slow-freeze: the guest is thawed as soon as its late freeze answers" N/A "the guest could not be frozen, so there was nothing to thaw"
+	fi
+	frozen_start_left_clean "$sc" "$before" slow-freeze
+
+	# --- 32e: a freeze whose answer comes after the run stopped waiting ------
+	#
+	# A freeze that is still out when vmsync leaves cannot be thawed by vmsync.
+	# What it does is leave a thaw with libvirt, which keeps it behind the
+	# freeze and runs it when the freeze lands. Under the fault the guest is
+	# frozen and the answer kept back, so the thaw vmsync leaves runs at once:
+	# that shows vmsync asks for it. That libvirt keeps such a thaw for thirty
+	# seconds, and runs it for a client that has gone, is libvirt's own doing
+	# and cannot be shown from here.
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	bench_sync "$sc" late-answer -test=late-freeze-answer -freeze-timeout 1
+	if ! grep_q 'TEST FAULT late-freeze-answer' "$RUN_LOG"; then
+		# The fault does nothing for a guest that could not be frozen, and the
+		# run was an ordinary sync.
+		ungraded_row "$sc" "late-answer: a thaw is left with libvirt for a freeze that has not answered" N/A "the guest could not be frozen, so no freeze was out"
+		return 0
+	fi
+	if [ "$RUN_RC" != 0 ] && grep_q "thaw queued behind the guest's freeze has run" "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "late-answer: a thaw is left with libvirt for a freeze that has not answered" "$ok" \
+		"exit=$RUN_RC, want a failure whose log says the 'thaw queued behind the guest's freeze has run'. Without that thaw nobody gives the guest back once vmsync has gone. $(log_reason "$RUN_LOG")"
+	frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG" 'TEST FAULT late-freeze-answer' "thaw queued behind the guest's freeze has run")"
+	# One second of -freeze-timeout, two of waiting for the answer, and one
+	# more because the log's clock has whole seconds.
+	if [ -n "$frozen_for" ] && [ "$frozen_for" -le 4 ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "late-answer: that thaw gives the guest back within four seconds of its freeze" "$ok" \
+		"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'TEST FAULT late-freeze-answer' to 'thaw queued behind the guest's freeze has run'. Want 3, read as 4 at most"
+	frozen_start_left_clean "$sc" "$before" late-answer
+}
+
 stage_pattern() {
 	case "$1" in
 	# Anchored to the named sub-tests rather than a bare ^verify- , so a
@@ -15267,6 +15519,7 @@ stage_pattern() {
 	no-helper) printf '^(no-helper|precondition)$' ;;
 	source-job) printf '^(source-job|precondition)$' ;;
 	relay-keepalive) printf '^(relay-keepalive|precondition)$' ;;
+	frozen-start) printf '^(frozen-start|precondition)$' ;;
 	supervise) printf '^(supervise|precondition)$' ;;
 	exclude) printf '^(exclude|precondition)$' ;;
 	*) printf '$^' ;; # matches nothing
@@ -15318,6 +15571,7 @@ stage_number() {
 	no-helper) printf '29' ;;
 	source-job) printf '30' ;;
 	relay-keepalive) printf '31' ;;
+	frozen-start) printf '32' ;;
 	*) printf '?' ;;
 	esac
 }
@@ -16050,6 +16304,17 @@ generate_report() {
                 else
                         section_no_rows_note relay-keepalive "opt in with \`--stages relay-keepalive\`; it reaches the source over ssh so that vmsync runs a relay there, makes the wait before the verify longer than that relay's idle lease, and proves the verify still reaches the source, once without -use-ssh and once with it, for every disk of the domain. It needs SOURCE_SSH_URI in bench.conf unless SOURCE_URI is an ssh one, and takes about three minutes a run"
                 fi
+
+                echo
+                echo "## Stage 32: a guest is frozen for the start of its backup, and no longer"
+                echo
+                if awk -F, 'NR>1 && $1=="frozen-start" { found=1 } END { exit !found }' "$CSV"; then
+                        echo "| result | check | exit | wall (s) | detail | log |"
+                        echo "|---|---|---|---|---|---|"
+                        awk -F, "$REPORT_AWK"'NR>1 && $1=="frozen-start" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
+                else
+                        section_no_rows_note frozen-start "opt in with \`--stages frozen-start\`; it holds a run still right after its backup start to see that the job is running and the guest thawed, then makes a start that libvirt accepted look refused, keeps one from returning, makes a freeze slower than -freeze-timeout, and keeps a freeze's answer back, and proves each time that the guest is given back, that no job and no checkpoint of that run stay on the source, and that the next sync is incremental. The checks about the thaw need a guest with an agent, and it takes about two minutes in all"
+                fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."
         } >"$report"
@@ -16132,6 +16397,7 @@ for s in "${stage_list[@]}"; do
         no-helper) stage_no_helper || stage_rc=$? ;;
         source-job) stage_source_job || stage_rc=$? ;;
         relay-keepalive) stage_relay_keepalive || stage_rc=$? ;;
+        frozen-start) stage_frozen_start || stage_rc=$? ;;
         supervise) stage_supervise || stage_rc=$? ;;
         exclude) stage_exclude || stage_rc=$? ;;
         *) die "unknown stage '$s' in --stages (want one of: $ALL_STAGES -- or the shorthands 'all' and 'all-but-matrix', which stand alone rather than inside a list)" ;;

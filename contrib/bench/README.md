@@ -152,6 +152,7 @@ vmsync itself to work at all).
 ./bench.sh --stages reinit-orphan  # 23 does -reinit actually clear one?
 ./bench.sh --stages source-job     # 30 opt-in: vmsync only aborts its own backup job
 ./bench.sh --stages relay-keepalive # 31 opt-in: the source relay is still there for the verify
+./bench.sh --stages frozen-start    # 32 opt-in: a guest is frozen for the start of its backup, and no longer
 ```
 
 Stages 2, 3, 4, 9, 10 and 11 each run their own baseline `-reinit` full
@@ -1761,7 +1762,7 @@ future interval, only for this one. Over-copying would also pass, which is the
 safe direction.
 
 One run covers **both** routes the engine has: the sweep after the chain drop,
-and the self-healing retry inside `CreateCheckpoint` for when the sweep cannot
+and the self-healing retry inside `StartBackup` for when the sweep cannot
 see the bitmap. Which one did the work is a finding about the host, not a detail:
 
 - **the retry** means the sweep could not see the bitmap, so a bitmap made
@@ -2095,7 +2096,7 @@ phase is what holds it to that.
 
 **On a disk the bench plants, never one the fixture already had.** Excluding
 somebody's own disk renames its replica aside and writes the next checkpoints
-without a bitmap for it — `CreateCheckpoint` takes the *filtered* disk list — so
+without a bitmap for it — `StartBackup` takes the *filtered* disk list — so
 the only way back is a full re-copy. That is not a thing a test may do to a disk
 it was merely given. The phase attaches its own 8 MiB qcow2 at `vdy`, proves the
 claim on that, and deletes it.
@@ -2151,6 +2152,55 @@ stage's syncs are refused and nothing names the cause — the disk is raw, so
 `source_qcow_devs` cannot see it and stage 15's count, the base fingerprints and
 the target paths all still look right. The warning the stage prints on its way
 out gives the exact `virsh detach-disk` that removes it.
+
+### Stage 32 (`frozen-start`), opt-in — a guest is frozen for the start of its backup, and no longer
+
+The claim: **vmsync keeps a guest frozen for one thing, the start of the backup
+job, and gives it back the moment that is over** (started, refused, or still
+not there when `-freeze-timeout` has passed, three seconds counted from the
+moment the freeze is asked for), **and a start that failed leaves nothing on
+the source.**
+
+A checkpoint holds no data. What a sync copies is fixed by the backup job, when
+the job starts. So vmsync starts the job and makes the checkpoint in one
+libvirt call, and freezes the guest around that call only.
+
+Whether the copy is the frozen disk cannot be seen from a harness: the order
+that gets it right and the order that gets it wrong differ by what a guest
+writes within a few milliseconds. vmsync's own tests pin that order
+(`cmd/vmsync/frozenstartwiring_test.go`, `cmd/vmsync/startthenthaw_test.go`).
+This stage looks at what the guest and the source are left with, using five
+faults:
+
+| phase | `-test=` | what must hold |
+|---|---|---|
+| 32a | `stall-after-backup-start` | while the run stands still, the source shows a backup job carrying this run's mark, for a checkpoint this run made, and the guest is already thawed. The run then completes and verifies |
+| 32b | `fail-backup-start` | the run fails. The guest is thawed before anything is cleaned up, no backup job and no checkpoint of that run stay on the source, and the next sync is incremental and verifies |
+| 32c | `slow-backup-start` | the run gives up. The guest is thawed within three seconds of being frozen, the source is left as in 32b, and the next sync is incremental and verifies |
+| 32d | `slow-freeze`, with `-freeze-timeout 1` | the run gives up after one second, without starting a backup job. The guest is thawed as soon as its late freeze answers, the source is left as in 32b, and the next sync is incremental and verifies |
+| 32e | `late-freeze-answer`, with `-freeze-timeout 1` | the run gives up on a freeze it never hears of in time, and leaves a thaw with libvirt. That thaw gives the guest back within four seconds of its freeze, the source is left as in 32b, and the next sync is incremental and verifies |
+
+**A guest without an agent cannot be frozen.** The checks about the thaw, and
+the limit of 32c, are recorded as `N/A` there, and everything else still runs.
+32c is the one phase that says nothing without a guest agent.
+
+The first three faults take effect once libvirt has accepted the start; the
+fourth right before the freeze is asked for; the fifth right after it has
+taken. 32e keeps the guest frozen for about three seconds, which is the
+longest this stage holds it.
+
+32e shows that vmsync leaves the thaw. That libvirt keeps such a thaw waiting
+behind a freeze for thirty seconds, and runs it for a client that has gone,
+is libvirt's own behaviour: it was measured once on a guest whose freeze took
+45 seconds, and is not something a bench can stage on a healthy guest.
+
+It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
+running), a running source and a shut-off target, and it stands down when a
+backup job is already running on the source. About two minutes.
+
+```bash
+./bench.sh --stages frozen-start
+```
 
 ### Stage 31 (`relay-keepalive`), opt-in — the source relay is still there for the verify
 

@@ -222,8 +222,7 @@ func TestTheRedefineRefusalComesBeforeAnythingIsCopiedOrDisplaced(t *testing.T) 
 		"armReplicaIncomplete",   // marks the replica unpromotable
 		"dropCheckpointChain",    // costs the next sync a full copy
 		"forceCleanTargetDomain", // removes the definition
-		"CreateCheckpoint",
-		"StartPullBackupTCP",
+		"StartBackup",            // makes the checkpoint and starts the backup job
 	} {
 		if at := firstCallOf(t, later); at < gates[0].Pos() {
 			t.Errorf("%s() calls %s before targetRedefineGate", runFuncName, later)

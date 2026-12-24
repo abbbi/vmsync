@@ -3542,6 +3542,323 @@ unset -f s4_phase s4_said ext_snapshot_flag_phase ext_snapshot_take ext_snapshot
 unset SOURCE_URI SOURCE_DOMAIN TAMPER_DISK_DEV EXTSNAP_PREFIX SOURCE_HOST SOURCE_LOCAL TARGET_URI TARGET_DOMAIN RUN_LOG RUN_PROM RUN_RC
 # fo_check was replaced above; the real one comes back for whatever follows.
 eval "$(extract "$BENCH" fo_check)"
+
+echo
+echo "=== stage 32: a guest is frozen for the start of its backup, and no longer ==="
+eval "$(extract "$BENCH" frozen_start_watch)"
+eval "$(extract "$BENCH" frozen_start_thawed_before)"
+eval "$(extract "$BENCH" frozen_start_seconds_frozen)"
+eval "$(extract "$BENCH" frozen_start_left_clean)"
+eval "$(extract "$BENCH" stage_frozen_start)"
+log() { :; }
+warn() { :; }
+
+# WHAT THE STAGE READS OUT OF A LOG, on logs written here.
+s32_froze='2026/12/24 09:59:58 INFO Successfully freezed file systems using guest agent'
+s32_thaw='2026/12/24 10:00:01 INFO thawing source filesystem trigger=the backup job has started'
+s32_mark='2026/12/24 10:00:01 INFO stopping libvirt backup job trigger=cleanup'
+s32_log="$WORK/s32-lines.log"
+# s32_before LINE... -- what frozen_start_thawed_before answers for a log of those lines
+s32_before() {
+	printf '%s\n' "$@" >"$s32_log"
+	local rc=0
+	frozen_start_thawed_before "$s32_log" 'stopping libvirt backup job' || rc=$?
+	echo "$rc"
+}
+check "a thaw asked for before the marker is one" 0 "$(s32_before "$s32_froze" "$s32_thaw" "$s32_mark")"
+check "a thaw asked for after it is not" 1 "$(s32_before "$s32_froze" "$s32_mark" "$s32_thaw")"
+check "nor is a guest that was never thawed" 1 "$(s32_before "$s32_froze" "$s32_mark")"
+check "nor a thaw with no marker to come before" 1 "$(s32_before "$s32_froze" "$s32_thaw")"
+check "a guest that was never frozen is told apart from both" 2 "$(s32_before "$s32_thaw" "$s32_mark")"
+check "a log that is not there reads as never frozen" 2 \
+	"$(rc=0; frozen_start_thawed_before "$WORK/s32-absent.log" x || rc=$?; echo "$rc")"
+printf '%s\n' "$s32_froze" "$s32_thaw" >"$s32_log"
+check "the time frozen is read from the two lines, across a minute" 3 "$(frozen_start_seconds_frozen "$s32_log")"
+printf '%s\n' "$s32_froze" >"$s32_log"
+check "and is nothing when the guest was never thawed" "" "$(frozen_start_seconds_frozen "$s32_log")"
+printf '%s\n' "$s32_thaw" >"$s32_log"
+check "or never frozen" "" "$(frozen_start_seconds_frozen "$s32_log")"
+unset -f s32_before
+unset s32_froze s32_thaw s32_mark s32_log
+
+# THE STAGE, with vmsync played. The source's backup job and checkpoints are
+# kept in two files, because the stage watches them from a background process
+# while the played sync changes them.
+#
+# What is played is set by variables, each defaulting to what a correct vmsync
+# does on a guest that can be frozen:
+#   S32_AGENT        yes | no         can the guest be frozen
+#   S32_GIVEN        "RC JOB CP THAW" the run held still: its exit, the job the
+#                    source shows meanwhile (mine | other | none), whether it
+#                    made a checkpoint (new | none), and when it thawed
+#                    (before | after the line saying it stands still | never)
+#   S32_REFUSED      "RC THAW LEFT"   the start reported refused: LEFT is what
+#                    stays on the source (nothing | job | checkpoint)
+#   S32_SLOW         "RC SECONDS SAID LEFT"  the start that does not return:
+#                    how long the guest stayed frozen and whether the run says
+#                    it gave up (gaveup | silent)
+#   S32_FREEZE       "RC SECONDS SAID STARTED LEFT"  the freeze slower than
+#                    the limit: how long the guest stayed frozen once that
+#                    freeze took, whether the run says it gave up, and
+#                    whether a backup job was started all the same (yes | no)
+#   S32_LATE         "RC SECONDS SAID LEFT"  the freeze whose answer is kept
+#                    back: how long after the freeze the queued thaw ran, and
+#                    whether one was left at all (queued | none)
+#   S32_AFTER        incr | full | fail   the sync after a failed start
+#   S32_KNOWN        yes | no         does this vmsync know the faults
+#   S32_SAYS         yes | no         do its runs say that the fault took
+#   S32_TARGET       off | running    the state the stage finds the target in
+s32_stage() {
+	fresh_csv
+	RUN_DIR="$WORK/s32"
+	rm -rf "$RUN_DIR"
+	mkdir -p "$RUN_DIR/logs"
+	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" n=1
+	: >"$jobf"
+	echo "vmsync-cpt-1" >"$cpsf"
+	dom_state() { echo "${S32_STATE:-running}"; }
+	stage_needs_target_shutoff() { [ "${S32_TARGET:-off}" = off ]; }
+	virsh_uri() { [ "${S32_BUSY:-no}" = yes ]; }
+	source_job_export() { cat "$jobf"; }
+	source_own_checkpoints() { cat "$cpsf"; }
+	bench_sync_ok() { [ "$RUN_RC" = 0 ]; }
+	bench_sync_hint() { :; }
+	log_reason() { :; }
+	fo_check() { printf '%s=%s\n' "$2" "$3"; }
+	ungraded_row() { printf '%s=%s\n' "$2" "$3"; }
+	# said LINE -- one line of the played run's log, stamped a second after the last
+	local clock=0
+	said() {
+		printf '2026/12/24 10:00:%02d %s\n' "$clock" "$1" >>"$RUN_LOG"
+	}
+	freeze() { if [ "${S32_AGENT:-yes}" = yes ]; then said "INFO Successfully freezed file systems using guest agent"; else said "WARNING Filesystem freeze failed: this checkpoint is CRASH-CONSISTENT only error=agent not configured"; fi; }
+	thaw() { [ "${S32_AGENT:-yes}" = no ] || said "INFO thawing source filesystem trigger=$1"; }
+	fault() { [ "${S32_SAYS:-yes}" = no ] || said "WARNING TEST FAULT $1"; }
+	bench_sync() {
+		local phase="$2" rc job cp when left secs spoke begun
+		printf 'ran %s: %s\n' "$phase" "${*:3}"
+		RUN_LOG="$RUN_DIR/logs/$1.$phase.log"
+		: >"$RUN_LOG"
+		clock=0
+		RUN_RC=0
+		case "$phase" in
+		baseline)
+			RUN_RC="${S32_BASELINE:-0}"
+			said "INFO starting incremental pull backup"
+			;;
+		given-back)
+			if [ "${S32_KNOWN:-yes}" = no ]; then
+				said 'ERROR invalid -test error=unknown -test fault "stall-after-backup-start"'
+				RUN_RC=2
+				return 0
+			fi
+			read -r rc job cp when <<<"${S32_GIVEN:-0 mine new before}"
+			freeze
+			if [ "$cp" = new ]; then
+				n=$((n + 1))
+				echo "vmsync-cpt-$n" >>"$cpsf"
+			fi
+			case "$job" in
+			mine) echo "vmsync-$(uname -n)-vmsync-cpt-$n-vda" >"$jobf" ;;
+			other) echo "vmsync-$(uname -n)-vmsync-cpt-0-vda" >"$jobf" ;;
+			esac
+			[ "$when" != before ] || thaw "the backup job has started"
+			fault "stall-after-backup-start: the backup job has started and the guest is thawed."
+			[ "$when" != after ] || thaw "cleanup"
+			# Long enough for the stage's watcher, which looks twice a second.
+			sleep 1.2
+			: >"$jobf"
+			RUN_RC="$rc"
+			;;
+		refused)
+			read -r rc when left <<<"${S32_REFUSED:-1 before nothing}"
+			freeze
+			fault "fail-backup-start: libvirt has started the backup job and made its checkpoint"
+			[ "$when" != before ] || thaw "starting the backup job failed"
+			said "INFO stopping libvirt backup job trigger=cleanup"
+			[ "$when" != after ] || thaw "cleanup"
+			[ "$left" != job ] || echo "vmsync-$(uname -n)-vmsync-cpt-9-vda" >"$jobf"
+			[ "$left" != checkpoint ] || echo "vmsync-cpt-9" >>"$cpsf"
+			RUN_RC="$rc"
+			;;
+		slow)
+			read -r rc secs spoke left <<<"${S32_SLOW:-1 3 gaveup nothing}"
+			freeze
+			if [ "${S32_AGENT:-yes}" = no ]; then
+				said "ERROR sync failed error=-test=slow-backup-start needs a guest that could be frozen: the limit it outwaits protects a frozen guest"
+				RUN_RC=1
+				return 0
+			fi
+			clock="$secs"
+			thaw "the backup job did not start in time"
+			[ "$spoke" != gaveup ] || said "ERROR sync failed error=the backup job had not started 3s after the freeze was asked for (-freeze-timeout)"
+			[ "$left" != job ] || echo "vmsync-$(uname -n)-vmsync-cpt-9-vda" >"$jobf"
+			[ "$left" != checkpoint ] || echo "vmsync-cpt-9" >>"$cpsf"
+			RUN_RC="$rc"
+			;;
+		slow-freeze)
+			read -r rc secs spoke begun left <<<"${S32_FREEZE:-1 0 gaveup no nothing}"
+			# The freeze takes after the run has given up on it, and is undone.
+			clock=2
+			freeze
+			clock=$((2 + secs))
+			thaw "the guest's freeze did not take in time"
+			[ "$begun" != yes ] || said "INFO source nbd port in use side=source kind=nbd_export"
+			[ "$spoke" != gaveup ] || said "ERROR sync failed error=the guest's filesystems were still not frozen 1s after the freeze was asked for (-freeze-timeout)"
+			[ "$left" != job ] || echo "vmsync-$(uname -n)-vmsync-cpt-9-vda" >"$jobf"
+			[ "$left" != checkpoint ] || echo "vmsync-cpt-9" >>"$cpsf"
+			RUN_RC="$rc"
+			;;
+		late-answer)
+			read -r rc secs spoke left <<<"${S32_LATE:-1 3 queued nothing}"
+			if [ "${S32_AGENT:-yes}" = no ]; then
+				# The fault does nothing there: an ordinary sync.
+				freeze
+				said "INFO starting incremental pull backup"
+				return 0
+			fi
+			fault "late-freeze-answer: the guest is frozen, and nobody is told"
+			clock="$secs"
+			[ "$spoke" != queued ] || said "INFO the thaw queued behind the guest's freeze has run, so the guest is not frozen"
+			said "ERROR sync failed error=the guest's filesystems were still not frozen 1s after the freeze was asked for (-freeze-timeout)"
+			[ "$left" != job ] || echo "vmsync-$(uname -n)-vmsync-cpt-9-vda" >"$jobf"
+			[ "$left" != checkpoint ] || echo "vmsync-cpt-9" >>"$cpsf"
+			RUN_RC="$rc"
+			;;
+		after-*)
+			: >"$jobf"
+			sed -i '/^vmsync-cpt-9$/d' "$cpsf"
+			case "${S32_AFTER:-incr}" in
+			incr) said "INFO starting incremental pull backup" ;;
+			full) said "INFO starting full pull backup (no incremental bitmap)" ;;
+			fail)
+				said "INFO starting incremental pull backup"
+				RUN_RC=1
+				;;
+			esac
+			;;
+		esac
+	}
+	stage_frozen_start
+	awk -F, 'NR>1 && ($2 == "precondition" || $2 == "dryrun") { print $2 "=" $9 }' "$CSV"
+}
+# s32_said LABEL -- what one check of the stage was given: 0, 1, or N/A.
+s32_said() { s32_stage | sed -n "s/^$1=//p"; }
+TAMPER_DISK_DEV=vda
+SOURCE_URI=qemu:///system
+SOURCE_DOMAIN=s32
+CONF=/etc/bench.conf
+
+s32_all="$(s32_stage)"
+check "a correct vmsync on a guest that freezes passes every check" \
+	"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" \
+	"$(printf '%s\n' "$s32_all" | grep -v '^ran ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//')"
+check "with one run under each fault, each failed start followed by an ordinary sync" \
+	"ran baseline: |ran given-back: -test=stall-after-backup-start -verify=fast|ran refused: -test=fail-backup-start|ran after-refused: -verify=fast|ran slow: -test=slow-backup-start|ran after-slow: -verify=fast|ran slow-freeze: -test=slow-freeze -freeze-timeout 1|ran after-slow-freeze: -verify=fast|ran late-answer: -test=late-freeze-answer -freeze-timeout 1|ran after-late-answer: -verify=fast" \
+	"$(printf '%s\n' "$s32_all" | grep '^ran ' | tr '\n' '|' | sed 's/|$//')"
+unset s32_all
+check "a guest with no agent: the thaws and the limit do not apply, the rest passes" \
+	"0 0 N/A 0 N/A 0 0 N/A 0 0 0 0 N/A 0 0 N/A" \
+	"$(S32_AGENT=no s32_stage | grep -v '^ran ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//')"
+
+s32_job="when the guest is given back its backup job is running, for a checkpoint this run made"
+check "32a: no backup job on the source while the run stands still fails" 1 "$(S32_GIVEN="0 none new before" s32_said "$s32_job")"
+check "32a: a job for another checkpoint than this run's fails" 1 "$(S32_GIVEN="0 other new before" s32_said "$s32_job")"
+check "32a: a job, and no checkpoint made by this run, fails" 1 "$(S32_GIVEN="0 mine none before" s32_said "$s32_job")"
+check "32a: a guest thawed only after the run stood still fails" 1 "$(S32_GIVEN="0 mine new after" s32_said "and the guest is thawed by then")"
+check "32a: a guest never thawed fails" 1 "$(S32_GIVEN="0 mine new never" s32_said "and the guest is thawed by then")"
+check "32a: a run under the stall that failed fails" 1 "$(S32_GIVEN="1 mine new before" s32_said "a run held still right after its backup start completes and verifies")"
+check "32a: a run that never said it stood still fails" 1 "$(S32_SAYS=no s32_said "a run held still right after its backup start completes and verifies")"
+check "32a: a vmsync that does not know the fault fails once and the stage stops" \
+	"ran baseline: |ran given-back: -test=stall-after-backup-start -verify=fast|a run can be held still right after its backup start=1" \
+	"$(S32_KNOWN=no s32_stage | tr '\n' '|' | sed 's/|$//')"
+
+check "32b: a start reported refused that ends in success fails" 1 "$(S32_REFUSED="0 before nothing" s32_said "refused: a start reported as refused fails the run")"
+check "32b: a failure that never said the fault took fails" 1 "$(S32_SAYS=no s32_said "refused: a start reported as refused fails the run")"
+s32_thaw="refused: the guest is thawed before anything is cleaned up"
+check "32b: a guest thawed after the cleanup began fails" 1 "$(S32_REFUSED="1 after nothing" s32_said "$s32_thaw")"
+check "32b: a guest never thawed fails" 1 "$(S32_REFUSED="1 never nothing" s32_said "$s32_thaw")"
+s32_clean="refused: no backup job and no checkpoint of that run are left on the source"
+check "32b: a backup job left on the source fails" 1 "$(S32_REFUSED="1 before job" s32_said "$s32_clean")"
+check "32b: a checkpoint left on the source fails" 1 "$(S32_REFUSED="1 before checkpoint" s32_said "$s32_clean")"
+s32_next="refused: the next sync is incremental and verifies"
+check "32b: a next sync that copies in full fails" 1 "$(S32_AFTER=full s32_said "$s32_next")"
+check "32b: a next sync that fails fails" 1 "$(S32_AFTER=fail s32_said "$s32_next")"
+
+s32_gave="slow: a start that does not return is given up on"
+check "32c: a slow start that ends in success fails" 1 "$(S32_SLOW="0 3 gaveup nothing" s32_said "$s32_gave")"
+check "32c: a run that failed without saying it gave up fails" 1 "$(S32_SLOW="1 3 silent nothing" s32_said "$s32_gave")"
+s32_limit="slow: the guest is thawed within three seconds of being frozen"
+check "32c: a guest frozen for four seconds by the log's clock still passes" 0 "$(S32_SLOW="1 4 gaveup nothing" s32_said "$s32_limit")"
+check "32c: one frozen for five fails" 1 "$(S32_SLOW="1 5 gaveup nothing" s32_said "$s32_limit")"
+check "32c: a job left on the source fails" 1 "$(S32_SLOW="1 3 gaveup job" s32_said "slow: no backup job and no checkpoint of that run are left on the source")"
+check "32c: a checkpoint left on the source fails" 1 "$(S32_SLOW="1 3 gaveup checkpoint" s32_said "slow: no backup job and no checkpoint of that run are left on the source")"
+check "32c: a next sync that copies in full fails" 1 "$(S32_AFTER=full s32_said "slow: the next sync is incremental and verifies")"
+
+s32_ends="slow-freeze: a freeze that has not taken by -freeze-timeout ends the run"
+check "32d: a slow freeze that ends in success fails" 1 "$(S32_FREEZE="0 0 gaveup no nothing" s32_said "$s32_ends")"
+check "32d: a failure that does not say the freeze did not take in time fails" 1 "$(S32_FREEZE="1 0 silent no nothing" s32_said "$s32_ends")"
+check "32d: a backup job started all the same fails" 1 "$(S32_FREEZE="1 0 gaveup yes nothing" s32_said "slow-freeze: no backup job is started for a guest whose freeze is still out")"
+s32_late="slow-freeze: the guest is thawed as soon as its late freeze answers"
+check "32d: a guest thawed a second after its late freeze, by the log's clock, still passes" 0 "$(S32_FREEZE="1 1 gaveup no nothing" s32_said "$s32_late")"
+check "32d: one left frozen for two fails" 1 "$(S32_FREEZE="1 2 gaveup no nothing" s32_said "$s32_late")"
+check "32d: a job left on the source fails" 1 "$(S32_FREEZE="1 0 gaveup no job" s32_said "slow-freeze: no backup job and no checkpoint of that run are left on the source")"
+check "32d: a checkpoint left on the source fails" 1 "$(S32_FREEZE="1 0 gaveup no checkpoint" s32_said "slow-freeze: no backup job and no checkpoint of that run are left on the source")"
+check "32d: a next sync that copies in full fails" 1 "$(S32_AFTER=full s32_said "slow-freeze: the next sync is incremental and verifies")"
+
+s32_left="late-answer: a thaw is left with libvirt for a freeze that has not answered"
+check "32e: a run that leaves no thaw behind fails" 1 "$(S32_LATE="1 3 none nothing" s32_said "$s32_left")"
+check "32e: a run that ends in success fails" 1 "$(S32_LATE="0 3 queued nothing" s32_said "$s32_left")"
+s32_back="late-answer: that thaw gives the guest back within four seconds of its freeze"
+check "32e: four seconds by the log's clock still pass" 0 "$(S32_LATE="1 4 queued nothing" s32_said "$s32_back")"
+check "32e: five fail" 1 "$(S32_LATE="1 5 queued nothing" s32_said "$s32_back")"
+check "32e: a thaw that never ran fails the time too" 1 "$(S32_LATE="1 3 none nothing" s32_said "$s32_back")"
+check "32e: a job left on the source fails" 1 "$(S32_LATE="1 3 queued job" s32_said "late-answer: no backup job and no checkpoint of that run are left on the source")"
+check "32e: a checkpoint left on the source fails" 1 "$(S32_LATE="1 3 queued checkpoint" s32_said "late-answer: no backup job and no checkpoint of that run are left on the source")"
+check "32e: a guest with no agent is not graded, and no sync is made after it" \
+	"ran late-answer: -test=late-freeze-answer -freeze-timeout 1" "$(S32_AGENT=no s32_stage | grep '^ran ' | tail -1)"
+printf '%s\n' '2026/12/24 10:00:01 WARNING TEST FAULT late-freeze-answer: frozen' '2026/12/24 10:00:04 INFO the thaw queued behind the guest'"'"'s freeze has run' >"$WORK/s32-late.log"
+check "the time frozen can be read between two other lines" 3 \
+	"$(frozen_start_seconds_frozen "$WORK/s32-late.log" 'TEST FAULT late-freeze-answer' "thaw queued behind the guest's freeze has run")"
+unset s32_job s32_thaw s32_clean s32_next s32_gave s32_limit s32_ends s32_late s32_left s32_back
+
+# WHAT THE STAGE STANDS DOWN FOR, before it runs anything.
+check "no TAMPER_DISK_DEV: stood down, nothing synced" \
+	"precondition=SKIP TAMPER_DISK_DEV unset" "$(TAMPER_DISK_DEV="" s32_stage)"
+check "a source that is not running: stood down, nothing synced" \
+	"precondition=SKIP source not running" "$(S32_STATE="shut off" s32_stage)"
+check "a backup job already running on the source: stood down, nothing synced" \
+	"precondition=SKIP a backup job is already running" "$(S32_BUSY=yes s32_stage)"
+check "a target that is not shut off: nothing synced" "" "$(S32_TARGET=running s32_stage)"
+check "a dry run: nothing synced" "dryrun=SKIP dry run" "$(DRY_RUN=yes s32_stage)"
+check "a baseline sync that fails: stood down after it" \
+	"ran baseline: |precondition=SKIP baseline sync failed" "$(S32_BASELINE=1 s32_stage | tr '\n' '|' | sed 's/|$//')"
+
+# AND ITS SHAPE: the watcher is started before the run it watches and ended
+# after it, whatever that run did.
+s32_code() { extract "$BENCH" stage_frozen_start | grep -v '^[[:space:]]*#'; }
+s32_line() { s32_code | grep -n -- "$1" | sed -n '1s/:.*//p'; }
+check "the watcher reads the log of the run held still" 1 \
+	"$(s32_code | grep -c 'frozen_start_watch "\$RUN_DIR/logs/\$sc.given-back.log" "\$out" &$')"
+check "it is started before that run and ended after it" yes \
+	"$([ "$(s32_line 'frozen_start_watch ')" -lt "$(s32_line 'bench_sync "\$sc" given-back ')" ] &&
+		[ "$(s32_line 'bench_sync "\$sc" given-back ')" -lt "$(s32_line 'kill "\$watch"')" ] &&
+		[ "$(s32_line 'kill "\$watch"')" -lt "$(s32_line 'wait "\$watch"')" ] && echo yes || echo no)"
+# WHERE A STAGE HAS TO BE LISTED to be run at all: the list behind `--stages
+# all`, the dispatcher, and --help.
+check "the stage is in the list of all stages, after stage 31" 1 \
+	"$(grep -c '^ALL_STAGES=".*,relay-keepalive,frozen-start"$' "$BENCH")"
+check "the dispatcher runs it" 1 \
+	"$(grep -c '^        frozen-start) stage_frozen_start || stage_rc=\$? ;;$' "$BENCH")"
+check "--help lists it as stage 32" 1 \
+	"$(grep -c '^ *32  frozen-start$' "$BENCH")"
+check "the watcher gives up on a run that never stands still" 1 \
+	"$(extract "$BENCH" frozen_start_watch | grep -c 'while \[ \$i -lt 1200 \]; do$')"
+unset -f s32_stage s32_said s32_code s32_line stage_frozen_start frozen_start_watch frozen_start_thawed_before frozen_start_seconds_frozen frozen_start_left_clean
+unset -f dom_state stage_needs_target_shutoff virsh_uri source_job_export source_own_checkpoints bench_sync bench_sync_ok bench_sync_hint log_reason said freeze thaw fault
+unset TAMPER_DISK_DEV SOURCE_URI SOURCE_DOMAIN CONF RUN_DIR RUN_LOG RUN_RC
+eval "$(extract "$BENCH" fo_check)"
+eval "$(extract "$BENCH" ungraded_row)"
 echo
 if [ "$SKIPPED" -ne 0 ]; then
 	printf '%d passed, %d failed -- the sweep cases were SKIPPED on this machine, so a clean run here does not mean the sweep is safe\n' "$PASS" "$FAIL"
