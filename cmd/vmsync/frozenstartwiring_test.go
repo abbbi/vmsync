@@ -20,6 +20,7 @@ package main
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -118,9 +119,10 @@ func TestNothingThatCanWaitSitsInTheFreezeOrTheStart(t *testing.T) {
 			"errors.New":             true,
 			"injectFreezeFault":      true,                                // -test only, and returns at once in a real run
 			"injectLateFreezeAnswer": true, "lateFreezeAnswerAfter": true, // the same
+			"injectLogStall":  true, // the same
 			"srcDom.FSFreeze": true,
-			"thawGuest":       true,                        // the thaw of a freeze that took too late
-			"trace.Info":      true, "trace.Warning": true, // the freeze's own outcome
+			"thawGuest":       true, // the thaw of a freeze that took too late
+			"trace.Warning":   true, // a freeze that failed, which holds no guest frozen
 			"setFreezeFailed": true,
 		}},
 		{"start", p.start, map[string]bool{
@@ -285,11 +287,11 @@ func TestTheFreezeTellsTheTrackerOfEveryStep(t *testing.T) {
 			at = i
 		}
 	}
-	if at < 0 || at+4 >= len(stmts) {
+	if at < 0 || at+5 >= len(stmts) {
 		t.Fatal("freeze has no `err := srcDom.FSFreeze(nil, 0)` followed by what is done about its answer")
 	}
-	// Only the fault that keeps the answer back may stand between the freeze
-	// and the tracker, and it returns at once in a real run.
+	// Only the two faults that take effect once the freeze has taken may stand
+	// between the freeze and the tracker, and both return at once in a real run.
 	late, ok := stmts[at+1].(*ast.ExprStmt)
 	if !ok || exprText(late.X) != "injectLateFreezeAnswer(...)" {
 		t.Fatal("the statement after the freeze is not injectLateFreezeAnswer(...), the one thing that may come before the tracker is told")
@@ -299,7 +301,14 @@ func TestTheFreezeTellsTheTrackerOfEveryStep(t *testing.T) {
 	} else if d := arg[2].(*ast.CallExpr).Args; len(d) != 1 || exprText(d[0]) != "freezeTimeout" {
 		t.Error("the late answer is not timed from freezeTimeout")
 	}
-	at++
+	stall, ok := stmts[at+2].(*ast.ExprStmt)
+	if !ok || exprText(stall.X) != "injectLogStall(...)" {
+		t.Fatal("the statement after injectLateFreezeAnswer is not injectLogStall(...), the other thing that may come before the tracker is told")
+	}
+	if arg := stall.X.(*ast.CallExpr).Args; len(arg) != 3 || exprText(arg[0]) != "cfg.TestFault" || exprText(arg[1]) != "err == nil" || exprText(arg[2]) != "testLogStall" {
+		t.Error("injectLogStall is not called with (cfg.TestFault, err == nil, testLogStall)")
+	}
+	at += 2
 	told, ok := stmts[at+1].(*ast.IfStmt)
 	if !ok || exprText(told.Cond) != "srcFreeze.took(...)" {
 		t.Fatal("the tracker is not told right after the freeze (`if srcFreeze.took(err == nil) { ... }`): until it knows, nobody can thaw this guest")
@@ -323,6 +332,134 @@ func TestTheFreezeTellsTheTrackerOfEveryStep(t *testing.T) {
 		t.Error("freeze does not end by checking that the guest is still frozen (`if !srcFreeze.holds() { return ... }`): a guest a signal thawed meanwhile would get a backup started on it")
 	} else if ret, ok := l.Body.List[0].(*ast.ReturnStmt); !ok || len(ret.Results) != 1 || exprText(ret.Results[0]) != "errors.New(...)" {
 		t.Error("a guest thawed again before its backup could start does not end the run")
+	}
+}
+
+// closureNamed returns the function literal run() assigns to name.
+func closureNamed(t *testing.T, name string) *ast.FuncLit {
+	t.Helper()
+	var found *ast.FuncLit
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == name {
+			found, _ = a.Rhs[0].(*ast.FuncLit)
+		}
+		return true
+	})
+	if found == nil {
+		t.Fatalf("%s() has no %s closure", runFuncName, name)
+	}
+	return found
+}
+
+// logsIn lists the trace calls under n, in order.
+func logsIn(n ast.Node) []*ast.CallExpr {
+	var logs []*ast.CallExpr
+	ast.Inspect(n, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && strings.HasPrefix(exprText(c.Fun), "trace.") {
+			logs = append(logs, c)
+		}
+		return true
+	})
+	return logs
+}
+
+// A log write waits for as long as whatever reads the log does not read. So
+// nothing is logged from the freeze to the thaw: not by a freeze that took, not
+// by the start, not on the way to the thaw, and not by the thaw before it has
+// answered. What there is to say is said once, after it.
+func TestNothingIsLoggedFromTheFreezeToTheThaw(t *testing.T) {
+	p := frozenWindow(t)
+
+	// The freeze logs one thing, the freeze that failed: no guest is held then.
+	var failed *ast.IfStmt
+	for _, stmt := range p.freeze.Body.List {
+		if f, ok := stmt.(*ast.IfStmt); ok && exprText(f.Cond) == "err != nil" {
+			failed = f
+		}
+	}
+	if failed == nil {
+		t.Fatal("freeze has no `if err != nil { ... }` for a freeze that failed")
+	}
+	for _, c := range logsIn(p.freeze.Body) {
+		if c.Pos() < failed.Pos() || c.End() > failed.End() {
+			t.Errorf("freeze logs with %s outside `if err != nil`: when the freeze took, the guest is frozen while that line is written, and for as long as nobody reads it", exprText(c.Fun))
+		}
+	}
+	if logs := logsIn(p.start.Body); len(logs) != 0 {
+		t.Errorf("start logs with %s: the guest is frozen while that line is written", exprText(logs[0].Fun))
+	}
+	if logs := logsIn(closureNamed(t, "thawSource").Body); len(logs) != 0 {
+		t.Errorf("thawSource logs with %s on the way to the thaw", exprText(logs[0].Fun))
+	}
+
+	// thawGuest is the thaw and nothing before it.
+	guest := closureNamed(t, "thawGuest")
+	if len(guest.Body.List) != 1 {
+		t.Fatalf("thawGuest has %d statements, want the one that thaws (`if err := callOnSrcDom(...); err != nil { ... }`): whatever comes before it is done with the guest frozen", len(guest.Body.List))
+	}
+	var call *ast.CallExpr
+	if thaw, ok := guest.Body.List[0].(*ast.IfStmt); ok {
+		if a, isAssign := thaw.Init.(*ast.AssignStmt); isAssign && len(a.Rhs) == 1 {
+			call, _ = a.Rhs[0].(*ast.CallExpr)
+		}
+	}
+	if call == nil || exprText(call.Fun) != "callOnSrcDom" || len(call.Args) != 3 {
+		t.Fatal("thawGuest is not `if err := callOnSrcDom(name, timeout, func() error { ... }); err != nil { ... }`")
+	}
+	fn, ok := call.Args[2].(*ast.FuncLit)
+	if !ok {
+		t.Fatal("what thawGuest hands to callOnSrcDom is not a function literal")
+	}
+
+	// How long the guest was kept is read as the thaw is sent, first of all.
+	if a, ok := fn.Body.List[0].(*ast.AssignStmt); !ok || len(a.Lhs) != 1 || exprText(a.Lhs[0]) != "freezeToThaw" || exprText(a.Rhs[0]) != "srcFreeze.sinceAsked(...)" {
+		t.Error("the thaw does not begin with `freezeToThaw := srcFreeze.sinceAsked()`: read later, it would count the thaw and whatever the log held up")
+	}
+	var thawed, recorded token.Pos
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch exprText(c.Fun) {
+		case "libvirtsync.ThawFs":
+			thawed = c.Pos()
+		case "setThawState":
+			if len(c.Args) == 1 && exprText(c.Args[0]) == "thawOK" {
+				recorded = c.Pos()
+			}
+		}
+		return true
+	})
+	if thawed == token.NoPos {
+		t.Fatal("the thaw does not call libvirtsync.ThawFs")
+	}
+	var said *ast.CallExpr
+	for _, c := range logsIn(fn.Body) {
+		if c.Pos() < thawed {
+			t.Errorf("the thaw logs with %s before libvirtsync.ThawFs: the guest stays frozen for as long as nobody reads that line", exprText(c.Fun))
+		}
+		if exprText(c.Fun) == "trace.Info" {
+			said = c
+		}
+	}
+
+	// And once it has answered: recorded first, then said, with what the lines
+	// that are no longer written used to tell.
+	if said == nil {
+		t.Fatal("a thaw that took is not said with trace.Info: nothing in the log would tell that the guest was frozen at all")
+	}
+	if recorded == token.NoPos || recorded > said.Pos() {
+		t.Error("a thaw that took is said before it is recorded (setThawState(thawOK)): a log nobody reads would keep it from counting")
+	}
+	var args []string
+	for _, a := range said.Args {
+		args = append(args, exprText(a))
+	}
+	want := []string{`"the source filesystems were frozen and are thawed again"`, `"freeze_to_thaw_ms"`, "freezeToThaw.Milliseconds(...)", `"trigger"`, "trigger"}
+	if strings.Join(args, " | ") != strings.Join(want, " | ") {
+		t.Errorf("a thaw that took is said with\n  %s\nwant\n  %s", strings.Join(args, " | "), strings.Join(want, " | "))
 	}
 }
 

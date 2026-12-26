@@ -18,7 +18,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 package main
 
 import (
+	"bytes"
 	"errors"
+	"io"
+	"log"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -114,6 +118,34 @@ func TestNoFreezeBeginsOnceAThawHasBeenAskedFor(t *testing.T) {
 	f.claim(time.Second)
 	if f.begin() {
 		t.Error("the freeze was allowed after a thaw had been asked for: that guest stays frozen for good")
+	}
+}
+
+// How long the guest was kept is counted from the moment its freeze is asked
+// for, like -freeze-timeout, whatever happens to the freeze afterwards.
+func TestTheTimeSinceTheFreezeWasAskedForCountsFromBegin(t *testing.T) {
+	var f sourceFreeze
+	if got := f.sinceAsked(); got != 0 {
+		t.Errorf("sinceAsked on a guest whose freeze was never asked for = %s, want 0", got)
+	}
+	before := time.Now()
+	f.begin()
+	time.Sleep(30 * time.Millisecond)
+	// Neither the answer nor the claim moves where the counting started.
+	f.took(true)
+	f.claim(time.Second)
+	got := f.sinceAsked()
+	if most := time.Since(before); got < 30*time.Millisecond || got > most {
+		t.Errorf("sinceAsked = %s, want at least the 30ms slept since begin and at most the %s since before it", got, most)
+	}
+}
+
+func TestAFreezeThatMayNotBeginWasNeverAskedFor(t *testing.T) {
+	var f sourceFreeze
+	f.claim(time.Second)
+	f.begin()
+	if got := f.sinceAsked(); got != 0 {
+		t.Errorf("sinceAsked = %s after a freeze that was refused, want 0: nothing was asked of the guest", got)
 	}
 }
 
@@ -732,6 +764,104 @@ func TestInjectFreezeFault(t *testing.T) {
 			}
 			if tc.wantWaits == 0 && waited > limit {
 				t.Errorf("returned after %s, want at once", waited)
+			}
+		})
+	}
+}
+
+// A line written with the guest frozen has to show as a guest frozen for
+// seconds, so the stall outlasts the default limit twice over. It stays under
+// the thaw's own patience: the line that says the guest is thawed waits like
+// every other, and must not make that thaw look as if it never answered.
+func TestTheLogStallOutlastsTheFreezeTimeoutAndNotTheThaw(t *testing.T) {
+	if limit := defaultFreezeTimeoutSec * time.Second; testLogStall < 2*limit {
+		t.Errorf("testLogStall = %s, want at least twice the default -freeze-timeout, %s", testLogStall, 2*limit)
+	}
+	if testLogStall >= thawCallTimeout {
+		t.Errorf("testLogStall = %s, want less than thawCallTimeout, %s", testLogStall, thawCallTimeout)
+	}
+}
+
+// refusingWriter is an output that takes nothing and says so.
+type refusingWriter struct{ err error }
+
+func (w refusingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestAStalledLogTakesNothingUntilItsTimeAndEverythingAfter(t *testing.T) {
+	const stall = 80 * time.Millisecond
+	var out bytes.Buffer
+	s := stalledLog{until: time.Now().Add(stall), out: &out}
+
+	began := time.Now()
+	n, err := s.Write([]byte("held\n"))
+	if waited := time.Since(began); waited < stall-10*time.Millisecond {
+		t.Errorf("a write during the stall returned after %s, want it held for %s", waited, stall)
+	}
+	if n != 5 || err != nil || out.String() != "held\n" {
+		t.Errorf("the held write = %d, %v and left %q, want 5, nil and the line itself", n, err, out.String())
+	}
+
+	began = time.Now()
+	s.Write([]byte("free\n"))
+	if waited := time.Since(began); waited > stall/2 {
+		t.Errorf("a write after the stall returned after %s, want at once", waited)
+	}
+	if out.String() != "held\nfree\n" {
+		t.Errorf("the output holds %q, want both lines in order", out.String())
+	}
+
+	// What the output answers is what the writer of the line is told.
+	refused := errors.New("no room")
+	if n, err := (stalledLog{out: refusingWriter{refused}}).Write([]byte("lost\n")); n != 0 || !errors.Is(err, refused) {
+		t.Errorf("a write the output refused = %d, %v, want 0 and its error", n, err)
+	}
+}
+
+func TestInjectLogStall(t *testing.T) {
+	const stall = 3 * time.Second
+	for _, tc := range []struct {
+		name   string
+		fault  string
+		frozen bool
+		stalls bool
+	}{
+		{"a real run", "", true, false},
+		{"a fault that is about something else", libvirtsync.TestFaultLateFreezeAnswer, true, false},
+		{"a freeze that failed holds no guest a line could keep frozen", libvirtsync.TestFaultStalledLog, false, false},
+		{"a freeze that took", libvirtsync.TestFaultStalledLog, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			log.SetOutput(&out)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+			began := time.Now()
+			injectLogStall(tc.fault, tc.frozen, stall)
+			// Also under the fault: its own line is written before the log
+			// stops taking any, or nobody would know that it took.
+			if took := time.Since(began); took > stall/3 {
+				t.Errorf("returned after %s, want at once", took)
+			}
+			s, stalled := log.Writer().(stalledLog)
+			if stalled != tc.stalls {
+				t.Fatalf("the log is stalled: %v, want %v", stalled, tc.stalls)
+			}
+			if !tc.stalls {
+				if out.Len() != 0 {
+					t.Errorf("said %q, want nothing", out.String())
+				}
+				return
+			}
+			for _, say := range []string{"TEST FAULT stalled-log", "stalled_seconds=3"} {
+				if !strings.Contains(out.String(), say) {
+					t.Errorf("the fault's own line lacks %q: %q", say, out.String())
+				}
+			}
+			if s.out != io.Writer(&out) {
+				t.Error("the stalled log does not hand on to the output the run had")
+			}
+			if s.until.Before(began.Add(stall)) || s.until.After(time.Now().Add(stall)) {
+				t.Errorf("the log is stalled until %s after the fault took, want %s", s.until.Sub(began), stall)
 			}
 		})
 	}

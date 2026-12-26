@@ -20,6 +20,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -69,6 +71,9 @@ type sourceFreeze struct {
 	mu sync.Mutex
 	// thawAsked is set by the first claim. No freeze may begin after it.
 	thawAsked bool
+	// asked is when the freeze was asked for, which is where -freeze-timeout
+	// starts counting. Zero until then.
+	asked time.Time
 	// answered is nil until the freeze is asked for, and closed once that
 	// call has returned.
 	answered chan struct{}
@@ -88,7 +93,22 @@ func (f *sourceFreeze) begin() bool {
 		return false
 	}
 	f.answered = make(chan struct{})
+	f.asked = time.Now()
 	return true
+}
+
+// sinceAsked reports how long ago the freeze was asked for, and zero when it
+// never was. Read at the moment the thaw is sent, it is how long the guest was
+// kept: the time -freeze-timeout limits. It is the one thing the run has to
+// say about a freeze that took, and it is said after the thaw (see thawGuest
+// in run()).
+func (f *sourceFreeze) sinceAsked() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.asked.IsZero() {
+		return 0
+	}
+	return time.Since(f.asked)
 }
 
 // took records the answer of the freeze begin allowed. It reports true when
@@ -253,6 +273,16 @@ func guarded(doing string, fn func() error) func() error {
 //     the job is stopped by its mark (EnsureSourceIdle) and the checkpoint is
 //     undone from the intent recorded on the target (planCheckpointRecovery).
 //
+// NOTHING IS WRITTEN TO THE LOG FROM THE FREEZE TO THE THAW, here or in what
+// this is handed. The log is written as the run goes, and a write waits for as
+// long as whatever reads the log does not read: a full pipe, a paused
+// terminal, a disk that does not answer. A line written with the guest frozen
+// keeps it frozen for that long. So a freeze that took says nothing, the thaw
+// says nothing before it is sent, and one line after the thaw says both (see
+// thawGuest in run()). What freeze and start do log, on a refusal or a panic,
+// is written on the goroutine the limit gives up on, so it can cost the guest
+// the limit and no more.
+//
 // freeze is nil for a guest that is not to be frozen. It returns nil when the
 // freeze took and when it failed, since a guest that cannot be frozen is
 // copied anyway, and holds then says which. Such a guest has nothing to thaw
@@ -348,6 +378,41 @@ func injectLateFreezeAnswer(fault string, frozen bool, late time.Duration) {
 	trace.Warning("TEST FAULT late-freeze-answer: the guest is frozen, and nobody is told until the run has given up on the freeze and stopped waiting for its answer",
 		"answer_in_seconds", late.Seconds())
 	time.Sleep(late)
+}
+
+// testLogStall is how long -test=stalled-log keeps the run's log from taking
+// anything. Twice the default -freeze-timeout, so that a line written with the
+// guest frozen shows as a guest frozen for seconds. And well under
+// thawCallTimeout: once the guest is thawed, the line that says so waits like
+// every other, and must not make that thaw look as if it never answered.
+const testLogStall = 6 * time.Second
+
+// stalledLog is a log output that takes nothing until a moment has come, and
+// hands everything on to out from then. It stands for whatever reads the run's
+// log having stopped reading, which makes a write to the log wait.
+type stalledLog struct {
+	until time.Time
+	out   io.Writer
+}
+
+func (s stalledLog) Write(p []byte) (int, error) {
+	time.Sleep(time.Until(s.until))
+	return s.out.Write(p)
+}
+
+// injectLogStall is where -test=stalled-log takes effect: after a freeze that
+// took, and before anybody is told that it has. From then on, and for stall,
+// nothing this process logs gets through. Any other fault, no fault, and a
+// freeze that failed return at once.
+//
+// See libvirtsync.TestFaultStalledLog.
+func injectLogStall(fault string, frozen bool, stall time.Duration) {
+	if fault != libvirtsync.TestFaultStalledLog || !frozen {
+		return
+	}
+	trace.Warning("TEST FAULT stalled-log: the guest is frozen, and from now on nothing this run writes to its log gets through, as if whatever reads the log had stopped reading",
+		"stalled_seconds", stall.Seconds())
+	log.SetOutput(stalledLog{until: time.Now().Add(stall), out: log.Writer()})
 }
 
 // injectStartFault is where the two -test faults about the start of the backup

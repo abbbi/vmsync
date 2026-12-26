@@ -15225,8 +15225,9 @@ stage_relay_keepalive() {
 # still frozen after a start that failed, or a checkpoint and a backup job left
 # on the source by a start libvirt accepted and vmsync gave up on.
 #
-# Three faults, since nothing outside the process can make libvirt accept a
-# start and vmsync see it fail (libvirtsync.TestFaultFailBackupStart).
+# Six faults, since nothing outside the process can make libvirt accept a
+# start and vmsync see it fail (libvirtsync.TestFaultFailBackupStart), nor
+# choose the moment a freeze answers or a log stops being read.
 #
 #   32a  -test=stall-after-backup-start holds the run still right after the
 #        start. The source must show, right then, a backup job carrying this
@@ -15245,6 +15246,15 @@ stage_relay_keepalive() {
 #        until the run has stopped waiting for it. vmsync cannot thaw a guest
 #        whose freeze it has not heard of, so it leaves a thaw with libvirt,
 #        and that thaw is what gives the guest back. The rest as in 32b.
+#   32f  -test=stalled-log keeps the run's log from taking anything for six
+#        seconds from the moment the guest is frozen. A line written between
+#        the freeze and the thaw would keep the guest frozen that long, so the
+#        guest must be thawed within a second all the same, and the run
+#        complete.
+#
+# vmsync writes nothing to its log from the freeze to the thaw (32f is why), so
+# what tells that a guest was frozen and thawed is the one line it writes once
+# the thaw has answered, which also says how long it kept the guest.
 
 # frozen_start_watch LOG OUT -- wait for the run writing LOG to say it stands
 # still after its backup start, then write to OUT what the source shows right
@@ -15266,24 +15276,32 @@ frozen_start_watch() {
 }
 
 # frozen_start_thawed_before LOG MARKER -- whether the run froze its guest and
-# asked for the thaw before the first line holding MARKER.
-#   0  it did    1  it thawed later, or never    2  the guest was never frozen
+# says it thawed again before the first line holding MARKER.
+#   0  it does    1  it thawed later, or never    2  the guest was never frozen
 frozen_start_thawed_before() {
 	local log_file="$1" marker="$2" thaw_at mark_at
-	grep -q 'Successfully freezed file systems' "$log_file" 2>/dev/null || return 2
-	thaw_at="$(grep -n -m1 'thawing source filesystem' "$log_file" 2>/dev/null | cut -d: -f1)"
+	[ -r "$log_file" ] || return 2
+	! grep -q 'Filesystem freeze failed' "$log_file" || return 2
+	thaw_at="$(grep -n -m1 'source filesystems were frozen and are thawed again' "$log_file" 2>/dev/null | cut -d: -f1)"
 	mark_at="$(grep -n -m1 -- "$marker" "$log_file" 2>/dev/null | cut -d: -f1)"
 	[ -n "$thaw_at" ] && [ -n "$mark_at" ] && [ "$thaw_at" -lt "$mark_at" ]
 }
 
-# frozen_start_seconds_frozen LOG [FROM [TO]] -- how long the guest stayed
-# frozen, by the clock of the log's own lines: from the line holding FROM, the
-# freeze taking unless told otherwise, to the line holding TO, the thaw being
-# asked for. Nothing when either line is missing.
+# frozen_start_kept_ms LOG -- how long the run kept its guest, as it says once
+# the guest is thawed: from the freeze being asked for to the thaw being asked
+# for, in milliseconds. Nothing when the run does not say.
+frozen_start_kept_ms() {
+	sed -n 's/.*source filesystems were frozen and are thawed again freeze_to_thaw_ms=\([0-9][0-9]*\) .*/\1/p' "$1" 2>/dev/null | head -1
+}
+
+# frozen_start_seconds_frozen LOG FROM TO -- how long the guest stayed frozen,
+# by the clock of the log's own lines: from the line holding FROM to the line
+# holding TO. A line carries the moment vmsync asked for it to be written, also
+# when it got through later. Nothing when either line is missing.
 frozen_start_seconds_frozen() {
 	local log_file="$1" froze thawed
-	froze="$(grep -m1 -- "${2:-Successfully freezed file systems}" "$log_file" 2>/dev/null | cut -c1-19)"
-	thawed="$(grep -m1 -- "${3:-thawing source filesystem}" "$log_file" 2>/dev/null | cut -c1-19)"
+	froze="$(grep -m1 -- "$2" "$log_file" 2>/dev/null | cut -c1-19)"
+	thawed="$(grep -m1 -- "$3" "$log_file" 2>/dev/null | cut -c1-19)"
 	[ -n "$froze" ] && [ -n "$thawed" ] || return 0
 	printf '%s' "$(($(date -d "$thawed" +%s) - $(date -d "$froze" +%s)))"
 }
@@ -15306,7 +15324,7 @@ frozen_start_left_clean() {
 
 stage_frozen_start() {
 	log "=== Stage 32: a guest is frozen for the start of its backup, and no longer ==="
-	local sc=frozen-start ok rc before job newest want watch out frozen_for
+	local sc=frozen-start ok rc before job newest want watch out frozen_for kept
 
 	if [ "$DRY_RUN" = yes ]; then
 		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
@@ -15372,7 +15390,7 @@ stage_frozen_start() {
 		ungraded_row "$sc" "and the guest is thawed by then" N/A "the guest could not be frozen, so there was nothing to thaw. $(grep -m1 'Filesystem freeze failed' "$RUN_LOG" 2>/dev/null | sed 's/.*error=//' | tr ',' ';' | cut -c1-160)"
 	else
 		fo_check "$sc" "and the guest is thawed by then" "$rc" \
-			"$RUN_LOG does not ask for the thaw ('thawing source filesystem') before it says the run stands still, so the guest stayed frozen past the start of its backup"
+			"$RUN_LOG does not say the guest is thawed ('source filesystems were frozen and are thawed again') before it says the run stands still, so the guest stayed frozen past the start of its backup"
 	fi
 
 	# --- 32b: a start libvirt accepted, reported as refused -----------------
@@ -15387,7 +15405,7 @@ stage_frozen_start() {
 		ungraded_row "$sc" "refused: the guest is thawed before anything is cleaned up" N/A "the guest could not be frozen, so there was nothing to thaw"
 	else
 		fo_check "$sc" "refused: the guest is thawed before anything is cleaned up" "$rc" \
-			"$RUN_LOG does not ask for the thaw before 'stopping libvirt backup job', so the guest waited frozen on the cleanup of a start that had already failed"
+			"$RUN_LOG does not say the guest is thawed before 'stopping libvirt backup job', so the guest waited frozen on the cleanup of a start that had already failed"
 	fi
 	frozen_start_left_clean "$sc" "$before" refused
 
@@ -15400,11 +15418,11 @@ stage_frozen_start() {
 		if [ "$RUN_RC" != 0 ] && grep_q 'backup job had not started 3s after the freeze was asked for' "$RUN_LOG"; then ok=0; else ok=1; fi
 		fo_check "$sc" "slow: a start that does not return is given up on" "$ok" \
 			"exit=$RUN_RC, want a failure whose log says the 'backup job had not started 3s after the freeze was asked for'. $(log_reason "$RUN_LOG")"
-		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG")"
-		# Three seconds, and one more because the log's clock has whole seconds.
-		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 4 ]; then ok=0; else ok=1; fi
-		fo_check "$sc" "slow: the guest is thawed within three seconds of being frozen" "$ok" \
-			"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'Successfully freezed file systems' to 'thawing source filesystem'. Want 3, read as 4 at most"
+		kept="$(frozen_start_kept_ms "$RUN_LOG")"
+		# Three seconds, and one more for a host too busy to thaw on the dot.
+		if [ -n "$kept" ] && [ "$kept" -le 4000 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "slow: the guest is thawed within three seconds of its freeze being asked for" "$ok" \
+			"the thaw was asked for ${kept:-an unknown number of} ms after the freeze, as $RUN_LOG says once the guest is thawed ('freeze_to_thaw_ms'). Want 3000, and 4000 at most"
 	fi
 	frozen_start_left_clean "$sc" "$before" slow
 
@@ -15421,13 +15439,15 @@ stage_frozen_start() {
 	if grep_q 'source nbd port in use' "$RUN_LOG"; then ok=1; else ok=0; fi
 	fo_check "$sc" "slow-freeze: no backup job is started for a guest whose freeze is still out" "$ok" \
 		"$RUN_LOG says 'source nbd port in use', so a backup job was started although the run had given up on the freeze: that copy would not be the frozen disk"
-	if grep_q 'Successfully freezed file systems' "$RUN_LOG"; then
-		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG")"
-		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 1 ]; then ok=0; else ok=1; fi
-		fo_check "$sc" "slow-freeze: the guest is thawed as soon as its late freeze answers" "$ok" \
-			"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'Successfully freezed file systems' to 'thawing source filesystem'. A freeze that takes after the run gave up has nobody else to thaw it"
-	else
+	if grep_q 'Filesystem freeze failed' "$RUN_LOG"; then
 		ungraded_row "$sc" "slow-freeze: the guest is thawed as soon as its late freeze answers" N/A "the guest could not be frozen, so there was nothing to thaw"
+	else
+		kept="$(frozen_start_kept_ms "$RUN_LOG")"
+		# The fault holds the freeze back for two seconds, twice the limit, and
+		# the thaw has to follow the freeze's answer at once: one second more.
+		if [ -n "$kept" ] && [ "$kept" -le 3000 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "slow-freeze: the guest is thawed as soon as its late freeze answers" "$ok" \
+			"the thaw was asked for ${kept:-an unknown number of} ms after the freeze, as $RUN_LOG says once the guest is thawed ('freeze_to_thaw_ms'). The fault holds the freeze back for 2000 of them, so want 3000 at most. A freeze that takes after the run gave up has nobody else to thaw it"
 	fi
 	frozen_start_left_clean "$sc" "$before" slow-freeze
 
@@ -15446,18 +15466,46 @@ stage_frozen_start() {
 		# The fault does nothing for a guest that could not be frozen, and the
 		# run was an ordinary sync.
 		ungraded_row "$sc" "late-answer: a thaw is left with libvirt for a freeze that has not answered" N/A "the guest could not be frozen, so no freeze was out"
-		return 0
+	else
+		if [ "$RUN_RC" != 0 ] && grep_q "thaw queued behind the guest's freeze has run" "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "late-answer: a thaw is left with libvirt for a freeze that has not answered" "$ok" \
+			"exit=$RUN_RC, want a failure whose log says the 'thaw queued behind the guest's freeze has run'. Without that thaw nobody gives the guest back once vmsync has gone. $(log_reason "$RUN_LOG")"
+		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG" 'TEST FAULT late-freeze-answer' "thaw queued behind the guest's freeze has run")"
+		# One second of -freeze-timeout, two of waiting for the answer, and one
+		# more because the log's clock has whole seconds.
+		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 4 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "late-answer: that thaw gives the guest back within four seconds of its freeze" "$ok" \
+			"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'TEST FAULT late-freeze-answer' to 'thaw queued behind the guest's freeze has run'. Want 3, read as 4 at most"
+		frozen_start_left_clean "$sc" "$before" late-answer
 	fi
-	if [ "$RUN_RC" != 0 ] && grep_q "thaw queued behind the guest's freeze has run" "$RUN_LOG"; then ok=0; else ok=1; fi
-	fo_check "$sc" "late-answer: a thaw is left with libvirt for a freeze that has not answered" "$ok" \
-		"exit=$RUN_RC, want a failure whose log says the 'thaw queued behind the guest's freeze has run'. Without that thaw nobody gives the guest back once vmsync has gone. $(log_reason "$RUN_LOG")"
-	frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG" 'TEST FAULT late-freeze-answer' "thaw queued behind the guest's freeze has run")"
-	# One second of -freeze-timeout, two of waiting for the answer, and one
-	# more because the log's clock has whole seconds.
-	if [ -n "$frozen_for" ] && [ "$frozen_for" -le 4 ]; then ok=0; else ok=1; fi
-	fo_check "$sc" "late-answer: that thaw gives the guest back within four seconds of its freeze" "$ok" \
-		"frozen for ${frozen_for:-an unknown number of} seconds by the clock of $RUN_LOG's own lines, from 'TEST FAULT late-freeze-answer' to 'thaw queued behind the guest's freeze has run'. Want 3, read as 4 at most"
-	frozen_start_left_clean "$sc" "$before" late-answer
+
+	# --- 32f: a log that takes nothing while the guest is frozen -------------
+	#
+	# vmsync writes its log as it goes, and a write waits for as long as
+	# whatever reads the log does not read: a full pipe, a paused terminal, a
+	# disk that does not answer. A line written between the freeze and the thaw
+	# would keep the guest frozen for that long, so vmsync writes none there.
+	# Under the fault its log takes nothing for six seconds from the moment the
+	# guest is frozen, and the guest has to be given back at once all the same.
+	# The line that says so is the clock: it carries the moment vmsync asked
+	# for it to be written, which is right after the thaw answered.
+	bench_sync "$sc" stalled-log -test=stalled-log -verify=fast
+	if grep_q 'unknown -test fault' "$RUN_LOG"; then
+		fo_check "$sc" "stalled-log: a run can have its log stalled while its guest is frozen" 1 \
+			"this vmsync does not know -test=stalled-log, so whether it writes to its log with a guest frozen cannot be shown. $(log_reason "$RUN_LOG")"
+	elif grep_q 'Filesystem freeze failed' "$RUN_LOG"; then
+		ungraded_row "$sc" "stalled-log: the guest is thawed within a second, while its log takes nothing" N/A "the guest could not be frozen, so no line could keep it frozen"
+	else
+		if bench_sync_ok && grep_q 'TEST FAULT stalled-log' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "stalled-log: a run whose log takes nothing while its guest is frozen completes and verifies" "$ok" \
+			"exit=$RUN_RC, and the fault took only if $RUN_LOG says 'TEST FAULT stalled-log'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		frozen_for="$(frozen_start_seconds_frozen "$RUN_LOG" 'TEST FAULT stalled-log' 'source filesystems were frozen and are thawed again')"
+		# The start of a backup job takes a fraction of a second: one second,
+		# since the log's clock has whole seconds.
+		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 1 ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "stalled-log: the guest is thawed within a second, while its log takes nothing" "$ok" \
+			"thawed ${frozen_for:-an unknown number of} seconds after its freeze by the clock of $RUN_LOG's own lines, from 'TEST FAULT stalled-log' to 'source filesystems were frozen and are thawed again'. The log took nothing for six seconds from the first of them: a line vmsync writes between the freeze and the thaw keeps the guest frozen for as long"
+	fi
 }
 
 stage_pattern() {

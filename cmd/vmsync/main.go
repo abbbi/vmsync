@@ -3983,9 +3983,17 @@ func run(cfg syncConfig) (runErr error) {
 	// thawGuest thaws the source guest. It is called by whoever sourceFreeze
 	// told to, and records what came of it (thawTracker): a guest left frozen is
 	// the one outcome of a run that somebody has to act on at once.
+	//
+	// NOTHING IS LOGGED UNTIL THE THAW HAS ANSWERED. A log write waits for as
+	// long as whatever reads the log does not read, and a line written here
+	// before the thaw would keep the guest frozen for that long (see
+	// freezeStartThaw). That the guest was frozen, why it was thawed and how
+	// long it was kept are said in one line once it runs again.
 	thawGuest := func(trigger string) {
-		trace.Info("thawing source filesystem", "trigger", trigger)
 		if err := callOnSrcDom("thaw source filesystem", thawCallTimeout, func() error {
+			// Read as the thaw is sent: from the freeze being asked for to
+			// the thaw being asked for is the time -freeze-timeout limits.
+			freezeToThaw := srcFreeze.sinceAsked()
 			// Runs on the goroutine callWithTimeout started, which
 			// OUTLIVES the timeout. So this may report back long after
 			// the call was given up on -- and when it does, it is the
@@ -4000,7 +4008,12 @@ func run(cfg syncConfig) (runErr error) {
 				}
 				return nil
 			}
-			if setThawState(thawOK) {
+			// Recorded before it is said, so that a log nobody reads cannot
+			// keep a thaw that took from counting.
+			resolvedTimeout := setThawState(thawOK)
+			trace.Info("the source filesystems were frozen and are thawed again",
+				"freeze_to_thaw_ms", freezeToThaw.Milliseconds(), "trigger", trigger)
+			if resolvedTimeout {
 				// The retraction. Without this the journal carries an
 				// ERROR saying the guest may be frozen and, a few lines
 				// later, an INFO saying it thawed, with nothing to tell
@@ -6292,6 +6305,7 @@ func run(cfg syncConfig) (runErr error) {
 			injectFreezeFault(cfg.TestFault, freezeTimeout)
 			err := srcDom.FSFreeze(nil, 0)
 			injectLateFreezeAnswer(cfg.TestFault, err == nil, lateFreezeAnswerAfter(freezeTimeout))
+			injectLogStall(cfg.TestFault, err == nil, testLogStall)
 			if srcFreeze.took(err == nil) {
 				// Whoever wanted this guest thawed stopped waiting before the
 				// freeze answered, so nobody else is going to thaw it.
@@ -6313,7 +6327,9 @@ func run(cfg syncConfig) (runErr error) {
 				setFreezeFailed()
 				return nil
 			}
-			trace.Info("Successfully freezed file systems using guest agent")
+			// A FREEZE THAT TOOK IS NOT LOGGED. The guest is frozen from here
+			// until thawGuest has thawed it, and a log write can wait. thawGuest
+			// says that the guest was frozen, once it is not.
 			if !srcFreeze.holds() {
 				return errors.New("the guest was thawed again before its backup job could start, so this run stops here and nothing is copied")
 			}

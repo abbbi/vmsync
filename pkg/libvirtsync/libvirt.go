@@ -310,11 +310,26 @@ const (
 	//
 	// It does nothing for a guest that could not be frozen.
 	TestFaultLateFreezeAnswer = "late-freeze-answer"
+
+	// TestFaultStalledLog keeps this run's log from taking anything for six
+	// seconds, from the moment the guest's freeze has taken.
+	//
+	// It stands for whatever reads the log having stopped reading while the
+	// guest is frozen: a full pipe, a paused terminal, a journal or a disk
+	// that does not answer. A log write waits for as long as that lasts, so a
+	// line written between the freeze and the thaw would keep the guest
+	// frozen with it, and nothing outside the process can stop reading at
+	// exactly that moment. The run has to thaw the guest at once all the
+	// same, and complete: what it has to say about the freeze, it says after
+	// the thaw.
+	//
+	// It does nothing for a guest that could not be frozen.
+	TestFaultStalledLog = "stalled-log"
 )
 
 // TestFaults is every accepted -test value, for validation and for the flag's
 // own help text.
-var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap, TestFaultStallAfterBackupStart, TestFaultFailBackupStart, TestFaultSlowBackupStart, TestFaultSlowFreeze, TestFaultLateFreezeAnswer}
+var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap, TestFaultStallAfterBackupStart, TestFaultFailBackupStart, TestFaultSlowBackupStart, TestFaultSlowFreeze, TestFaultLateFreezeAnswer, TestFaultStalledLog}
 
 // ValidateTestFault reports whether name is an injectable fault. "" is valid
 // and means no injection.
@@ -1846,11 +1861,11 @@ func ThawFs(srcDom *libvirt.Domain, freezed bool) (failed bool) {
 	var lastErr error
 	for attempt := 1; attempt <= thawAttempts; attempt++ {
 		if err := srcDom.FSThaw(nil, 0); err == nil {
+			// A thaw that takes at once is said by the caller, in the line
+			// that also says how long the guest was kept frozen.
 			if attempt > 1 {
 				trace.Warning("thawed the source filesystems, but only after a retry -- the guest agent did not answer the first attempt",
 					"attempts", attempt)
-			} else {
-				trace.Info("Successfully thawed file systems using guest agent")
 			}
 			return false
 		} else {

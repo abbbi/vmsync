@@ -2168,26 +2168,37 @@ libvirt call, and freezes the guest around that call only.
 Whether the copy is the frozen disk cannot be seen from a harness: the order
 that gets it right and the order that gets it wrong differ by what a guest
 writes within a few milliseconds. vmsync's own tests pin that order
-(`cmd/vmsync/frozenstartwiring_test.go`, `cmd/vmsync/startthenthaw_test.go`).
-This stage looks at what the guest and the source are left with, using five
+(`cmd/vmsync/frozenstartwiring_test.go`, `cmd/vmsync/sourcefreeze_test.go`).
+This stage looks at what the guest and the source are left with, using six
 faults:
 
 | phase | `-test=` | what must hold |
 |---|---|---|
 | 32a | `stall-after-backup-start` | while the run stands still, the source shows a backup job carrying this run's mark, for a checkpoint this run made, and the guest is already thawed. The run then completes and verifies |
 | 32b | `fail-backup-start` | the run fails. The guest is thawed before anything is cleaned up, no backup job and no checkpoint of that run stay on the source, and the next sync is incremental and verifies |
-| 32c | `slow-backup-start` | the run gives up. The guest is thawed within three seconds of being frozen, the source is left as in 32b, and the next sync is incremental and verifies |
+| 32c | `slow-backup-start` | the run gives up. The guest is thawed within three seconds of its freeze being asked for, the source is left as in 32b, and the next sync is incremental and verifies |
 | 32d | `slow-freeze`, with `-freeze-timeout 1` | the run gives up after one second, without starting a backup job. The guest is thawed as soon as its late freeze answers, the source is left as in 32b, and the next sync is incremental and verifies |
 | 32e | `late-freeze-answer`, with `-freeze-timeout 1` | the run gives up on a freeze it never hears of in time, and leaves a thaw with libvirt. That thaw gives the guest back within four seconds of its freeze, the source is left as in 32b, and the next sync is incremental and verifies |
+| 32f | `stalled-log` | the run's log takes nothing for six seconds from the moment the guest is frozen. The guest is thawed within a second all the same, and the run completes and verifies |
 
 **A guest without an agent cannot be frozen.** The checks about the thaw, and
 the limit of 32c, are recorded as `N/A` there, and everything else still runs.
-32c is the one phase that says nothing without a guest agent.
+32c, 32e and 32f say nothing without a guest agent.
 
 The first three faults take effect once libvirt has accepted the start; the
-fourth right before the freeze is asked for; the fifth right after it has
-taken. 32e keeps the guest frozen for about three seconds, which is the
-longest this stage holds it.
+fourth right before the freeze is asked for; the fifth and the sixth right
+after it has taken. 32e keeps the guest frozen for about three seconds, which
+is the longest this stage holds it.
+
+**How the stage reads a thaw.** vmsync writes nothing to its log from the
+freeze to the thaw, because a log write waits for as long as whatever reads
+the log does not read. What tells that a guest was frozen and thawed is the
+one line written once the thaw has answered, *the source filesystems were
+frozen and are thawed again*, which carries how long the guest was kept
+(`freeze_to_thaw_ms`). 32c and 32d read that figure. 32f is what the silence is
+for: under its fault a line written with the guest frozen keeps it frozen for
+six seconds. Its clock is the log itself, since a line carries the moment vmsync
+asked for it to be written, also when it got through later.
 
 32e shows that vmsync leaves the thaw. That libvirt keeps such a thaw waiting
 behind a freeze for thirty seconds, and runs it for a client that has gone,
