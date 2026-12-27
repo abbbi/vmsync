@@ -433,10 +433,14 @@ func TestFreezeStartThawGivesUpOnAStartThatDoesNotAnswer(t *testing.T) {
 	if !errors.Is(err, ErrCallTimedOut) {
 		t.Fatalf("err = %v, want one that wraps ErrCallTimedOut: the source handle may still be in use", err)
 	}
-	for _, say := range []string{"60ms", "-freeze-timeout", "thawed", "nothing was copied", "backup job had not started"} {
+	for _, say := range []string{"60ms", "-freeze-timeout", "thaw was asked for", "nothing was copied", "backup job had not started"} {
 		if !strings.Contains(err.Error(), say) {
 			t.Errorf("err lacks %q: %v", say, err)
 		}
+	}
+	// What came of the thaw is not known here: withThawFailure says it.
+	if strings.Contains(err.Error(), "was thawed") {
+		t.Errorf("err says the guest was thawed, which nobody knows yet: %v", err)
 	}
 }
 
@@ -606,7 +610,9 @@ func TestWithThawFailure(t *testing.T) {
 		{name: "a failed run that thawed its guest keeps its own error", runErr: copyFailed, thaw: thawOK,
 			wantIs: copyFailed, wantNotIs: errThawFailed, wantSilent: []string{"FROZEN", "domfsthaw"}},
 		{name: "a run that succeeded and left its guest frozen fails", thaw: thawRefused,
-			wantIs: errThawFailed, wantSays: []string{"still FROZEN", "virsh domfsthaw", "The copy itself completed"}},
+			wantIs: errThawFailed, wantSays: []string{"still FROZEN", "every thaw failed", "on new ones", "virsh domfsthaw", "The copy itself completed"},
+			// It may be the connection that failed, with the agent never asked.
+			wantSilent: []string{"agent refused"}},
 		{name: "a run that succeeded and never saw the thaw answer fails too", thaw: thawTimedOut,
 			wantIs: errThawFailed, wantSays: []string{"has not answered", "may still be frozen", "virsh domfsthaw"}, wantSilent: []string{"still FROZEN"}},
 		{name: "a failed run that left its guest frozen says both, and stays the failure it was", runErr: copyFailed, thaw: thawRefused,

@@ -218,7 +218,7 @@ func withThawFailure(runErr error, thaw thawState) error {
 	var what string
 	switch thaw {
 	case thawRefused:
-		what = "the source guest's filesystems are still FROZEN: the guest agent refused every thaw. Run virsh domfsthaw against it"
+		what = "the source guest's filesystems are still FROZEN: every thaw failed, on this run's connection to the source and on new ones. Run virsh domfsthaw against it"
 	case thawTimedOut:
 		what = "the thaw of the source guest's filesystems has not answered, so they may still be frozen. Check the guest, and run virsh domfsthaw against it if they are"
 	default:
@@ -318,7 +318,7 @@ func freezeStartThaw(limit time.Duration, freeze func() error, holds func() bool
 		thaw("the backup job has started")
 	case errors.Is(err, ErrCallTimedOut):
 		thaw("the backup job did not start in time")
-		return fmt.Errorf("the backup job had not started %s after the freeze was asked for (-freeze-timeout), so the guest was thawed and nothing was copied: a frozen guest is not kept waiting. Something else is holding the source domain or its storage; sync again once it has finished: %w", limit, err)
+		return fmt.Errorf("the backup job had not started %s after the freeze was asked for (-freeze-timeout), so the guest's thaw was asked for and nothing was copied: a frozen guest is not kept waiting. Something else is holding the source domain or its storage; sync again once it has finished: %w", limit, err)
 	default:
 		thaw("starting the backup job failed")
 	}
