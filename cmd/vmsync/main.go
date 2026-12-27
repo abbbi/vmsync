@@ -1605,8 +1605,9 @@ const (
 	// state is superseded if that goroutine reports back before the run
 	// writes its result.
 	thawTimedOut
-	// thawRefused: the call completed and the guest agent refused every
-	// attempt. The guest IS frozen and stays frozen until a person acts.
+	// thawRefused: the call completed and every attempt failed, on this run's
+	// connection to the source and on new ones (libvirtsync.ThawFs). The
+	// guest IS frozen and stays frozen until a person acts.
 	thawRefused
 )
 
@@ -3998,7 +3999,10 @@ func run(cfg syncConfig) (runErr error) {
 			// OUTLIVES the timeout. So this may report back long after
 			// the call was given up on -- and when it does, it is the
 			// authoritative answer and supersedes the timeout.
-			if libvirtsync.ThawFs(srcDom, true) {
+			//
+			// ThawFs asks on srcDom first and, when that fails, on new
+			// connections to the source: this run's own may be closed.
+			if libvirtsync.ThawFs(srcDom, cfg.SourceURI, cfg.SourceDomain) {
 				if setThawState(thawRefused) {
 					// The timeout above resolved, and badly. Said out
 					// loud so the journal does not leave an operator to

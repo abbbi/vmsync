@@ -1199,7 +1199,7 @@ func TestThawTrackerReportsWhenItResolvesATimeout(t *testing.T) {
 		{"a late success resolves it", thawTimedOut, thawOK, true},
 		{"a late refusal resolves it too", thawTimedOut, thawRefused, true},
 		// Nothing was given up on, so there is nothing to retract and no line
-		// to print -- ThawFs already logs its own success.
+		// to print beyond the one that says the guest is thawed.
 		{"a prompt success resolves nothing", thawUnknown, thawOK, false},
 		{"a prompt refusal resolves nothing", thawUnknown, thawRefused, false},
 		// The timeout arriving after a known answer is dropped entirely, so

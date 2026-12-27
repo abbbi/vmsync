@@ -1217,6 +1217,24 @@ func ResumeDomainViaReconnect(sourceURI, domainName string) error {
 	return dom.Resume()
 }
 
+// thawViaReconnect is the thaw's counterpart to the three helpers above, and
+// what ThawFs asks once the run's own connection has failed it. Of everything
+// a run can leave on the source this is the worst: a guest left frozen blocks
+// on every write until somebody thaws it by hand.
+func thawViaReconnect(sourceURI, domainName string) error {
+	mgr, err := Connect(sourceURI)
+	if err != nil {
+		return fmt.Errorf("reconnect source libvirt: %w", err)
+	}
+	defer mgr.Close()
+	dom, err := mgr.LookupDomain(domainName)
+	if err != nil {
+		return fmt.Errorf("lookup domain %s on reconnect: %w", domainName, err)
+	}
+	defer dom.Free()
+	return dom.FSThaw(nil, 0)
+}
+
 func (m *Manager) Close() error {
 	if m == nil || m.Conn == nil {
 		return nil
@@ -1831,12 +1849,13 @@ func DefineDomain(target *Manager, targetDomainName string, sourceDomainXML stri
 	return dom.Free()
 }
 
-// thawAttempts and thawRetryDelay bound the retry. Short and few: the caller
-// is often a signal handler on its way out, and a guest agent that has not
-// answered twice a second apart is not going to answer on the third try
-// either -- at which point saying so loudly beats blocking the unwind.
+// thawRetries and thawRetryDelay bound what follows a thaw that failed on the
+// run's own connection: that many more, each on a connection of its own, the
+// first at once and the others this far apart. Short and few: the caller is
+// often a signal handler on its way out, and a guest that still cannot be
+// thawed two seconds on needs a person, who is better told now than later.
 const (
-	thawAttempts   = 3
+	thawRetries    = 3
 	thawRetryDelay = time.Second
 )
 
@@ -1848,38 +1867,60 @@ const (
 // somebody thaws it by hand. That is not a degraded backup, it is a hung
 // production VM -- caused by a run that otherwise reports success.
 //
-// The realistic failure is a guest agent that is momentarily busy or was
-// restarted mid-run, which a second attempt clears. Retrying an unfreeze is
-// safe in a way retrying most things is not: FSThaw is idempotent, and
-// thawing something already thawed is a no-op rather than an escalation.
+// The first attempt is made on the run's own connection, through srcDom. Every
+// further one is made on a connection of its own (thawViaReconnect), because a
+// thaw fails for two reasons and a new connection serves both:
+//
+//   - the guest agent was busy or was being restarted, which asking again
+//     clears, on any connection;
+//   - the run's connection is closed, which is what a restart of the libvirt
+//     daemon does to it. A closed connection does not come back, so asking
+//     again on it cannot work.
+//
+// Asking again is safe in a way retrying most things is not: thawing a guest
+// that is already thawed succeeds and changes nothing, so a thaw whose answer
+// was lost with its connection can be asked for a second time.
 //
 // Returns true when the filesystems are still frozen after every attempt.
-func ThawFs(srcDom *libvirt.Domain, freezed bool) (failed bool) {
-	if !freezed {
+func ThawFs(srcDom *libvirt.Domain, sourceURI, domainName string) (failed bool) {
+	return thawWithRetries(
+		func() error { return srcDom.FSThaw(nil, 0) },
+		func() error { return thawViaReconnect(sourceURI, domainName) },
+		time.Sleep)
+}
+
+// thawWithRetries is ThawFs with its two thaws and its pause handed in, so
+// that the order of the attempts can be tested without a guest.
+//
+// own is asked once. When it fails, fresh is asked up to thawRetries times: at
+// once, since nothing is gained by waiting on a connection that is closed, and
+// thawRetryDelay apart from then on. That pause is what a restarted libvirt
+// daemon needs: it has the guest back a moment before it has the guest's agent
+// back, and refuses a thaw asked in between.
+//
+// A thaw that takes on own is not logged here: the caller says it, in the line
+// that also says how long the guest was kept frozen (thawGuest in cmd/vmsync).
+func thawWithRetries(own, fresh func() error, pause func(time.Duration)) (failed bool) {
+	err := own()
+	if err == nil {
 		return false
 	}
-	var lastErr error
-	for attempt := 1; attempt <= thawAttempts; attempt++ {
-		if err := srcDom.FSThaw(nil, 0); err == nil {
-			// A thaw that takes at once is said by the caller, in the line
-			// that also says how long the guest was kept frozen.
-			if attempt > 1 {
-				trace.Warning("thawed the source filesystems, but only after a retry -- the guest agent did not answer the first attempt",
-					"attempts", attempt)
-			}
+	trace.Warning("filesystem thaw failed on this run's connection to the source; asking again on a new connection", "error", err)
+	for attempt := 1; attempt <= thawRetries; attempt++ {
+		if attempt > 1 {
+			pause(thawRetryDelay)
+		}
+		if err = fresh(); err == nil {
+			trace.Warning("thawed the source filesystems on a new connection to the source, after the thaw had failed on this run's own",
+				"attempt", attempt)
 			return false
-		} else {
-			lastErr = err
-			trace.Warning("filesystem thaw attempt failed", "attempt", attempt, "of", thawAttempts, "error", err)
 		}
-		if attempt < thawAttempts {
-			time.Sleep(thawRetryDelay)
-		}
+		trace.Warning("filesystem thaw failed on a new connection to the source", "attempt", attempt, "of", thawRetries, "error", err)
 	}
 	// Error, not Warning. The guest is left with its filesystems frozen: it
 	// will accept no writes until a person runs `virsh domfsthaw` against it.
 	trace.Error("FILESYSTEM THAW FAILED: this guest's filesystems are still FROZEN and it will block on every write until somebody thaws it by hand (virsh domfsthaw). This is not a problem with the copy -- it is a problem with the source VM",
-		"attempts", thawAttempts, "error", lastErr)
+		"attempts", 1+thawRetries, "error", err)
 	return true
 }
 

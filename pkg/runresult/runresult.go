@@ -81,7 +81,7 @@ type Result struct {
 	// now, after this process exited, and will block on every write until
 	// somebody thaws it by hand.
 	//
-	// CERTAIN: the thaw call completed and the guest agent refused it.
+	// CERTAIN: the thaw call completed and every attempt failed.
 	FSThawFailed bool `json:"fsthaw_failed,omitempty"`
 	// FSThawTimedOut says the thaw call did not come back before vmsync gave
 	// up waiting, and had not reported in by the time this file was written.

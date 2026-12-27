@@ -463,6 +463,30 @@ func TestNothingIsLoggedFromTheFreezeToTheThaw(t *testing.T) {
 	}
 }
 
+// The thaw is handed the source's URI and the domain's name beside the run's
+// own handle on it. That connection may be closed by the time the guest has to
+// be thawed, which is what a restart of the libvirt daemon does to it, and
+// libvirtsync.ThawFs then asks again on a new one.
+func TestTheThawCanAskAgainOnANewConnection(t *testing.T) {
+	var thaw *ast.CallExpr
+	ast.Inspect(closureNamed(t, "thawGuest").Body, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && exprText(c.Fun) == "libvirtsync.ThawFs" {
+			thaw = c
+		}
+		return true
+	})
+	if thaw == nil {
+		t.Fatal("thawGuest does not call libvirtsync.ThawFs")
+	}
+	var args []string
+	for _, a := range thaw.Args {
+		args = append(args, exprText(a))
+	}
+	if got, want := strings.Join(args, ", "), "srcDom, cfg.SourceURI, cfg.SourceDomain"; got != want {
+		t.Errorf("thawGuest calls libvirtsync.ThawFs(%s), want (%s): a thaw asked again anywhere else than on the source domain thaws nothing, or another guest", got, want)
+	}
+}
+
 // thawSource is what the signal handler, the freeze timeout and run() all call.
 func TestThawSourceAsksTheTrackerWhoThaws(t *testing.T) {
 	var thaw *ast.FuncLit

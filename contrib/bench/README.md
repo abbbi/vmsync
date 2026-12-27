@@ -2180,10 +2180,11 @@ faults:
 | 32d | `slow-freeze`, with `-freeze-timeout 1` | the run gives up after one second, without starting a backup job. The guest is thawed as soon as its late freeze answers, the source is left as in 32b, and the next sync is incremental and verifies |
 | 32e | `late-freeze-answer`, with `-freeze-timeout 1` | the run gives up on a freeze it never hears of in time, and leaves a thaw with libvirt. That thaw gives the guest back within four seconds of its freeze, the source is left as in 32b, and the next sync is incremental and verifies |
 | 32f | `stalled-log` | the run's log takes nothing for six seconds from the moment the guest is frozen. The guest is thawed within a second all the same, and the run completes and verifies |
+| 32g | `slow-backup-start`, with the run's connection to the source closed meanwhile | the guest's own agent says it is thawed after the run, and the run says it thawed the guest on a new connection. The source is left as in 32b, and the next sync is incremental and verifies |
 
 **A guest without an agent cannot be frozen.** The checks about the thaw, and
 the limit of 32c, are recorded as `N/A` there, and everything else still runs.
-32c, 32e and 32f say nothing without a guest agent.
+32c, 32e, 32f and 32g say nothing without a guest agent.
 
 The first three faults take effect once libvirt has accepted the start; the
 fourth right before the freeze is asked for; the fifth and the sixth right
@@ -2205,9 +2206,31 @@ behind a freeze for thirty seconds, and runs it for a client that has gone,
 is libvirt's own behaviour: it was measured once on a guest whose freeze took
 45 seconds, and is not something a bench can stage on a healthy guest.
 
+**32g closes the run's connection to the source while the guest is frozen.**
+vmsync thaws over the connection it opened, and a closed connection does not
+come back: a thaw asked on it fails however often it is asked, so vmsync asks
+again on a new one. What closes a run's connection is a restart of the libvirt
+daemon, which the bench cannot do to a hypervisor that is in use. It has the
+daemon close that one connection instead, with `virt-admin client-disconnect`,
+which the run cannot tell from a restart. The run is found among the daemon's
+clients by its process, the one started with `-test=slow-backup-start`, and no
+other client is touched. The fault only holds the guest frozen long enough for
+this, as in 32c.
+
+The verdict comes from the guest's own agent (`guest-fsfreeze-status`), not
+from what the run says: a guest that is not thawed fails the phase whatever
+else happened, and the stage then thaws it itself. 32g is recorded as `N/A`
+where it cannot be staged: `virt-admin` is missing or reaches no daemon, the
+source is not on this machine (`SOURCE_URI` is not `qemu:///system` or
+`qemu:///session`), or the connection was closed only after the guest had
+been thawed. It does not show the other half of a restart, a daemon that has
+the guest back before it has the guest's agent back: that is covered by
+vmsync's own tests (`pkg/libvirtsync/thawfs_test.go`) and was measured on a
+daemon that was really ended.
+
 It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
 running), a running source and a shut-off target, and it stands down when a
-backup job is already running on the source. About two minutes.
+backup job is already running on the source. About two and a half minutes.
 
 ```bash
 ./bench.sh --stages frozen-start

@@ -3550,6 +3550,9 @@ eval "$(extract "$BENCH" frozen_start_thawed_before)"
 eval "$(extract "$BENCH" frozen_start_kept_ms)"
 eval "$(extract "$BENCH" frozen_start_seconds_frozen)"
 eval "$(extract "$BENCH" frozen_start_left_clean)"
+eval "$(extract "$BENCH" frozen_start_admin_uri)"
+eval "$(extract "$BENCH" frozen_start_close_connection)"
+eval "$(extract "$BENCH" frozen_start_guest_state)"
 eval "$(extract "$BENCH" stage_frozen_start)"
 log() { :; }
 warn() { :; }
@@ -3589,6 +3592,162 @@ check "or the first" "" \
 unset -f s32_before
 unset s32_nofreeze s32_fault s32_thaw s32_mark s32_log
 
+# HOW THE STAGE CLOSES A RUN'S CONNECTION, against a libvirt daemon that is
+# played. What is played is set by variables:
+#   S32_DAEMON  virtqemud | libvirtd | none   the daemon that answers virt-admin
+#   S32_MODE    system | session              and the instance it serves
+#   S32_CLOSES  yes | no                      whether it closes a connection
+#                                             when told to
+# Its clients are the lines of $s32_clients, "ID PID" each, a PID of - for a
+# client that came over the network and has none, and of ! for one the daemon
+# will not tell of. What it was told to close is appended to $s32_closed.
+s32_clients="$WORK/s32-clients"
+s32_closed="$WORK/s32-closed"
+virt-admin() {
+	local uri="$2" verb="$3" server="$4" want="${5:-}" id pid
+	[ "$1" = -c ] || return 2
+	[ "$uri" = "${S32_DAEMON:-virtqemud}:///${S32_MODE:-system}" ] && [ "$server" = "${S32_DAEMON:-virtqemud}" ] || return 1
+	case "$verb" in
+	client-list)
+		printf ' Id   Transport   Connected since\n--------------------------------------------------\n'
+		while read -r id pid; do
+			printf ' %-4s unix        2026-12-27 10:00:00+0100\n' "$id"
+		done <"$s32_clients"
+		;;
+	client-info)
+		while read -r id pid; do
+			[ "$id" = "$want" ] || continue
+			[ "$pid" != '!' ] || return 1
+			printf 'id             : %s\nconnection_time: 2026-12-27 10:00:00+0100\ntransport      : unix\nreadonly       : no\n' "$id"
+			[ "$pid" = - ] || printf 'unix_user_id   : 0\nunix_user_name : root\nunix_process_id: %s\n' "$pid"
+		done <"$s32_clients"
+		;;
+	client-disconnect)
+		[ "${S32_CLOSES:-yes}" = yes ] || return 1
+		printf '%s %s %s\n' "$uri" "$server" "$want" >>"$s32_closed"
+		;;
+	esac
+}
+# s32_process ARG -- start a process with ARG on its command line, which stays
+# until it is killed, and print its process id once the command line shows.
+s32_process() {
+	bash -c 'kill -STOP $$' vmsync -source-domain s32 "$1" >/dev/null 2>&1 &
+	local pid=$! i=0
+	until tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep -q -- " $1 "; do
+		sleep 0.02
+		i=$((i + 1))
+		[ "$i" -lt 250 ] || break
+	done
+	echo "$pid"
+}
+s32_end() {
+	kill -KILL "$@" 2>/dev/null
+	wait "$@" 2>/dev/null
+}
+
+SOURCE_URI=qemu:///system
+: >"$s32_clients"
+check "the daemon behind a local system URI, of separate daemons" "virtqemud:///system" "$(frozen_start_admin_uri)"
+check "of one daemon" "libvirtd:///system" "$(S32_DAEMON=libvirtd frozen_start_admin_uri)"
+check "the daemon behind a local session URI" "virtqemud:///session" "$(SOURCE_URI=qemu:///session S32_MODE=session frozen_start_admin_uri)"
+check "a session URI does not find the system daemon" "" "$(SOURCE_URI=qemu:///session frozen_start_admin_uri)"
+check "no daemon that virt-admin reaches: none" "" "$(S32_DAEMON=none frozen_start_admin_uri)"
+check "a source on another machine: none" "" "$(SOURCE_URI=qemu+ssh://root@elsewhere/system frozen_start_admin_uri)"
+
+# The run to close is the process started with the fault. Beside it: another
+# vmsync, a process whose argument only begins like the fault, a client with no
+# process id, one whose process has gone, and one the daemon will not tell of.
+s32_run="$(s32_process -test=slow-backup-start)"
+s32_other="$(s32_process -test=slow-freeze)"
+s32_near="$(s32_process -test=slow-backup-starts)"
+printf '%s\n' "11 $s32_other" "12 $s32_run" "13 -" "14 $s32_near" "15 2999999999" "16 !" >"$s32_clients"
+s32_log="$WORK/s32-close.log"
+s32_out="$WORK/s32-close.out"
+s32_says='2026/12/27 10:00:00 WARNING TEST FAULT slow-backup-start: libvirt has started the backup job'
+# s32_ended PID -- wait for the watcher PID, and end it when it is still there
+# after five seconds: one that waits for a line that never comes waits for ten
+# minutes.
+s32_ended() {
+	local n=0
+	while kill -0 "$1" 2>/dev/null && [ "$n" -lt 50 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	kill "$1" 2>/dev/null
+	wait "$1" 2>/dev/null
+}
+# s32_watcher -- the watcher, under the shell options bench.sh runs with: a
+# command that fails there ends it, and it would close nothing.
+s32_watcher() {
+	(
+		set -euo pipefail
+		frozen_start_close_connection "$s32_log" "${S32_DAEMON:-virtqemud}:///system" "$s32_out"
+	) &
+}
+# s32_close -- what closing does for a run that says its guest is frozen
+s32_close() {
+	rm -f "$s32_out"
+	: >"$s32_closed"
+	echo "$s32_says" >"$s32_log"
+	s32_watcher
+	s32_ended $!
+	printf '%s|%s' "$(cat "$s32_out" 2>/dev/null)" "$(tr '\n' ';' <"$s32_closed")"
+}
+check "the run's connection is closed, and no other client's" \
+	"closed=1|virtqemud:///system virtqemud 12;" "$(s32_close)"
+check "the server asked is the daemon's own name" \
+	"closed=1|libvirtd:///system libvirtd 12;" "$(S32_DAEMON=libvirtd s32_close)"
+check "a daemon that will not close it: none closed, and said so" "closed=0|" "$(S32_CLOSES=no s32_close)"
+printf '%s\n' "11 $s32_other" "13 -" "14 $s32_near" >"$s32_clients"
+check "a run that is not among the clients: none closed" "closed=0|" "$(s32_close)"
+printf '%s\n' "11 $s32_other" "12 $s32_run" >"$s32_clients"
+# It waits for the run to say that its guest is frozen, and acts on that line once.
+rm -f "$s32_out"
+: >"$s32_closed"
+: >"$s32_log"
+s32_watcher
+s32_watch=$!
+sleep 0.5
+check "nothing is closed before the run says its guest is frozen" "|" \
+	"$(cat "$s32_out" 2>/dev/null)|$(cat "$s32_closed")"
+echo "$s32_says" >>"$s32_log"
+s32_ended "$s32_watch"
+check "and it is once the run does, once" "closed=1|virtqemud:///system virtqemud 12" \
+	"$(cat "$s32_out" 2>/dev/null)|$(cat "$s32_closed")"
+check "the watcher gives up on a run that never says so" 1 \
+	"$(extract "$BENCH" frozen_start_close_connection | grep -c 'while \[ \$i -lt 6000 \]; do$')"
+s32_end "$s32_run" "$s32_other" "$s32_near"
+unset -f s32_close s32_watcher s32_ended
+unset s32_run s32_other s32_near s32_log s32_out s32_watch s32_says
+
+# WHAT THE GUEST'S AGENT SAYS, with virsh played.
+s32_asked="$WORK/s32-asked"
+virsh_uri() {
+	printf '%s\n' "$*" >"$s32_asked"
+	[ -n "$S32_ANSWER" ] || return 1
+	printf '%s\n' "$S32_ANSWER"
+}
+SOURCE_DOMAIN=s32
+check "an agent that says thawed" thawed "$(S32_ANSWER='{"return":"thawed"}' frozen_start_guest_state)"
+check "one that says frozen" frozen "$(S32_ANSWER='{"return":"frozen"}' frozen_start_guest_state)"
+check "one that does not answer says nothing" "" "$(S32_ANSWER="" frozen_start_guest_state)"
+check "an answer that is no state says nothing" "" "$(S32_ANSWER='error: Guest agent is not responding' frozen_start_guest_state)"
+check "it is the source guest's agent that is asked, for its freeze status" \
+	'qemu:///system qemu-agent-command s32 {"execute":"guest-fsfreeze-status"}' "$(cat "$s32_asked")"
+check "an agent that does not answer does not end the stage, under the bench's own shell options" "went on:" \
+	"$(set -euo pipefail; S32_ANSWER=""; state="$(frozen_start_guest_state)"; echo "went on:$state")"
+unset -f virsh_uri
+unset s32_asked
+
+# AND THE SHAPE OF THE PHASE THAT USES THEM, read before the stage is run: a
+# watcher the stage does not end holds up every run below for ten minutes.
+s32_code() { extract "$BENCH" stage_frozen_start | grep -v '^[[:space:]]*#'; }
+check "the watcher that closes a connection reads the log of the run it is for" 1 \
+	"$(s32_code | grep -c 'frozen_start_close_connection "\$RUN_DIR/logs/\$sc.closed-connection.log" "\$admin" "\$out" &$')"
+check "it is started before that run and ended after it, and the guest's agent is asked after both" \
+	'frozen_start_close_connection|bench_sync "$sc" closed-connection|kill "$watch"|wait "$watch"|frozen_start_guest_state' \
+	"$(s32_code | sed -n '/frozen_start_close_connection /,$p' | grep -o -e 'frozen_start_close_connection' -e 'bench_sync "\$sc" closed-connection' -e 'kill "\$watch"' -e 'wait "\$watch"' -e 'frozen_start_guest_state' | tr '\n' '|' | sed 's/|$//')"
+
 # THE STAGE, with vmsync played. The source's backup job and checkpoints are
 # kept in two files, because the stage watches them from a background process
 # while the played sync changes them.
@@ -3616,6 +3775,16 @@ unset s32_nofreeze s32_fault s32_thaw s32_mark s32_log
 #                    exit, and how long after the freeze the guest was thawed
 #                    by the clock of the log's lines (a number | never)
 #   S32_STALL_KNOWN  yes | no         does this vmsync know that last fault
+#   S32_CLOSED       "RC HOW STATE LEFT"  the run whose connection is closed
+#                    with its guest frozen. HOW is what it does about the thaw
+#                    that fails: new (asks again on a new connection, and says
+#                    so) | quiet (the same, without saying so) | both (says
+#                    so, and that the guest is still frozen) | frozen (gives
+#                    up) | late (it had thawed before the connection closed).
+#                    STATE is what the guest's agent says after the run
+#                    (thawed | frozen | none, when it does not answer)
+#   S32_CLIENT       listed | missing     is that run among the daemon's clients
+#   S32_DAEMON, S32_CLOSES                the daemon, as played above
 #   S32_AFTER        incr | full | fail   the sync after a failed start
 #   S32_KNOWN        yes | no         does this vmsync know the faults
 #   S32_SAYS         yes | no         do its runs say that the fault took
@@ -3625,19 +3794,38 @@ s32_stage() {
 	RUN_DIR="$WORK/s32"
 	rm -rf "$RUN_DIR"
 	mkdir -p "$RUN_DIR/logs"
-	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" n=1
+	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" guestf="$RUN_DIR/guest" n=1
 	: >"$jobf"
 	echo "vmsync-cpt-1" >"$cpsf"
+	echo thawed >"$guestf"
+	: >"$s32_clients"
+	: >"$s32_closed"
 	dom_state() { echo "${S32_STATE:-running}"; }
 	stage_needs_target_shutoff() { [ "${S32_TARGET:-off}" = off ]; }
-	virsh_uri() { [ "${S32_BUSY:-no}" = yes ]; }
+	# virsh, played: the guest's agent answers from $guestf, a thaw the stage
+	# asks for is noted, and anything else is the stage asking whether a
+	# backup job is running already.
+	virsh_uri() {
+		case "$2" in
+		qemu-agent-command) [ "$(cat "$guestf")" = none ] || printf '{"return":"%s"}\n' "$(cat "$guestf")" ;;
+		domfsthaw)
+			echo thawed >"$guestf"
+			: >"$RUN_DIR/given-back"
+			;;
+		*) [ "${S32_BUSY:-no}" = yes ] ;;
+		esac
+	}
 	source_job_export() { cat "$jobf"; }
 	source_own_checkpoints() { cat "$cpsf"; }
 	bench_sync_ok() { [ "$RUN_RC" = 0 ]; }
 	bench_sync_hint() { :; }
 	log_reason() { :; }
 	fo_check() { printf '%s=%s\n' "$2" "$3"; }
-	ungraded_row() { printf '%s=%s\n' "$2" "$3"; }
+	# A row that is not graded, and beside it why, for the checks that ask.
+	ungraded_row() {
+		printf '%s=%s\n' "$2" "$3"
+		printf '%s\t%s\n' "$2" "${4:-}" >>"$RUN_DIR/reasons"
+	}
 	# said LINE -- one line of the played run's log, stamped a second after the last
 	local clock=0
 	said() {
@@ -3649,7 +3837,7 @@ s32_stage() {
 	thaw() { [ "${S32_AGENT:-yes}" = no ] || said "INFO the source filesystems were frozen and are thawed again freeze_to_thaw_ms=${2:-180} trigger=$1"; }
 	fault() { [ "${S32_SAYS:-yes}" = no ] || said "WARNING TEST FAULT $1"; }
 	bench_sync() {
-		local phase="$2" rc job cp when left secs ms spoke begun
+		local phase="$2" rc job cp when left secs ms spoke begun how state runpid waited
 		printf 'ran %s: %s\n' "$phase" "${*:3}"
 		RUN_LOG="$RUN_DIR/logs/$1.$phase.log"
 		: >"$RUN_LOG"
@@ -3744,6 +3932,10 @@ s32_stage() {
 			fi
 			read -r rc secs <<<"${S32_STALL:-0 0}"
 			freeze
+			# A sync that completes, with the fault or without: it makes a
+			# checkpoint, which is on the source for whatever runs next.
+			n=$((n + 1))
+			echo "vmsync-cpt-$n" >>"$cpsf"
 			if [ "${S32_AGENT:-yes}" = no ]; then
 				# The fault does nothing there: an ordinary sync.
 				said "INFO starting incremental pull backup"
@@ -3754,6 +3946,49 @@ s32_stage() {
 				clock="$secs"
 				thaw "the backup job has started"
 			fi
+			RUN_RC="$rc"
+			;;
+		closed-connection)
+			read -r rc how state left <<<"${S32_CLOSED:-1 new thawed nothing}"
+			freeze
+			if [ "${S32_AGENT:-yes}" = no ]; then
+				said "ERROR sync failed error=-test=slow-backup-start needs a guest that could be frozen: the limit it outwaits protects a frozen guest"
+				RUN_RC=1
+				return 0
+			fi
+			# The run is a process started with the fault and a client of the
+			# daemon, which is how the stage finds the connection to close.
+			runpid="$(s32_process -test=slow-backup-start)"
+			[ "${S32_CLIENT:-listed}" != listed ] || echo "7 $runpid" >"$s32_clients"
+			fault "slow-backup-start: libvirt has started the backup job and made its checkpoint"
+			# The start does not return, and the stage closes the connection meanwhile.
+			waited=0
+			until [ -s "$RUN_DIR/frozen-start.closed" ] || [ "$waited" -ge 20 ]; do
+				sleep 0.1
+				waited=$((waited + 1))
+			done
+			s32_end "$runpid"
+			case "$how" in
+			new | quiet | both)
+				said "WARNING filesystem thaw failed on this run's connection to the source; asking again on a new connection error=internal error: client socket is closed"
+				[ "$how" = quiet ] || said "WARNING thawed the source filesystems on a new connection to the source, after the thaw had failed on this run's own attempt=1"
+				thaw "the backup job did not start in time" 3000
+				[ "$how" != both ] || said "ERROR sync failed error=the backup job had not started 3s after the freeze was asked for (-freeze-timeout) -- and the source guest's filesystems are still FROZEN"
+				[ "$how" = both ] || said "ERROR sync failed error=the backup job had not started 3s after the freeze was asked for (-freeze-timeout), so the guest's thaw was asked for and nothing was copied"
+				;;
+			frozen)
+				said "WARNING filesystem thaw attempt failed attempt=3 of=3 error=internal error: client socket is closed"
+				said "ERROR FILESYSTEM THAW FAILED: this guest's filesystems are still FROZEN and it will block on every write"
+				said "ERROR sync failed error=the backup job had not started 3s after the freeze was asked for (-freeze-timeout) -- and the source guest's filesystems are still FROZEN"
+				;;
+			late)
+				thaw "the backup job did not start in time" 3000
+				said "ERROR sync failed error=the backup job had not started 3s after the freeze was asked for (-freeze-timeout), so the guest's thaw was asked for and nothing was copied"
+				;;
+			esac
+			echo "$state" >"$guestf"
+			[ "$left" != job ] || echo "vmsync-$(uname -n)-vmsync-cpt-9-vda" >"$jobf"
+			[ "$left" != checkpoint ] || echo "vmsync-cpt-9" >>"$cpsf"
 			RUN_RC="$rc"
 			;;
 		after-*)
@@ -3782,14 +4017,14 @@ CONF=/etc/bench.conf
 
 s32_all="$(s32_stage)"
 check "a correct vmsync on a guest that freezes passes every check" \
-	"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" \
+	"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" \
 	"$(printf '%s\n' "$s32_all" | grep -v '^ran ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//')"
 check "with one run under each fault, each failed start followed by an ordinary sync" \
-	"ran baseline: |ran given-back: -test=stall-after-backup-start -verify=fast|ran refused: -test=fail-backup-start|ran after-refused: -verify=fast|ran slow: -test=slow-backup-start|ran after-slow: -verify=fast|ran slow-freeze: -test=slow-freeze -freeze-timeout 1|ran after-slow-freeze: -verify=fast|ran late-answer: -test=late-freeze-answer -freeze-timeout 1|ran after-late-answer: -verify=fast|ran stalled-log: -test=stalled-log -verify=fast" \
+	"ran baseline: |ran given-back: -test=stall-after-backup-start -verify=fast|ran refused: -test=fail-backup-start|ran after-refused: -verify=fast|ran slow: -test=slow-backup-start|ran after-slow: -verify=fast|ran slow-freeze: -test=slow-freeze -freeze-timeout 1|ran after-slow-freeze: -verify=fast|ran late-answer: -test=late-freeze-answer -freeze-timeout 1|ran after-late-answer: -verify=fast|ran stalled-log: -test=stalled-log -verify=fast|ran closed-connection: -test=slow-backup-start|ran after-closed-connection: -verify=fast" \
 	"$(printf '%s\n' "$s32_all" | grep '^ran ' | tr '\n' '|' | sed 's/|$//')"
 unset s32_all
 check "a guest with no agent: the thaws and the limit do not apply, the rest passes" \
-	"0 0 N/A 0 N/A 0 0 N/A 0 0 0 0 N/A 0 0 N/A N/A" \
+	"0 0 N/A 0 N/A 0 0 N/A 0 0 0 0 N/A 0 0 N/A N/A N/A 0 0" \
 	"$(S32_AGENT=no s32_stage | grep -v '^ran ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//')"
 
 s32_job="when the guest is given back its backup job is running, for a checkpoint this run made"
@@ -3850,7 +4085,7 @@ check "32e: a job left on the source fails" 1 "$(S32_LATE="1 3 queued job" s32_s
 check "32e: a checkpoint left on the source fails" 1 "$(S32_LATE="1 3 queued checkpoint" s32_said "late-answer: no backup job and no checkpoint of that run are left on the source")"
 check "32e: a guest with no agent is not graded, and no sync is made to check what it left" \
 	"ran late-answer: -test=late-freeze-answer -freeze-timeout 1|ran stalled-log: -test=stalled-log -verify=fast" \
-	"$(S32_AGENT=no s32_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
+	"$(S32_AGENT=no s32_stage | grep '^ran ' | sed -n '/^ran late-answer/,/^ran stalled-log/p' | tr '\n' '|' | sed 's/|$//')"
 printf '%s\n' '2026/12/24 10:00:01 WARNING TEST FAULT late-freeze-answer: frozen' '2026/12/24 10:00:04 INFO the thaw queued behind the guest'"'"'s freeze has run' >"$WORK/s32-late.log"
 check "the time frozen can be read between two other lines" 3 \
 	"$(frozen_start_seconds_frozen "$WORK/s32-late.log" 'TEST FAULT late-freeze-answer' "thaw queued behind the guest's freeze has run")"
@@ -3869,7 +4104,64 @@ check "32f: a vmsync that does not know the fault fails, and is asked nothing mo
 check "32f: a guest with no agent is not graded" \
 	"stalled-log: the guest is thawed within a second, while its log takes nothing=N/A" \
 	"$(S32_AGENT=no s32_stage | grep '^stalled-log: ')"
-unset s32_job s32_thaw s32_clean s32_next s32_gave s32_limit s32_ends s32_late s32_left s32_back s32_done s32_quick
+
+s32_given="closed-connection: a guest whose run lost its connection to the source is not left frozen"
+s32_told="closed-connection: the run says it thawed the guest on a new connection"
+# s32_closing -- what the stage's two checks of that run were given, whether the
+# stage thawed the guest itself, and what the daemon was told to close.
+s32_closing() {
+	local rows
+	rows="$(s32_stage | grep -e "^$s32_given=" -e "^$s32_told=" | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//')"
+	printf '%s|%s|%s' "$rows" "$([ -e "$WORK/s32/given-back" ] && echo thawed-by-the-stage)" "$(tr '\n' ';' <"$s32_closed")"
+}
+check "32g: the run's connection is the one closed, the guest is thawed and the run says how" \
+	"0 0||virtqemud:///system virtqemud 7;" "$(s32_closing)"
+check "32g: on a libvirt of one daemon too" \
+	"0 0||libvirtd:///system libvirtd 7;" "$(S32_DAEMON=libvirtd s32_closing)"
+check "32g: a guest left frozen fails both checks, and the stage thaws it" \
+	"1 1|thawed-by-the-stage|virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 frozen frozen nothing" s32_closing)"
+check "32g: a guest whose agent no longer answers fails, and is not thawed by the stage on a guess" \
+	"1 0||virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 new none nothing" s32_closing)"
+check "32g: a run that thawed on a new connection without saying so fails that check" \
+	"0 1||virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 quiet thawed nothing" s32_closing)"
+check "32g: a run that says so, and that the guest is still frozen, fails it too" \
+	"0 1||virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 both thawed nothing" s32_closing)"
+check "32g: a connection closed after the guest was thawed shows nothing" \
+	"N/A||virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 late thawed nothing" s32_closing)"
+check "32g: unless the guest is frozen all the same" \
+	"1 1|thawed-by-the-stage|virtqemud:///system virtqemud 7;" "$(S32_CLOSED="1 late frozen nothing" s32_closing)"
+check "32g: a run that is not among the daemon's clients shows nothing" \
+	"N/A||" "$(S32_CLIENT=missing S32_CLOSED="1 late thawed nothing" s32_closing)"
+check "32g: whatever it says of its thaw" "N/A||" "$(S32_CLIENT=missing s32_closing)"
+check "32g: unless the guest is frozen all the same" \
+	"1 1|thawed-by-the-stage|" "$(S32_CLIENT=missing S32_CLOSED="1 frozen frozen nothing" s32_closing)"
+check "32g: a daemon that will not close the connection shows nothing" \
+	"N/A||" "$(S32_CLOSES=no S32_CLOSED="1 late thawed nothing" s32_closing)"
+check "32g: a guest with no agent is not graded" "N/A||" "$(S32_AGENT=no s32_closing)"
+check "32g: with no daemon that virt-admin reaches, no run is made" \
+	"$s32_given=N/A" "$(S32_DAEMON=none s32_stage | sed -n '/^stalled-log: the guest is thawed/,$p' | sed 1d | tr '\n' '|' | sed 's/|$//')"
+check "32g: nor for a source on another machine" \
+	"$s32_given=N/A" "$(SOURCE_URI=qemu+ssh://root@elsewhere/system s32_stage | sed -n '/^stalled-log: the guest is thawed/,$p' | sed 1d | tr '\n' '|' | sed 's/|$//')"
+# s32_why -- why the stage did not grade that run: the first six words of the
+# reason, which tell one from another.
+s32_why() {
+	s32_stage >/dev/null
+	awk -F'\t' -v label="$s32_given" '$1 == label { print $2 }' "$WORK/s32/reasons" | cut -d' ' -f1-6
+}
+check "32g: a guest with no agent is said to be why" \
+	"the guest could not be frozen," "$(S32_AGENT=no s32_why)"
+check "32g: a run that was not found is said to be why" \
+	"the run was not found among" "$(S32_CLIENT=missing S32_CLOSED="1 late thawed nothing" s32_why)"
+check "32g: a connection closed too late is said to be why" \
+	"the connection was closed after the" "$(S32_CLOSED="1 late thawed nothing" s32_why)"
+check "32g: no daemon to ask is said to be why" \
+	"virt-admin reaches no libvirt daemon on" "$(S32_DAEMON=none s32_why)"
+unset -f s32_why
+check "32g: a job left on the source fails" 1 "$(S32_CLOSED="1 new thawed job" s32_said "closed-connection: no backup job and no checkpoint of that run are left on the source")"
+check "32g: a checkpoint left on the source fails" 1 "$(S32_CLOSED="1 new thawed checkpoint" s32_said "closed-connection: no backup job and no checkpoint of that run are left on the source")"
+check "32g: a next sync that copies in full fails" 1 "$(S32_AFTER=full s32_said "closed-connection: the next sync is incremental and verifies")"
+unset -f s32_closing
+unset s32_job s32_thaw s32_clean s32_next s32_gave s32_limit s32_ends s32_late s32_left s32_back s32_done s32_quick s32_given s32_told
 
 # WHAT THE STAGE STANDS DOWN FOR, before it runs anything.
 check "no TAMPER_DISK_DEV: stood down, nothing synced" \
@@ -3885,7 +4177,6 @@ check "a baseline sync that fails: stood down after it" \
 
 # AND ITS SHAPE: the watcher is started before the run it watches and ended
 # after it, whatever that run did.
-s32_code() { extract "$BENCH" stage_frozen_start | grep -v '^[[:space:]]*#'; }
 s32_line() { s32_code | grep -n -- "$1" | sed -n '1s/:.*//p'; }
 check "the watcher reads the log of the run held still" 1 \
 	"$(s32_code | grep -c 'frozen_start_watch "\$RUN_DIR/logs/\$sc.given-back.log" "\$out" &$')"
@@ -3904,8 +4195,9 @@ check "--help lists it as stage 32" 1 \
 check "the watcher gives up on a run that never stands still" 1 \
 	"$(extract "$BENCH" frozen_start_watch | grep -c 'while \[ \$i -lt 1200 \]; do$')"
 unset -f s32_stage s32_said s32_code s32_line stage_frozen_start frozen_start_watch frozen_start_thawed_before frozen_start_kept_ms frozen_start_seconds_frozen frozen_start_left_clean
+unset -f frozen_start_admin_uri frozen_start_close_connection frozen_start_guest_state virt-admin s32_process s32_end
 unset -f dom_state stage_needs_target_shutoff virsh_uri source_job_export source_own_checkpoints bench_sync bench_sync_ok bench_sync_hint log_reason said freeze thaw fault
-unset TAMPER_DISK_DEV SOURCE_URI SOURCE_DOMAIN CONF RUN_DIR RUN_LOG RUN_RC
+unset TAMPER_DISK_DEV SOURCE_URI SOURCE_DOMAIN CONF RUN_DIR RUN_LOG RUN_RC s32_clients s32_closed
 eval "$(extract "$BENCH" fo_check)"
 eval "$(extract "$BENCH" ungraded_row)"
 echo

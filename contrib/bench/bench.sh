@@ -15251,6 +15251,12 @@ stage_relay_keepalive() {
 #        the freeze and the thaw would keep the guest frozen that long, so the
 #        guest must be thawed within a second all the same, and the run
 #        complete.
+#   32g  the libvirt daemon closes the run's connection to the source while
+#        -test=slow-backup-start holds the guest frozen, which is what a
+#        restart of the daemon does to a run. A thaw asked on that connection
+#        fails for good, so vmsync has to ask again on a new one, and the
+#        guest's own agent is asked whether it took. It needs virt-admin and a
+#        source on this machine.
 #
 # vmsync writes nothing to its log from the freeze to the thaw (32f is why), so
 # what tells that a guest was frozen and thawed is the one line it writes once
@@ -15322,9 +15328,68 @@ frozen_start_left_clean() {
 		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. A start that failed must cost the pair nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
 }
 
+# frozen_start_admin_uri -- the libvirt daemon behind SOURCE_URI as virt-admin
+# names it, when that daemon runs on this machine and virt-admin reaches it.
+# Nothing otherwise.
+#
+# A libvirt of separate daemons answers as virtqemud and one of a single daemon
+# as libvirtd, and each has one server, named after itself.
+frozen_start_admin_uri() {
+	local mode daemon
+	case "$SOURCE_URI" in
+	qemu:///system) mode=system ;;
+	qemu:///session) mode=session ;;
+	*) return 0 ;;
+	esac
+	for daemon in virtqemud libvirtd; do
+		if LC_ALL=C virt-admin -c "$daemon:///$mode" client-list "$daemon" >/dev/null 2>&1; then
+			printf '%s:///%s' "$daemon" "$mode"
+			return 0
+		fi
+	done
+}
+
+# frozen_start_close_connection LOG ADMIN_URI OUT -- wait for the run writing
+# LOG to say its guest is frozen behind a start that does not return, then have
+# the libvirt daemon at ADMIN_URI close that run's connection, and write to OUT
+# how many connections were closed. Runs in the background beside the sync it
+# watches; the stage ends it.
+#
+# The run is the client whose process was started with -test=slow-backup-start:
+# a connection through a local socket carries the process id of whoever opened
+# it. A client that came another way carries none and matches nothing. No
+# other client is touched.
+frozen_start_close_connection() {
+	local log_file="$1" admin="$2" out="$3" i=0 server id pid closed=0
+	server="${admin%%:*}"
+	while [ $i -lt 6000 ]; do
+		if grep -q 'TEST FAULT slow-backup-start' "$log_file" 2>/dev/null; then
+			for id in $(LC_ALL=C virt-admin -c "$admin" client-list "$server" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ { print $1 }'); do
+				pid="$(LC_ALL=C virt-admin -c "$admin" client-info "$server" "$id" 2>/dev/null | sed -n 's/^unix_process_id *: *//p' || true)"
+				tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | grep_q -- ' -test=slow-backup-start ' || continue
+				if LC_ALL=C virt-admin -c "$admin" client-disconnect "$server" "$id" >/dev/null 2>&1; then
+					closed=$((closed + 1))
+				fi
+			done
+			printf 'closed=%s\n' "$closed" >"$out"
+			return 0
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# frozen_start_guest_state -- what the guest's own agent says of its
+# filesystems: frozen or thawed. Nothing when the agent does not answer.
+frozen_start_guest_state() {
+	virsh_uri "$SOURCE_URI" qemu-agent-command "$SOURCE_DOMAIN" '{"execute":"guest-fsfreeze-status"}' 2>/dev/null |
+		sed -n 's/.*"return" *: *"\([a-z]*\)".*/\1/p' | head -1 || true
+}
+
 stage_frozen_start() {
 	log "=== Stage 32: a guest is frozen for the start of its backup, and no longer ==="
-	local sc=frozen-start ok rc before job newest want watch out frozen_for kept
+	local sc=frozen-start ok rc before job newest want watch out frozen_for kept admin closed state
 
 	if [ "$DRY_RUN" = yes ]; then
 		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
@@ -15505,6 +15570,55 @@ stage_frozen_start() {
 		if [ -n "$frozen_for" ] && [ "$frozen_for" -le 1 ]; then ok=0; else ok=1; fi
 		fo_check "$sc" "stalled-log: the guest is thawed within a second, while its log takes nothing" "$ok" \
 			"thawed ${frozen_for:-an unknown number of} seconds after its freeze by the clock of $RUN_LOG's own lines, from 'TEST FAULT stalled-log' to 'source filesystems were frozen and are thawed again'. The log took nothing for six seconds from the first of them: a line vmsync writes between the freeze and the thaw keeps the guest frozen for as long"
+	fi
+
+	# --- 32g: the run's connection to the source closes with the guest frozen -
+	#
+	# vmsync thaws the guest over the connection it opened to the source, and a
+	# closed connection does not come back: every thaw asked on it fails. What
+	# closes it is a restart of the libvirt daemon. The bench cannot restart
+	# the daemon of a hypervisor that is in use, so it has the daemon close
+	# this one connection (virt-admin client-disconnect), which the run cannot
+	# tell from a restart. The start is kept from returning as in 32c, which
+	# holds the guest frozen until the freeze timeout thaws it, and the
+	# connection is closed meanwhile. The thaw then has to be asked again on a
+	# new connection, and the guest's own agent is asked whether it took.
+	admin="$(frozen_start_admin_uri)"
+	if [ -z "$admin" ]; then
+		ungraded_row "$sc" "closed-connection: a guest whose run lost its connection to the source is not left frozen" N/A "virt-admin reaches no libvirt daemon on this machine for $SOURCE_URI, so the run's connection cannot be closed from here"
+	else
+		before="$(source_own_checkpoints | tr '\n' ' ')"
+		out="$RUN_DIR/frozen-start.closed"
+		frozen_start_close_connection "$RUN_DIR/logs/$sc.closed-connection.log" "$admin" "$out" &
+		watch=$!
+		bench_sync "$sc" closed-connection -test=slow-backup-start
+		kill "$watch" 2>/dev/null || true
+		wait "$watch" 2>/dev/null || true
+		closed="$(sed -n 's/^closed=//p' "$out" 2>/dev/null || true)"
+		state="$(frozen_start_guest_state)"
+		# A guest that is not thawed is graded whatever else happened: nothing
+		# excuses a run that leaves its guest frozen.
+		if grep_q 'needs a guest that could be frozen' "$RUN_LOG"; then
+			ungraded_row "$sc" "closed-connection: a guest whose run lost its connection to the source is not left frozen" N/A "the guest could not be frozen, so there was nothing to thaw"
+		elif [ "$state" = thawed ] && [ "${closed:-0}" = 0 ]; then
+			ungraded_row "$sc" "closed-connection: a guest whose run lost its connection to the source is not left frozen" N/A "the run was not found among the clients of $admin, or the daemon would not close its connection, so nothing was shown"
+		elif [ "$state" = thawed ] && ! grep_q 'filesystem thaw' "$RUN_LOG"; then
+			# No thaw failed: the guest had been thawed before the connection closed.
+			ungraded_row "$sc" "closed-connection: a guest whose run lost its connection to the source is not left frozen" N/A "the connection was closed after the guest had been thawed over it, so nothing was shown: $RUN_LOG tells of no thaw that failed"
+		else
+			if [ "$state" = thawed ]; then ok=0; else ok=1; fi
+			fo_check "$sc" "closed-connection: a guest whose run lost its connection to the source is not left frozen" "$ok" \
+				"after the run the guest's agent says its filesystems are '${state:-nothing, it does not answer}', want 'thawed'. The daemon closed the run's connection while the guest was frozen, and a thaw asked on a closed connection fails however often it is asked: it has to be asked on a new one. $(log_reason "$RUN_LOG")"
+			if grep_q 'thawed the source filesystems on a new connection' "$RUN_LOG" && ! grep_q 'still FROZEN' "$RUN_LOG"; then ok=0; else ok=1; fi
+			fo_check "$sc" "closed-connection: the run says it thawed the guest on a new connection" "$ok" \
+				"want $RUN_LOG to say 'thawed the source filesystems on a new connection', and not that the guest is 'still FROZEN'. A run that thaws its guest and reports it frozen sends somebody to a guest that is fine. $(log_reason "$RUN_LOG")"
+		fi
+		# The stage does not leave a guest frozen behind it either.
+		if [ "$state" = frozen ]; then
+			warn "stage 32: $SOURCE_DOMAIN was left with its filesystems frozen; thawing it"
+			virsh_uri "$SOURCE_URI" domfsthaw "$SOURCE_DOMAIN" >/dev/null 2>&1 || true
+		fi
+		frozen_start_left_clean "$sc" "$before" closed-connection
 	fi
 }
 
