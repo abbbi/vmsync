@@ -173,6 +173,91 @@ func (f *sourceFreeze) holds() bool {
 	return f.frozen
 }
 
+// backupStartAnswerWait is how long a cleanup waits for the start of the backup
+// job to answer before it looks for what that start made.
+//
+// It is what a thaw waits for a freeze that is still out (freezeAnswerWait).
+// With what follows it, the stop of the job or the removal of the checkpoint,
+// each srcDomCallTimeout and as long again on a new connection, a cleanup that
+// has to wait all of it is still over inside the thirty seconds vmsync-agent's
+// unit allows a stop (TimeoutStopSec in contrib/systemd/vmsync-agent.service).
+const backupStartAnswerWait = 15 * time.Second
+
+// backupStart follows the one call that starts this run's backup job, so that
+// what the call makes, the job and the checkpoint with it, is removed by this
+// run's own cleanup also when the cleanup is asked for before the call has
+// answered: by a stop signal, or by a run that has given up on its start at
+// -freeze-timeout.
+//
+// A flag that says "the start was asked for" is too little for that, for two of
+// the reasons sourceFreeze gives for the freeze:
+//
+//   - the start is a call that takes time, and until libvirt has answered it
+//     there may be nothing to find: no job to stop yet, and a checkpoint that
+//     cannot be removed yet. What appears after the cleanup has looked stays
+//     on the source until the next run finds it, since nobody is left to
+//     remove it. So the cleanup waits for the answer (settle);
+//   - a cleanup asked for BEFORE the start must keep the start from being
+//     asked for at all (begin).
+//
+// The zero value is a run that has not asked for its start.
+type backupStart struct {
+	mu sync.Mutex
+	// settled is set by the first settle. No start may begin after it.
+	settled bool
+	// answer is nil until the start is asked for, and closed once libvirt has
+	// answered it.
+	answer chan struct{}
+}
+
+// begin is called right before libvirt is asked to start the backup job. It
+// reports false when a cleanup has already been asked for: the run is being
+// stopped, and a job started now would be stopped by nobody.
+func (s *backupStart) begin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settled {
+		return false
+	}
+	s.answer = make(chan struct{})
+	return true
+}
+
+// answered records that libvirt has answered the start begin allowed, whatever
+// its answer: what the start made can be found from here on.
+func (s *backupStart) answered() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(s.answer)
+}
+
+// settle is called by a cleanup before it looks for what the start made, and no
+// start begins after it. asked reports whether the start was asked for: a run
+// that never asked has made nothing. A start that is still out is waited for,
+// up to wait, and answered reports whether libvirt has answered it by then.
+func (s *backupStart) settle(wait time.Duration) (asked, answered bool) {
+	s.mu.Lock()
+	s.settled = true
+	answer := s.answer
+	s.mu.Unlock()
+	if answer == nil {
+		return false, false
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-answer:
+	case <-timer.C:
+	}
+	select {
+	case <-answer:
+		return true, true
+	default:
+		return true, false
+	}
+}
+
 // queuedThawWait is how long vmsync stays for a thaw it leaves queued in
 // libvirt: long enough for the request to get there, and no longer, since the
 // run is over and the process is leaving.
@@ -267,11 +352,13 @@ func guarded(doing string, fn func() error) func() error {
 //     that answer, and the guest is thawed as soon as it comes (sourceFreeze).
 //     When it has not come by the time the run leaves, a thaw is left queued
 //     in libvirt for it (leaveThawQueued);
-//   - a start still out may leave a checkpoint and a backup job. The caller's
-//     cleanups remove what exists by the time they run. What appears after
-//     that is what a killed run leaves, and the next run treats it as such:
-//     the job is stopped by its mark (EnsureSourceIdle) and the checkpoint is
-//     undone from the intent recorded on the target (planCheckpointRecovery).
+//   - a start still out may make a checkpoint and a backup job when it
+//     answers. The caller's cleanups wait for that answer, for
+//     backupStartAnswerWait (see backupStart), and remove what it made. What
+//     appears later than that is what a killed run leaves, and the next run
+//     treats it as such: the job is stopped by its mark (EnsureSourceIdle)
+//     and the checkpoint is undone from the intent recorded on the target
+//     (planCheckpointRecovery).
 //
 // NOTHING IS WRITTEN TO THE LOG FROM THE FREEZE TO THE THAW, here or in what
 // this is handed. The log is written as the run goes, and a write waits for as

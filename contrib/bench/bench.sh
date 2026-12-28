@@ -15628,8 +15628,9 @@ stage_frozen_start() {
 # THE CLAIM: a sync that is told to stop gives the source back before it ends,
 # however often it is told. The first stop signal starts its cleanup; a second,
 # a third and a fourth are logged and change nothing; the fifth ends the
-# process at once. And a run stopped at the very end of its copy leaves a pair
-# the next sync can use.
+# process at once. A run stopped at the very end of its copy leaves a pair the
+# next sync can use, and one stopped while libvirt is starting its backup job
+# leaves no job behind.
 #
 # TWO SIGNALS ARE WHAT A SUPERVISOR SENDS. systemd signals every process of
 # vmsync-agent's unit, and the agent signals each vmsync it started on top of
@@ -15658,11 +15659,18 @@ stage_frozen_start() {
 #        is on its last steps, so the run must not record it on the replica:
 #        the replica keeps the checkpoint it had, and the next sync is
 #        incremental.
+#   33e  two SIGTERMs when an ordinary sync says that it is starting its
+#        backup, which is a moment before it asks libvirt for the job. libvirt
+#        shows no job to stop until it has made one, and the cleanup looks for
+#        it once: so the run must not start a job it was told to stop before,
+#        and must wait for the answer of a start that is out. No backup job
+#        and no checkpoint of that run stay on the source.
 #
-# 33c and 33d depend on when a signal lands. 33c is graded when the fifth
-# signal reached the run before it had ended, and 33d when the cleanup did
-# remove the checkpoint. Each is tried up to three times, and recorded as N/A
-# when it never came to that.
+# 33c, 33d and 33e depend on when a signal lands. 33c is graded when the fifth
+# signal reached the run before it had ended, 33d when the cleanup did remove
+# the checkpoint, and 33e when the run was told to stop before the start of
+# its backup job had answered. Each is tried up to three times, and recorded as
+# N/A when it never came to that.
 
 # stop_signal_run_pid PROM -- the process id of the vmsync whose command line
 # names the metrics file PROM, which is the run a phase of this stage has just
@@ -15683,12 +15691,15 @@ stop_signal_run_pid() {
 # apart, and write to OUT how many it was sent. Runs in the background beside
 # the sync it watches; the stage ends it.
 #
+# It looks a hundred times a second: what 33e signals a run for lasts as long
+# as libvirt takes to start a backup job.
+#
 # OUT is written as each signal goes, and nothing follows the last one: a run
 # that ends at once on a signal has the stage end this watcher a moment later,
 # and what was sent by then has to be on record.
 stop_signal_send() {
 	local log_file="$1" marker="$2" prom="$3" count="$4" out="$5" i=0 pid sent=0
-	while [ $i -lt 6000 ]; do
+	while [ $i -lt 60000 ]; do
 		if grep -q -- "$marker" "$log_file" 2>/dev/null; then
 			pid="$(stop_signal_run_pid "$prom")"
 			printf 'sent=0\n' >"$out"
@@ -15700,7 +15711,7 @@ stop_signal_send() {
 			done
 			return 0
 		fi
-		sleep 0.1
+		sleep 0.01
 		i=$((i + 1))
 	done
 	return 0
@@ -15743,6 +15754,22 @@ stop_signal_ended_clean() {
 	grep -q 'received stop signal number 2 while the cleanup is running' "$log_file" 2>/dev/null || return 1
 	grep -q 'cleanup complete, forcing process exit' "$log_file" 2>/dev/null || return 1
 	! grep -q 'exiting NOW without finishing the cleanup' "$log_file" 2>/dev/null
+}
+
+# stop_signal_before_start LOG -- whether the run writing LOG was told to stop
+# before the start of its backup job had answered. It says that it received the
+# signal before it says which port its backup job exports the disks on, which
+# is the first thing a run says once that start has answered, or it never says
+# the latter at all.
+#
+# It answers by its exit status, so it is only ever asked in a condition, where
+# a line that is not in the log yet ends nothing.
+stop_signal_before_start() {
+	local log_file="$1" told started
+	told="$(grep -n -m1 'received signal' "$log_file" 2>/dev/null | cut -d: -f1)"
+	started="$(grep -n -m1 'source nbd port in use.*kind=nbd_export' "$log_file" 2>/dev/null | cut -d: -f1)"
+	[ -n "$told" ] || return 1
+	[ -z "$started" ] || [ "$told" -lt "$started" ]
 }
 
 stage_stop_signal() {
@@ -15877,6 +15904,38 @@ stage_stop_signal() {
 	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
 	fo_check "$sc" "after-copy: the sync after a run stopped at the end of its copy is incremental and verifies" "$ok" \
 		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. A run that is stopped must cost the pair nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+
+	# --- 33e: told to stop while its backup job is being started --------------
+	try=0
+	while [ "$try" -lt 3 ]; do
+		try=$((try + 1))
+		before="$(source_own_checkpoints | tr '\n' ' ')"
+		rm -f "$RUN_DIR/logs/$sc.start.log"
+		rm -f "$out"
+		stop_signal_send "$RUN_DIR/logs/$sc.start.log" 'starting [a-z]* pull backup' "$RUN_DIR/prom/$sc.start.prom" 2 "$out" &
+		watch=$!
+		bench_sync "$sc" start
+		kill "$watch" 2>/dev/null || true
+		wait "$watch" 2>/dev/null || true
+		! stop_signal_before_start "$RUN_LOG" || break
+	done
+	sent="$(sed -n 's/^sent=//p' "$out" 2>/dev/null || true)"
+	state="$(frozen_start_guest_state)"
+	if stop_signal_before_start "$RUN_LOG"; then
+		if [ "${sent:-0}" = 2 ] && [ "$RUN_RC" != 0 ] && [ "$state" != frozen ] && stop_signal_ended_clean "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "start: a run told to stop while its backup job is being started ends through its cleanup" "$ok" \
+			"${sent:-0} of 2 signals were sent, exit=$RUN_RC, the guest's agent says its filesystems are '${state:-nothing, it does not answer}' after the run, and $RUN_LOG has to say 'received stop signal number 2 while the cleanup is running' and then 'cleanup complete'. $(log_reason "$RUN_LOG")"
+	else
+		ungraded_row "$sc" "start: a run told to stop while its backup job is being started ends through its cleanup" N/A "in three tries the signals did not reach the run before the start of its backup job had answered, so what is checked below is a run stopped after its start"
+	fi
+	# The stage does not leave a guest frozen behind it either.
+	if [ "$state" = frozen ]; then
+		warn "stage 33: $SOURCE_DOMAIN was left with its filesystems frozen; thawing it"
+		virsh_uri "$SOURCE_URI" domfsthaw "$SOURCE_DOMAIN" >/dev/null 2>&1 || true
+	fi
+	# libvirt shows no job until it has made one, and the cleanup looks once: a
+	# job that appears after it has looked stays open until the next sync.
+	frozen_start_left_clean "$sc" "$before" start
 }
 
 stage_pattern() {

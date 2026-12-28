@@ -2804,10 +2804,14 @@ func run(cfg syncConfig) (runErr error) {
 	var defineDomainMu sync.Mutex
 	var defineDomainInFlight bool
 	var abortOnce sync.Once
-	var backupMu sync.Mutex
-	var backupActive bool = false
+	// bkStart follows the start of this run's backup job, for the two
+	// cleanups that remove what it makes: abortBackup the job, and
+	// cleanupOrphanedCheckpoint the checkpoint. See backupStart.
+	var bkStart backupStart
 	// backupMark names this run's own backup job, so that cleanup aborts that
-	// one and no other. Guarded by backupMu and set with backupActive.
+	// one and no other. Guarded by backupMu, and set before the start is
+	// asked for.
+	var backupMu sync.Mutex
 	var backupMark libvirtsync.BackupMark
 	var targetCleanupOnce sync.Once
 	// stampDisks pairs each replica disk's libvirt target dev with the file
@@ -3636,27 +3640,35 @@ func run(cfg syncConfig) (runErr error) {
 
 	abortBackup := func(trigger string) {
 		abortOnce.Do(func() {
-			// wasActive gates only the backup-stop logic immediately below,
-			// not the whole closure -- an early return here
-			// ("if !backupActive { unlock; return }"), being inside
-			// abortOnce.Do, would not just skip the backup-stop step for
-			// this one call: it would consume abortOnce for good,
-			// permanently skipping the unrelated "destroy the VM this run
-			// itself started" step further down too, for the rest of the
-			// process's lifetime. A signal landing before the backup job
-			// ever starts (backupActive still false) but after a -start'd VM
-			// is already running would hit exactly that: abortBackup "runs"
-			// once, finds no backup to stop, returns immediately, and the
-			// started VM is never destroyed -- leaking a running VM the
-			// operator never asked to keep. These two cleanup duties are
-			// unrelated and must not be able to suppress each other just
-			// because they happen to share one Once-guarded closure.
-			backupMu.Lock()
-			wasActive, mark := backupActive, backupMark
-			backupActive = false
-			backupMu.Unlock()
-			if wasActive {
-				trace.Info("stopping libvirt backup job", "trigger", trigger)
+			// No start of the backup job begins from here on, and one that is
+			// out is waited for: libvirt shows no job to stop until it has
+			// made one, and this closure runs once (see backupStart).
+			//
+			// asked gates only the backup-stop logic immediately below, not
+			// the whole closure -- an early return for a run that never asked
+			// for its start, being inside abortOnce.Do, would not just skip
+			// the backup-stop step for this one call: it would consume
+			// abortOnce for good, permanently skipping the unrelated "destroy
+			// the VM this run itself started" step further down too, for the
+			// rest of the process's lifetime. A signal landing before the
+			// start is asked for but after a -start'd VM is already running
+			// would hit exactly that: abortBackup "runs" once, finds no
+			// backup to stop, returns immediately, and the started VM is
+			// never destroyed -- leaking a running VM the operator never
+			// asked to keep. These two cleanup duties are unrelated and must
+			// not be able to suppress each other just because they happen to
+			// share one Once-guarded closure.
+			waitBegan := time.Now()
+			asked, answered := bkStart.settle(backupStartAnswerWait)
+			if asked {
+				if !answered {
+					trace.Error("libvirt has not answered the start of this run's backup job, so this run cannot tell whether a job was made. What exists by now is stopped; a job libvirt makes after this run has gone stays open on the source, with its checkpoint, until the next sync of this VM from this machine stops it, or until somebody runs virsh domjobabort against it",
+						"trigger", trigger, "vm", cfg.SourceDomain, "waited", backupStartAnswerWait)
+				}
+				backupMu.Lock()
+				mark := backupMark
+				backupMu.Unlock()
+				trace.Info("stopping libvirt backup job", "trigger", trigger, "waited_for_start_ms", time.Since(waitBegan).Milliseconds())
 				stopErr := callOnSrcDom("abort backup job", srcDomCallTimeout, func() error {
 					return libvirtsync.StopBackup(srcDom, mark)
 				})
@@ -4100,6 +4112,15 @@ func run(cfg syncConfig) (runErr error) {
 	// anything.
 	cleanupOrphanedCheckpoint := func(trigger string) {
 		checkpointCleanupOnce.Do(func() {
+			// No start of the backup job begins from here on, and one that is
+			// out is waited for (see backupStart): libvirt makes the
+			// checkpoint in that same call, and one it is still making can
+			// neither be found nor removed. Asked before anything is read,
+			// so that what is read below is what the start left. A run that
+			// never asked for its start has made no checkpoint.
+			if asked, _ := bkStart.settle(backupStartAnswerWait); !asked {
+				return
+			}
 			// Both under checkpointMu, once, rather than reading each
 			// separately -- a signal (or run()'s own defer) landing while
 			// the start of the backup is arming checkpointAdvanced must see
@@ -6305,23 +6326,26 @@ func run(cfg syncConfig) (runErr error) {
 		trace.Info("VM is not in running state, skipping filesystem freeze")
 	}
 
-	// Both cleanups are armed BEFORE the freeze and the start, not after the
-	// start returns: libvirt can already have created the checkpoint and the
-	// backup job (and opened its NBD TCP export) on the server side before the
-	// client-side call returns to us, especially over a remote connection where
-	// the response can be delayed or lost in transit after the server already
-	// acted on the request -- and a start that is refused can still have left
-	// the checkpoint behind (see libvirtsync.StartBackup). A signal landing
-	// while still blocked inside the call, or a start given up on at the
-	// freeze timeout, would otherwise skip cleanup entirely, orphaning a
-	// checkpoint the next run would trust and a running backup job with its
-	// exposed NBD export -- blocking any future backup/checkpoint attempt
-	// against this domain until an operator intervenes by hand.
+	// Both cleanups are deferred BEFORE the freeze and the start, so that
+	// every way out from here runs them. What tells them whether there is
+	// anything to remove is bkStart: the start says when it begins and when
+	// libvirt has answered, and a cleanup asked for in between waits for that
+	// answer. libvirt creates the checkpoint and the backup job (and opens its
+	// NBD TCP export) inside that one call, so until it has answered there may
+	// be nothing to find -- and a job that appears after a cleanup has looked
+	// is stopped by nobody, blocking any other backup or checkpoint of this
+	// domain until the next run finds it. A signal landing while the call is
+	// out, and a start given up on at the freeze timeout, are the two ways a
+	// cleanup comes to run that early.
 	//
-	// Arming early is safe for both. cleanupOrphanedCheckpoint deletes the
-	// checkpoint only if it exists, and StopBackup only touches a job
-	// carrying this run's own mark, so neither can remove anything that is
-	// not this run's.
+	// checkpointAdvanced is set here and not once the start has returned: a
+	// start that is refused can still have left the checkpoint behind (see
+	// libvirtsync.StartBackup), and a start given up on never returns to this
+	// function at all.
+	//
+	// Neither cleanup can remove anything that is not this run's.
+	// cleanupOrphanedCheckpoint deletes the checkpoint only if it exists, and
+	// StopBackup only touches a job carrying this run's own mark.
 	//
 	// runErr is checked here, at the call site, rather than inside
 	// cleanupOrphanedCheckpoint itself: runErr is only meaningful once
@@ -6343,7 +6367,6 @@ func run(cfg syncConfig) (runErr error) {
 		}
 	}()
 	backupMu.Lock()
-	backupActive = true
 	backupMark = mark
 	backupMu.Unlock()
 	defer abortBackup("cleanup")
@@ -6378,9 +6401,18 @@ func run(cfg syncConfig) (runErr error) {
 	var checkpointAt time.Time
 	advanced := false
 	startErr := freezeStartThaw(freezeTimeout, freeze, srcFreeze.holds, func() error {
+		// A cleanup has been asked for already: a signal is stopping this
+		// run. A job started now would be stopped by nobody.
+		if !bkStart.begin() {
+			return fmt.Errorf("%w: this run's backup job is not started, so nothing is copied", errStoppedBeforeRecording)
+		}
 		var err error
 		checkpointAt = time.Now()
 		advanced, err = libvirtsync.StartBackup(srcDom, mark, parent, cfg.SourceNBDBind, cfg.SourceNBDPort, qcowDisks)
+		// libvirt has answered: what it made can be found from here on, and a
+		// cleanup that is waiting for this goes on. Said before the -test
+		// fault below, which holds this function back and not libvirt.
+		bkStart.answered()
 		if err == nil {
 			err = injectStartFault(cfg.TestFault, srcFreeze.holds(), freezeTimeout)
 		}

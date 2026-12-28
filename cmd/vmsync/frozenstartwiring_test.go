@@ -126,6 +126,8 @@ func TestNothingThatCanWaitSitsInTheFreezeOrTheStart(t *testing.T) {
 			"setFreezeFailed": true,
 		}},
 		{"start", p.start, map[string]bool{
+			"bkStart.begin": true, "bkStart.answered": true, // a lock taken and given back, and no call to anything
+			"fmt.Errorf":              true, // a start that may not begin
 			"time.Now":                true, // the instant the replica holds
 			"libvirtsync.StartBackup": true,
 			"injectStartFault":        true, // -test only, and nil at once in a real run
@@ -599,17 +601,31 @@ func TestTheQueuedThawIsAPlainThawLeftBehindAndItsOutcomeIsSaid(t *testing.T) {
 	}
 }
 
-// libvirt can have made the checkpoint and the job before its answer arrives,
-// and a refused start can leave the checkpoint. Both cleanups must already be
-// armed when the start is asked. And of everything run() defers there, the thaw
-// runs first and the verdict on it right after.
+// A refused start can leave the checkpoint, and a start given up on never
+// returns to run(). So what the two cleanups go by is set, and both are
+// deferred, before the start is asked: checkpointAdvanced, and the mark the job
+// is stopped by. And of everything run() defers there, the thaw runs first and
+// the verdict on it right after.
 func TestTheCleanupsAreArmedBeforeTheStartAndTheThawRunsFirst(t *testing.T) {
 	p := frozenWindow(t)
-	for _, flag := range []string{"checkpointAdvanced", "backupActive"} {
-		at := assignsTrue(runBody(t), flag)
-		if len(at) != 1 || at[0] > p.call.Pos() {
-			t.Errorf("%s must be set to true once, before freezeStartThaw: found %d, armed before it: %v", flag, len(at), len(at) == 1 && at[0] < p.call.Pos())
+	at := assignsTrue(runBody(t), "checkpointAdvanced")
+	if len(at) != 1 || at[0] > p.call.Pos() {
+		t.Errorf("checkpointAdvanced must be set to true once, before freezeStartThaw: found %d, armed before it: %v", len(at), len(at) == 1 && at[0] < p.call.Pos())
+	}
+	marked := 0
+	ast.Inspect(runBody(t), func(n ast.Node) bool {
+		a, ok := n.(*ast.AssignStmt)
+		if !ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || exprText(a.Lhs[0]) != "backupMark" {
+			return true
 		}
+		marked++
+		if exprText(a.Rhs[0]) != "mark" || a.Pos() > p.call.Pos() {
+			t.Errorf("backupMark is set to %s, before freezeStartThaw: %v. It has to be the mark the start is handed, set before the start is asked: abortBackup stops the job by it", exprText(a.Rhs[0]), a.Pos() < p.call.Pos())
+		}
+		return true
+	})
+	if marked != 1 {
+		t.Errorf("backupMark is set %d times in %s(), want once", marked, runFuncName)
 	}
 	// The order they are deferred in, last deferred first to run.
 	var order []string
@@ -634,6 +650,187 @@ func TestTheCleanupsAreArmedBeforeTheStartAndTheThawRunsFirst(t *testing.T) {
 			t.Errorf("deferred in the order %v, want %v: the thaw is deferred last so that it runs first, before cleanups that take seconds, and the verdict on the thaw right before it so that it runs right after", order, want)
 			break
 		}
+	}
+}
+
+// The start tells bkStart of both its steps. That is what lets a cleanup asked
+// for before the start keep it from being made, and one asked for during it
+// wait for libvirt's answer.
+func TestTheStartTellsTheTrackerWhenItBeginsAndWhenLibvirtHasAnswered(t *testing.T) {
+	p := frozenWindow(t)
+	stmts := p.start.Body.List
+
+	// First of all: no start once a cleanup has been asked for.
+	first, ok := stmts[0].(*ast.IfStmt)
+	if !ok || exprText(first.Cond) != "!bkStart.begin(...)" || len(first.Body.List) != 1 || first.Else != nil {
+		t.Fatal("start does not begin with `if !bkStart.begin() { return ... }`: a signal that arrived first would be followed by a backup job nobody stops")
+	}
+	stopped := false
+	if ret, ok := first.Body.List[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+		if call, ok := ret.Results[0].(*ast.CallExpr); ok && exprText(call.Fun) == "fmt.Errorf" && len(call.Args) == 2 &&
+			strings.HasPrefix(exprText(call.Args[0]), `"%w`) && exprText(call.Args[1]) == "errStoppedBeforeRecording" {
+			stopped = true
+		}
+	}
+	if !stopped {
+		t.Error("a start that may not begin does not end the run with an error wrapping errStoppedBeforeRecording (`return fmt.Errorf(\"%w: ...\", errStoppedBeforeRecording)`): main() tells a run that was stopped from a failed sync by that")
+	}
+
+	// libvirt's answer is told right after the call that asks it: a -test
+	// fault, or anything else that came between, would keep a cleanup waiting
+	// for an answer libvirt has given.
+	at := -1
+	for i, s := range stmts {
+		if a, ok := s.(*ast.AssignStmt); ok && len(a.Rhs) == 1 && exprText(a.Rhs[0]) == "libvirtsync.StartBackup(...)" {
+			at = i
+		}
+	}
+	if at < 0 || at+1 >= len(stmts) {
+		t.Fatal("start has no `advanced, err = libvirtsync.StartBackup(...)` followed by what is done about its answer")
+	}
+	if told, ok := stmts[at+1].(*ast.ExprStmt); !ok || exprText(told.X) != "bkStart.answered(...)" {
+		t.Error("the statement after libvirtsync.StartBackup is not `bkStart.answered()`: until the tracker knows that libvirt has answered, a cleanup waits for it, and past its wait it leaves the job on the source")
+	}
+	for _, step := range []string{"bkStart.begin", "bkStart.answered"} {
+		if n := countMethodCalls(runBody(t), step); n != 1 {
+			t.Errorf("%s() calls %s %d times, want once, in the start", runFuncName, step, n)
+		}
+	}
+}
+
+// onceBody returns the body of the function a closure of run() hands to
+// once.Do, which has to be all that closure does.
+func onceBody(t *testing.T, closure, once string) *ast.BlockStmt {
+	t.Helper()
+	body := closureNamed(t, closure).Body
+	if len(body.List) == 1 {
+		if stmt, ok := body.List[0].(*ast.ExprStmt); ok {
+			if call, ok := stmt.X.(*ast.CallExpr); ok && exprText(call.Fun) == once+".Do" && len(call.Args) == 1 {
+				if fn, ok := call.Args[0].(*ast.FuncLit); ok {
+					return fn.Body
+				}
+			}
+		}
+	}
+	t.Fatalf("%s is not `%s.Do(func() { ... })` and nothing else", closure, once)
+	return nil
+}
+
+// abortBackup asks about the start before anything else, and so waits for one
+// that is out. It stops the job only of a run that asked for one, and says when
+// libvirt has not answered. The VM a -start run started is destroyed whatever
+// came of the start.
+func TestAbortBackupAsksAboutTheStartBeforeItStopsTheJob(t *testing.T) {
+	body := onceBody(t, "abortBackup", "abortOnce")
+	settledAt, stopAt, destroyAt := -1, -1, -1
+	for i, s := range body.List {
+		switch s := s.(type) {
+		case *ast.AssignStmt:
+			if len(s.Rhs) != 1 || exprText(s.Rhs[0]) != "bkStart.settle(...)" {
+				continue
+			}
+			settledAt = i
+			if len(s.Lhs) != 2 || exprText(s.Lhs[0]) != "asked" || exprText(s.Lhs[1]) != "answered" {
+				t.Error("abortBackup does not keep both answers of bkStart.settle (`asked, answered := ...`)")
+			}
+			if arg := s.Rhs[0].(*ast.CallExpr).Args; len(arg) != 1 || exprText(arg[0]) != "backupStartAnswerWait" {
+				t.Error("abortBackup does not give a start that is out backupStartAnswerWait to answer")
+			}
+		case *ast.IfStmt:
+			switch exprText(s.Cond) {
+			case "asked":
+				stopAt = i
+			case "started":
+				destroyAt = i
+			}
+		}
+	}
+	if settledAt < 0 || stopAt < 0 || destroyAt < 0 {
+		t.Fatalf("abortBackup must be, among its own statements, `asked, answered := bkStart.settle(backupStartAnswerWait)`, `if asked { ... }` and `if started { ... }`: found them at %d, %d, %d", settledAt, stopAt, destroyAt)
+	}
+	if settledAt > stopAt {
+		t.Error("abortBackup looks for the job before it has asked about the start: a start that is out has made no job yet, and the one it makes is stopped by nobody")
+	}
+	if n := countMethodCalls(body, "bkStart.settle"); n != 1 {
+		t.Errorf("abortBackup asks bkStart.settle %d times, want once", n)
+	}
+
+	stop := body.List[stopAt].(*ast.IfStmt)
+	var stopped token.Pos
+	for _, how := range []string{"libvirtsync.StopBackup", "libvirtsync.StopBackupViaReconnect"} {
+		if in, all := countMethodCalls(stop.Body, how), countMethodCalls(body, how); in != 1 || all != 1 {
+			t.Errorf("abortBackup calls %s %d times, %d of them under `if asked`: want once, under it", how, all, in)
+		}
+	}
+	ast.Inspect(stop.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && exprText(call.Fun) == "libvirtsync.StopBackup" {
+			stopped = call.Pos()
+		}
+		return true
+	})
+	var unanswered *ast.IfStmt
+	for _, s := range stop.Body.List {
+		if is, ok := s.(*ast.IfStmt); ok && exprText(is.Cond) == "!answered" {
+			unanswered = is
+		}
+	}
+	if unanswered == nil || !callsNamed(unanswered.Body, "trace.Error") {
+		t.Error("abortBackup does not say at ERROR that libvirt has not answered the start (`if !answered { trace.Error(...) }` under `if asked`): a job that libvirt goes on to make stays open on the source, and somebody has to know")
+	} else if unanswered.Pos() > stopped {
+		t.Error("that libvirt has not answered the start is said after the job is looked for: a stop that does not answer either would be killed with nothing said")
+	}
+
+	// How long the stop waited for the start is said with it, counted from
+	// before the wait: it is what tells a stop that waited for libvirt from
+	// one that hung.
+	timed := false
+	for _, s := range body.List[:settledAt] {
+		if a, ok := s.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && exprText(a.Lhs[0]) == "waitBegan" && exprText(a.Rhs[0]) == "time.Now(...)" {
+			timed = true
+		}
+	}
+	said := false
+	for _, l := range logsIn(stop.Body) {
+		if exprText(l.Fun) != "trace.Info" || len(l.Args) == 0 || exprText(l.Args[0]) != `"stopping libvirt backup job"` {
+			continue
+		}
+		for i := 1; i+1 < len(l.Args); i += 2 {
+			if exprText(l.Args[i]) == `"waited_for_start_ms"` && exprText(l.Args[i+1]) == "time.Since(...).Milliseconds(...)" {
+				if since := l.Args[i+1].(*ast.CallExpr).Fun.(*ast.SelectorExpr).X.(*ast.CallExpr).Args; len(since) == 1 && exprText(since[0]) == "waitBegan" {
+					said = true
+				}
+			}
+		}
+	}
+	if !timed || !said {
+		t.Errorf("abortBackup takes waitBegan := time.Now() before it asks about the start: %v, and says \"waited_for_start_ms\", time.Since(waitBegan).Milliseconds() with \"stopping libvirt backup job\": %v", timed, said)
+	}
+
+	if countMethodCalls(stop.Body, "srcDom.Destroy") != 0 || countMethodCalls(body.List[destroyAt], "srcDom.Destroy") != 1 {
+		t.Error("the VM a -start run started is not destroyed under `if started`, apart from `if asked`: a run stopped before it asked for its start would leave that VM running")
+	}
+}
+
+// cleanupOrphanedCheckpoint asks about the start before it reads anything:
+// libvirt makes the checkpoint in the same call as the job, and what the start
+// left can only be read once it has answered. A run that never asked for its
+// start has no checkpoint to look for.
+func TestTheCheckpointCleanupAsksAboutTheStartBeforeItReadsWhatWasLeft(t *testing.T) {
+	body := onceBody(t, "cleanupOrphanedCheckpoint", "checkpointCleanupOnce")
+	first, ok := body.List[0].(*ast.IfStmt)
+	if !ok || first.Init == nil || exprText(first.Cond) != "!asked" || first.Else != nil {
+		t.Fatal("cleanupOrphanedCheckpoint does not begin with `if asked, _ := bkStart.settle(backupStartAnswerWait); !asked { return }`: a checkpoint libvirt is still making can neither be found nor removed")
+	}
+	if init, ok := first.Init.(*ast.AssignStmt); !ok || len(init.Lhs) != 2 || exprText(init.Lhs[0]) != "asked" || len(init.Rhs) != 1 || exprText(init.Rhs[0]) != "bkStart.settle(...)" {
+		t.Error("what cleanupOrphanedCheckpoint asks first is not bkStart.settle")
+	} else if arg := init.Rhs[0].(*ast.CallExpr).Args; len(arg) != 1 || exprText(arg[0]) != "backupStartAnswerWait" {
+		t.Error("cleanupOrphanedCheckpoint does not give a start that is out backupStartAnswerWait to answer")
+	}
+	if ret, ok := first.Body.List[0].(*ast.ReturnStmt); !ok || len(first.Body.List) != 1 || len(ret.Results) != 0 {
+		t.Error("a run that never asked for its start is not left alone by cleanupOrphanedCheckpoint (`{ return }`)")
+	}
+	if n := countMethodCalls(body, "bkStart.settle"); n != 1 {
+		t.Errorf("cleanupOrphanedCheckpoint asks bkStart.settle %d times, want once", n)
 	}
 }
 

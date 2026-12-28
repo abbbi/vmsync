@@ -4324,8 +4324,10 @@ s33_sent_code="$(extract "$BENCH" stop_signal_send | grep -v '^[[:space:]]*#')"
 check "what was sent is written as each signal goes, and nothing follows the last" \
 	'[ "$sent" = 0 ] || sleep 0.03|kill -TERM "$pid" 2>/dev/null || break|sent=$((sent + 1))|printf '"'"'sent=%s\n'"'"' "$sent" >"$out"|done|return 0' \
 	"$(printf '%s\n' "$s33_sent_code" | sed -n '/while \[ -n "\$pid" \]/,/return 0/p' | sed 1d | sed 's/^[[:space:]]*//' | tr '\n' '|' | sed 's/|$//')"
+check "it looks a hundred times a second: what 33e signals a run for lasts a moment" 1 \
+	"$(printf '%s\n' "$s33_sent_code" | grep -c '^		sleep 0.01$')"
 check "the watcher gives up on a run that never says so" 1 \
-	"$(printf '%s\n' "$s33_sent_code" | grep -c 'while \[ \$i -lt 6000 \]; do$')"
+	"$(printf '%s\n' "$s33_sent_code" | grep -c 'while \[ \$i -lt 60000 \]; do$')"
 unset s33_sent_code
 unset -f s33_send s33_sender
 
@@ -4415,7 +4417,39 @@ check "nor one that says it is exiting without the rest of it" 1 "$(s33_clean "$
 check "a log that is not there is not one" 1 \
 	"$(rc=0; stop_signal_ended_clean "$WORK/s33-absent.log" || rc=$?; echo "$rc")"
 unset -f s33_clean
-unset s33_log s33_three
+
+# WAS THE RUN TOLD TO STOP BEFORE THE START OF ITS BACKUP JOB HAD ANSWERED: which
+# of two things it says first.
+eval "$(extract "$BENCH" stop_signal_before_start)"
+s33_starts='2026/12/28 10:00:00 INFO starting incremental pull backup parent_checkpoint=vmsync-cpt-1 new_checkpoint=vmsync-cpt-2'
+s33_told='2026/12/28 10:00:00 INFO received signal signal=terminated'
+s33_exports='2026/12/28 10:00:00 INFO source nbd port in use side=source kind=nbd_export host=127.0.0.1 port=10809'
+s33_relays='2026/12/28 10:00:00 INFO source nbd port in use side=source kind=bridge_remote host=127.0.0.1 port=10810'
+# s33_early LINE... -- what stop_signal_before_start answers for a log of those lines
+s33_early() {
+	printf '%s\n' "$@" >"$s33_log"
+	local rc=0
+	stop_signal_before_start "$s33_log" || rc=$?
+	echo "$rc"
+}
+check "a run told to stop before it says which port its backup job exports on was told before its start had answered" 0 \
+	"$(s33_early "$s33_starts" "$s33_told" "$s33_exports")"
+check "so was one that never came to say it" 0 "$(s33_early "$s33_starts" "$s33_told" "$s33_cleaned")"
+check "one told to stop after it had said so was not" 1 "$(s33_early "$s33_starts" "$s33_exports" "$s33_told" "$s33_cleaned")"
+check "a port it says for a relay is not the one its job exports on" 0 \
+	"$(s33_early "$s33_starts" "$s33_relays" "$s33_told" "$s33_exports")"
+check "the first signal is the one that counts, whatever is said after it" 0 \
+	"$(s33_early "$s33_starts" "$s33_told" "$s33_exports" "$s33_told")"
+check "and the first time it says the port, whatever it says again later" 1 \
+	"$(s33_early "$s33_starts" "$s33_exports" "$s33_told" "$s33_exports")"
+check "a run that was never told to stop was not" 1 "$(s33_early "$s33_starts" "$s33_exports")"
+check "a repeated stop signal is not the one that started the cleanup" 1 "$(s33_early "$s33_starts" "$s33_two" "$s33_cleaned")"
+check "a log that is not there says nothing" 1 \
+	"$(rc=0; stop_signal_before_start "$WORK/s33-absent.log" || rc=$?; echo "$rc")"
+check "a log with neither line does not end the stage, under the bench's own shell options" "went on:1" \
+	"$(set -euo pipefail; echo "$s33_starts" >"$s33_log"; rc=0; stop_signal_before_start "$s33_log" || rc=$?; echo "went on:$rc")"
+unset -f s33_early
+unset s33_log s33_three s33_starts s33_told s33_exports s33_relays
 
 # THE STAGE, with vmsync and the two watchers played. The watchers were driven
 # above; here each notes what the stage started it with, and writes how many
@@ -4447,6 +4481,15 @@ unset s33_log s33_three
 #                  the checkpoint; in the others the run completes
 #   S33_LAST       known | none         can the replica's checkpoint be read
 #   S33_AFTERCOPY  incr | full | fail   the sync after it
+#   S33_START      "RC SENT SAID STATE LEFT"  the run told to stop before the
+#                  start of its backup job had answered, with what S33_TWO and
+#                  S33_FROZEN take
+#   S33_START_AT   1 | 2 | 3 | never    the try in which the signals reach the
+#                  run that early
+#   S33_START_MISS stopped | completed  what becomes of a run they reach later:
+#                  stopped once its job is there, or never reached at all
+#   S33_START_SILENT_AT  the try in which the watcher writes nothing
+#   S33_AFTERSTART incr | full | fail   the sync after it
 #   S33_AFTER      incr | full | fail   the sync after 33a and 33b
 #   S33_KNOWN      yes | no             does this vmsync know the fault
 #   S33_STATE, S33_TARGET, S33_BUSY, S33_BASELINE  what the stage finds
@@ -4455,7 +4498,7 @@ s33_stage() {
 	RUN_DIR="$WORK/s33"
 	rm -rf "$RUN_DIR"
 	mkdir -p "$RUN_DIR/logs"
-	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" guestf="$RUN_DIR/guest" lastf="$RUN_DIR/last" watchf="$RUN_DIR/watchers" n=1 five=0 copy=0 started=0
+	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" guestf="$RUN_DIR/guest" lastf="$RUN_DIR/last" watchf="$RUN_DIR/watchers" n=1 five=0 copy=0 starts=0 started=0
 	: >"$jobf"
 	: >"$watchf"
 	echo "vmsync-cpt-1" >"$cpsf"
@@ -4497,6 +4540,11 @@ s33_stage() {
 		case "$phase" in
 		two-signals) read -r rc sent rest <<<"${S33_TWO:-1 2 clean nothing}" ;;
 		frozen) read -r rc sent rest <<<"${S33_FROZEN:-1 2 clean thawed nothing}" ;;
+		start)
+			read -r rc sent rest <<<"${S33_START:-1 2 clean thawed nothing}"
+			echo watched >>"$RUN_DIR/start-watches"
+			[ "${S33_START_SILENT_AT:-0}" != "$(wc -l <"$RUN_DIR/start-watches")" ] || sent=none
+			;;
 		*) sent="$4" ;;
 		esac
 		# none: a watcher that never found its run's line, and wrote nothing.
@@ -4576,7 +4624,7 @@ s33_stage() {
 		: >"$RUN_LOG"
 		RUN_RC=0
 		case "$phase" in
-		two-signals | frozen | five-signals | after-copy) watched ;;
+		two-signals | frozen | five-signals | after-copy | start) watched ;;
 		esac
 		case "$phase" in
 		baseline)
@@ -4666,6 +4714,32 @@ s33_stage() {
 			fi
 			;;
 		after-after-copy) next "${S33_AFTERCOPY:-incr}" ;;
+		start)
+			starts=$((starts + 1))
+			read -r rc sent how state left <<<"${S33_START:-1 2 clean thawed nothing}"
+			said "INFO starting incremental pull backup parent_checkpoint=vmsync-cpt-$n new_checkpoint=vmsync-cpt-9"
+			if [ "${S33_START_AT:-1}" = "$starts" ]; then
+				# Told to stop before the start of its backup job had answered.
+				told "$how"
+				echo "$state" >"$guestf"
+				leaves "$left"
+				RUN_RC="$rc"
+			elif [ "${S33_START_MISS:-stopped}" = completed ]; then
+				# The signals never reached it, and it completed.
+				said "INFO source nbd port in use side=source kind=nbd_export host=127.0.0.1 port=10809"
+				next incr
+			else
+				# Told to stop once its job was there: the cleanup found it.
+				said "INFO source nbd port in use side=source kind=nbd_export host=127.0.0.1 port=10809"
+				told clean
+				RUN_RC=1
+			fi
+			;;
+		after-start)
+			: >"$jobf"
+			sed -i '/^vmsync-cpt-9$/d' "$cpsf"
+			next "${S33_AFTERSTART:-incr}"
+			;;
 		after-*)
 			: >"$jobf"
 			sed -i '/^vmsync-cpt-9$/d' "$cpsf"
@@ -4690,17 +4764,17 @@ SOURCE_DOMAIN=s33
 TARGET_DOMAIN=s33-tgt
 CONF=/etc/bench.conf
 
-check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
-check "with one run under each hold, each followed by an ordinary sync" \
-	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast" \
+check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
+check "with one run under each hold and two that are not held, each followed by an ordinary sync" \
+	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast|ran start: |ran after-start: -verify=fast" \
 	"$(s33_runs)"
 check "each watcher reads the log and names the metrics file of the run it is for" \
-	"started watch two-signals: logs/stop-signal.two-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.two-signals.prom | 2 | stop-signal.sent|started watch frozen: logs/stop-signal.frozen.log | TEST FAULT slow-backup-start | prom/stop-signal.frozen.prom | 2 | stop-signal.sent|started watch five-signals: logs/stop-signal.five-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.five-signals.prom | 5 | stop-signal.sent|started watch after-copy: logs/stop-signal.after-copy.log | prom/stop-signal.after-copy.prom | stop-signal.sent" \
+	"started watch two-signals: logs/stop-signal.two-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.two-signals.prom | 2 | stop-signal.sent|started watch frozen: logs/stop-signal.frozen.log | TEST FAULT slow-backup-start | prom/stop-signal.frozen.prom | 2 | stop-signal.sent|started watch five-signals: logs/stop-signal.five-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.five-signals.prom | 5 | stop-signal.sent|started watch after-copy: logs/stop-signal.after-copy.log | prom/stop-signal.after-copy.prom | stop-signal.sent|started watch start: logs/stop-signal.start.log | starting [a-z]* pull backup | prom/stop-signal.start.prom | 2 | stop-signal.sent" \
 	"$(s33_stage | grep '^started ' | tr '\n' '|' | sed 's/|$//')"
 check "those are the names a run of the bench gives its log and its metrics file" 2 \
 	"$(extract "$BENCH" run_vmsync | grep -c -e '^        local prom_file="\$RUN_DIR/prom/\${scenario}.\${phase}.prom"$' -e '^        local log_file="\$RUN_DIR/logs/\${scenario}.\${phase}.log"$')"
 check "a guest with no agent: the frozen run is not graded and nothing is synced after it, the rest passes" \
-	"0 0 0 0 N/A 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
+	"0 0 0 0 N/A 0 0 0 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
 	"$(S33_AGENT=no s33_rows)|$(S33_AGENT=no s33_stage | grep '^ran ' | sed -n '/^ran frozen/,/^ran five-signals/p' | tr '\n' '|' | sed 's/|$//')"
 
 s33_ends="two-signals: a run told twice to stop ends through its cleanup"
@@ -4789,8 +4863,46 @@ check "33d: no try finds the log the try before it left" "" \
 check "33d: the sync after it is made whether or not the check was graded" 1 "$(S33_COPY_AT=never s33_tries after-after-copy)"
 check "33d: a next sync that copies in full fails" 1 "$(S33_AFTERCOPY=full s33_said "$s33_nextc")"
 check "33d: a next sync that fails fails" 1 "$(S33_AFTERCOPY=fail s33_said "$s33_nextc")"
-unset -f s33_tries
 unset s33_kept s33_nextc
+
+s33_stopped="start: a run told to stop while its backup job is being started ends through its cleanup"
+# s33_starting -- what that first check was given, and whether the stage thawed the guest itself
+s33_starting() {
+	printf '%s|%s' "$(s33_said "$s33_stopped")" "$([ -e "$WORK/s33/given-back" ] && echo thawed-by-the-stage)"
+}
+# s33_last3 -- the three checks of 33e, which are the stage's last
+s33_last3() { s33_rows | awk '{ print $(NF-2), $(NF-1), $NF }'; }
+check "33e: the line the watcher signals on is what a run says when it starts its backup, incremental or full, and nothing else it says" "1 1 0 0" \
+	"$(for line in 'INFO starting incremental pull backup parent_checkpoint=a' 'INFO starting full pull backup (no incremental bitmap)' 'ERROR sync failed error=start pull backup (tcp 127.0.0.1:10809): refused' 'INFO creating incremental checkpoint=a parent=b'; do echo "$line" | grep -c 'starting [a-z]* pull backup' || true; done | tr '\n' ' ' | sed 's/ $//')"
+check "33e: a run that leaves nothing passes, and the stage does not thaw its guest" "0|" "$(s33_starting)"
+check "33e: one that never logs its second signal fails" "1|" "$(S33_START="1 2 noline2 thawed nothing" s33_starting)"
+check "33e: one that never says its cleanup is complete fails" "1|" "$(S33_START="1 2 nocomplete thawed nothing" s33_starting)"
+check "33e: one that says it is exiting without it fails" "1|" "$(S33_START="1 2 forced thawed nothing" s33_starting)"
+check "33e: one that ends in success fails" "1|" "$(S33_START="0 2 clean thawed nothing" s33_starting)"
+check "33e: one that was sent a single signal fails" "1|" "$(S33_START="1 1 clean thawed nothing" s33_starting)"
+check "33e: a guest left frozen fails, and the stage thaws it" "1|thawed-by-the-stage" "$(S33_START="1 2 clean frozen nothing" s33_starting)"
+check "33e: a guest with no agent to ask passes: it cannot have been frozen" "0|" "$(S33_START="1 2 clean none nothing" s33_starting)"
+check "33e: a backup job left on the source fails that check, and no other" "0 1 0" "$(S33_START="1 2 clean thawed job" s33_last3)"
+check "33e: a checkpoint left on the source fails it too" "0 1 0" "$(S33_START="1 2 clean thawed checkpoint" s33_last3)"
+check "33e: a next sync that copies in full fails" "0 0 1" "$(S33_AFTERSTART=full s33_last3)"
+check "33e: a next sync that fails fails" "0 0 1" "$(S33_AFTERSTART=fail s33_last3)"
+check "33e: signals that reach the run at once: one try" 1 "$(s33_tries start)"
+check "33e: only in the second try: two, and it is graded" "2|0 0 0" \
+	"$(S33_START_AT=2 s33_tries start)|$(S33_START_AT=2 s33_last3)"
+check "33e: in the third: three, and it is graded" "3|0 0 0" \
+	"$(S33_START_AT=3 s33_tries start)|$(S33_START_AT=3 s33_last3)"
+check "33e: never: three tries, the first check is not graded, and what the last run left still is" "3|N/A 0 0" \
+	"$(S33_START_AT=never s33_tries start)|$(S33_START_AT=never s33_last3)"
+check "33e: and why is said" "in three tries the signals did" \
+	"$(S33_START_AT=never s33_stage >/dev/null; awk -F'\t' -v label="$s33_stopped" '$1 == label { print $2 }' "$WORK/s33/reasons" | cut -d' ' -f1-6)"
+check "33e: no try finds the log the try before it left" "" \
+	"$(S33_START_AT=never s33_stage | grep '^stale ' | tr '\n' '|')"
+check "33e: a try whose run completed is not held against the next: the checkpoints are read again before each try" "0 0 0" \
+	"$(S33_START_AT=2 S33_START_MISS=completed s33_last3)"
+check "33e: a watcher that wrote nothing is not taken for one that sent both: what the try before wrote is gone" "1|" \
+	"$(S33_START_AT=2 S33_START_SILENT_AT=2 s33_starting)"
+unset -f s33_tries s33_starting s33_last3
+unset s33_stopped
 
 # WHAT THE STAGE STANDS DOWN FOR, before it runs anything.
 check "no TAMPER_DISK_DEV: stood down, nothing synced" \
@@ -4807,13 +4919,13 @@ check "a baseline sync that fails: stood down after it" \
 # AND ITS SHAPE: every watcher is started on a log the stage has just removed,
 # before the run it watches, and ended after it, whatever that run did.
 s33_code() { extract "$BENCH" stage_stop_signal | grep -v '^[[:space:]]*#'; }
-check "each of the four runs is watched: watcher started, run, watcher ended, and what an earlier phase or try left is removed first" \
-	'send|sync two-signals|kill|wait|rm sent|send|sync frozen|kill|wait|rm five-signals|send|sync five-signals|kill|wait|rm after-copy|copy|sync after-copy|kill|wait' \
+check "each of the five runs is watched: watcher started, run, watcher ended, and what an earlier phase or try left is removed first" \
+	'send|sync two-signals|kill|wait|rm sent|send|sync frozen|kill|wait|rm five-signals|send|sync five-signals|kill|wait|rm after-copy|copy|sync after-copy|kill|wait|rm start|rm sent|send|sync start|kill|wait' \
 	"$(s33_code | sed -n -e 's/^[[:space:]]*rm -f "\$RUN_DIR\/logs\/\$sc\.\([a-z-]*\)\.log"$/rm \1/p' -e 's/^[[:space:]]*rm -f "\$out"$/rm sent/p' \
 		-e 's/^[[:space:]]*stop_signal_send .* &$/send/p' -e 's/^[[:space:]]*stop_signal_after_copy .* &$/copy/p' \
-		-e 's/^[[:space:]]*bench_sync "\$sc" \(two-signals\|frozen\|five-signals\|after-copy\)\( .*\)\{0,1\}$/sync \1/p' \
+		-e 's/^[[:space:]]*bench_sync "\$sc" \(two-signals\|frozen\|five-signals\|after-copy\|start\)\( .*\)\{0,1\}$/sync \1/p' \
 		-e 's/^[[:space:]]*kill "\$watch" 2>\/dev\/null || true$/kill/p' -e 's/^[[:space:]]*wait "\$watch" 2>\/dev\/null || true$/wait/p' | tr '\n' '|' | sed 's/|$//')"
-check "the watcher's process is the one the stage ends" 4 "$(s33_code | grep -c '^[[:space:]]*watch=\$!$')"
+check "the watcher's process is the one the stage ends" 5 "$(s33_code | grep -c '^[[:space:]]*watch=\$!$')"
 # WHERE A STAGE HAS TO BE LISTED to be run at all: the list behind `--stages
 # all`, the dispatcher, and --help.
 check "the stage is in the list of all stages, after stage 32" 1 \
@@ -4826,7 +4938,7 @@ check "its rows are its own, and it is numbered 33" "^(stop-signal|precondition)
 check "its rows are kept out of the matrix's verdict" 1 "$(grep -c "^NON_MATRIX_SCENARIOS='.*|stop-signal\\$)'\$" "$BENCH")"
 check "the report has its section, with its own rows and its own note when it has none" "1 1 1 1" \
 	"$(grep -c '^                echo "## Stage 33: a stop signal ends a run through its cleanup"$' "$BENCH") $(grep -c "^                if awk -F, 'NR>1 && \$1==\"stop-signal\" { found=1 } END { exit !found }' \"\$CSV\"; then\$" "$BENCH") $(grep -c 'NR>1 && \$1=="stop-signal" { ph = \$2; gsub(/_/, " ", ph); printf ' "$BENCH") $(grep -c '^                        section_no_rows_note stop-signal "opt in with ' "$BENCH")"
-unset -f s33_stage s33_said s33_rows s33_runs s33_code s33_process s33_end stage_stop_signal stop_signal_run_pid stop_signal_send stop_signal_after_copy stop_signal_ended_clean
+unset -f s33_stage s33_said s33_rows s33_runs s33_code s33_process s33_end stage_stop_signal stop_signal_run_pid stop_signal_send stop_signal_after_copy stop_signal_ended_clean stop_signal_before_start
 unset -f frozen_start_left_clean frozen_start_guest_state dom_state stage_needs_target_shutoff virsh_uri source_job_export source_own_checkpoints vmsync_meta_field
 unset -f bench_sync bench_sync_ok bench_sync_hint log_reason said fault again cleaned forced told leaves next watched
 unset TAMPER_DISK_DEV SOURCE_URI TARGET_URI SOURCE_DOMAIN TARGET_DOMAIN CONF RUN_DIR RUN_LOG RUN_RC VMSYNC_BIN DRY_RUN s33_bin s33_prom s33_two s33_cleaned s33_forced

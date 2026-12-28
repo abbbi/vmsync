@@ -235,7 +235,9 @@ func abortBackupAndWait(dom sourceDomain, within time.Duration) error {
 // in the moment between this run's own check and its refused BackupBegin.
 //
 // No job at all is a success. A job libvirt is still setting up is not visible
-// here yet; the next run finds it by its mark.
+// here yet, which is why vmsync's cleanup waits for the start to answer before
+// it calls this (backupStart in cmd/vmsync). One that appears later still is
+// found by the next run, by its mark.
 func StopBackup(dom sourceDomain, mark BackupMark) error {
 	jobXML, running, err := currentBackupJob(dom)
 	if err != nil {

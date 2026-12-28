@@ -23,7 +23,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -228,6 +230,199 @@ func TestOfSeveralThawsAskedForDuringTheFreezeOnlyOneThaws(t *testing.T) {
 	wg.Wait()
 	if thaws != 1 {
 		t.Errorf("%d callers were told to thaw, want exactly one", thaws)
+	}
+}
+
+// --- backupStart: who removes what the start made --------------------------
+
+func TestARunThatNeverAskedForItsStartHasMadeNothing(t *testing.T) {
+	var s backupStart
+	began := time.Now()
+	if asked, answered := s.settle(10 * time.Second); asked || answered {
+		t.Errorf("settle on a start that was never asked for = %v, %v, want false, false", asked, answered)
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("settle waited %s for a start that was never asked for", took)
+	}
+}
+
+// The signal that arrives before the start: no job may be started at all, since
+// the cleanup that would have stopped it has already been and gone.
+func TestNoBackupStartBeginsOnceACleanupHasBeenAskedFor(t *testing.T) {
+	var s backupStart
+	s.settle(time.Second)
+	if s.begin() {
+		t.Error("the start was allowed after a cleanup had been asked for: its job stays open on the source until the next run finds it")
+	}
+	if asked, answered := s.settle(time.Second); asked || answered {
+		t.Errorf("settle after a start that was refused = %v, %v, want false, false: nothing was asked of libvirt, so there is nothing to remove", asked, answered)
+	}
+}
+
+func TestAStartThatHasAnsweredIsNotWaitedFor(t *testing.T) {
+	var s backupStart
+	if !s.begin() {
+		t.Fatal("the start was refused though no cleanup had been asked for")
+	}
+	s.answered()
+	began := time.Now()
+	for _, when := range []string{"the first", "a second"} {
+		if asked, answered := s.settle(10 * time.Second); !asked || !answered {
+			t.Errorf("%s settle on a start that has answered = %v, %v, want true, true", when, asked, answered)
+		}
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("settle waited %s for a start that had answered already", took)
+	}
+}
+
+// The signal that arrives while the start is out: the cleanup waits for
+// libvirt's answer, because until then there is nothing for it to find.
+func TestACleanupAskedForDuringTheStartWaitsForItsAnswer(t *testing.T) {
+	var s backupStart
+	s.begin()
+	type result struct{ asked, answered bool }
+	settled := make(chan result, 1)
+	go func() {
+		asked, answered := s.settle(10 * time.Second)
+		settled <- result{asked, answered}
+	}()
+	// Give the cleanup time to start waiting, then check that it still is.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case got := <-settled:
+		t.Fatalf("settle returned %v before libvirt had answered the start: the job appears a moment later, with nobody left to stop it", got)
+	default:
+	}
+	answeredAt := time.Now()
+	s.answered()
+	select {
+	case got := <-settled:
+		if got != (result{true, true}) {
+			t.Errorf("the waiting settle = %v, want true, true", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("settle did not return once libvirt had answered the start")
+	}
+	if took := time.Since(answeredAt); took > time.Second {
+		t.Errorf("settle returned %s after libvirt's answer: it has to go on as soon as the answer is there, not when its wait is over", took)
+	}
+}
+
+// And no longer than it is given: the process has to end.
+func TestACleanupWaitsOnlyAsLongAsItIsGivenForAStartThatDoesNotAnswer(t *testing.T) {
+	var s backupStart
+	s.begin()
+	const wait = 100 * time.Millisecond
+	began := time.Now()
+	asked, answered := s.settle(wait)
+	took := time.Since(began)
+	if !asked || answered {
+		t.Errorf("settle on a start that has not answered = %v, %v, want true, false", asked, answered)
+	}
+	if took < wait {
+		t.Errorf("settle returned after %s, before the %s it was given were over: a start about to answer would leave its job behind", took, wait)
+	} else if took > 20*wait {
+		t.Errorf("settle returned after %s for a wait of %s", took, wait)
+	}
+	// An answer that comes later is still an answer, for whoever asks then.
+	s.answered()
+	if asked, answered := s.settle(wait); !asked || !answered {
+		t.Errorf("settle after the late answer = %v, %v, want true, true", asked, answered)
+	}
+}
+
+// The two cleanups ask at the same moment, each on its own. Both wait, and both
+// get the answer.
+func TestSeveralCleanupsAskedForDuringTheStartAllWaitForItsAnswer(t *testing.T) {
+	var s backupStart
+	s.begin()
+	var wg sync.WaitGroup
+	got := make(chan [2]bool, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			asked, answered := s.settle(10 * time.Second)
+			got <- [2]bool{asked, answered}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	if early := len(got); early != 0 {
+		t.Fatalf("%d of 8 cleanups went on before libvirt had answered the start", early)
+	}
+	s.answered()
+	wg.Wait()
+	close(got)
+	for each := range got {
+		if each != [2]bool{true, true} {
+			t.Errorf("a waiting settle = %v, want [true true]", each)
+		}
+	}
+}
+
+// The start and the cleanup do not wait for each other and can come at the same
+// moment. Whichever is first, a start that began is one the cleanup knows of,
+// and a start the cleanup does not know of never began.
+func TestAStartThatBeganIsAlwaysOneTheCleanupKnowsOf(t *testing.T) {
+	for i := 0; i < 2000; i++ {
+		var s backupStart
+		var began, asked bool
+		both := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-both
+			if began = s.begin(); began {
+				s.answered()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-both
+			asked, _ = s.settle(10 * time.Second)
+		}()
+		close(both)
+		wg.Wait()
+		if began != asked {
+			t.Fatalf("round %d: the start began: %v, and the cleanup was told it had been asked for: %v. A start the cleanup knows nothing of leaves its job on the source", i, began, asked)
+		}
+	}
+}
+
+// What a cleanup waits for a start, and what it then has to do, must be over
+// inside the time vmsync-agent's unit allows a stop: past it systemd kills the
+// run, and nothing more is cleaned up.
+func TestACleanupThatWaitsForTheStartEndsInsideTheUnitsStopTimeout(t *testing.T) {
+	if backupStartAnswerWait != 15*time.Second {
+		t.Errorf("backupStartAnswerWait = %s, want 15s", backupStartAnswerWait)
+	}
+	if backupStartAnswerWait != freezeAnswerWait("") {
+		t.Errorf("backupStartAnswerWait = %s and a thaw waits %s for a freeze that is still out: one wait for a libvirt call that has not answered, as backupStartAnswerWait's comment says", backupStartAnswerWait, freezeAnswerWait(""))
+	}
+	unit, err := os.ReadFile(filepath.Join("..", "..", "contrib", "systemd", "vmsync-agent.service"))
+	if err != nil {
+		t.Fatalf("cannot read the shipped systemd unit: %v", err)
+	}
+	var allowed time.Duration
+	for _, line := range strings.Split(string(unit), "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "TimeoutStopSec="); ok {
+			seconds, err := strconv.Atoi(value)
+			if err != nil {
+				t.Fatalf("the unit's TimeoutStopSec is %q, not a number of seconds", value)
+			}
+			allowed = time.Duration(seconds) * time.Second
+		}
+	}
+	if allowed == 0 {
+		t.Fatal("the shipped unit has no TimeoutStopSec line")
+	}
+	// The removal of the checkpoint is the longer of the two cleanups: the
+	// wait, the grace run() is given to keep its checkpoint, the call, and the
+	// call once more on a new connection.
+	if longest := backupStartAnswerWait + checkpointKeepGrace + 2*srcDomCallTimeout; longest >= allowed {
+		t.Errorf("a cleanup that waits for the start can take %s and the unit allows a stop %s: systemd would kill the run before it has removed what the start made", longest, allowed)
 	}
 }
 

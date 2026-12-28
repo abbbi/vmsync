@@ -2157,8 +2157,9 @@ out gives the exact `virsh detach-disk` that removes it.
 ### Stage 33 (`stop-signal`), opt-in — a stop signal ends a run through its cleanup
 
 The claim: **a sync that is told to stop gives the source back before it ends,
-however often it is told, and a run stopped at the very end of its copy leaves
-a pair the next sync can use.**
+however often it is told. A run stopped at the very end of its copy leaves a
+pair the next sync can use, and one stopped while libvirt is starting its
+backup job leaves no job behind.**
 
 The first stop signal starts the cleanup: the guest is thawed, a source
 suspended for `-verify` resumed, the backup job stopped, the exports torn
@@ -2173,17 +2174,20 @@ and the agent signals each vmsync it started on top of that.
 | 33b | two SIGTERMs while `-test=slow-backup-start` holds its guest frozen | the guest's own agent says it is thawed after the run, and the rest as in 33a |
 | 33c | five SIGTERMs in the hold of 33a | the run logs the fourth and says that the fifth ends it. The sync after it removes what that left on the source, is incremental and verifies |
 | 33d | one SIGTERM when its last disk is complete | the cleanup removes that run's checkpoint from the source while the run is on its last steps, so the run fails and the replica keeps the checkpoint it had. The next sync is incremental and verifies |
+| 33e | two SIGTERMs when the run says it is starting its backup, a moment before it asks libvirt for the job | the run ends through its cleanup, and no backup job and no checkpoint of that run stay on the source. The next sync is incremental and verifies |
 
 **How the signals are sent.** A watcher waits for a line of the run's log and
 signals the run, which it finds as the vmsync whose command line names that
-run's own metrics file. The signals are three hundredths of a second apart.
+run's own metrics file. It looks for the line a hundred times a second, and the
+signals are three hundredths of a second apart.
 The log of a phase that is tried more than once is removed before each try, so
 that a line left by the try before cannot stand for the run being watched.
 
-**33c and 33d depend on when a signal lands**, and are tried up to three
+**33c, 33d and 33e depend on when a signal lands**, and are tried up to three
 times. 33c is graded when the fifth signal reached the run before it had
-ended, and 33d when the cleanup did remove the checkpoint. Otherwise the check
-is recorded as `N/A`. The syncs after them are graded either way.
+ended, 33d when the cleanup did remove the checkpoint, and 33e when the run
+was told to stop before the start of its backup job had answered. Otherwise
+the check is recorded as `N/A`. The syncs after them are graded either way.
 
 **33d is the window this stage exists for.** Once its last disk is complete, a
 run still stops its exports and stamps the replica before it keeps its
@@ -2193,6 +2197,16 @@ checkpoint its source no longer has: every later sync is then refused.
 vmsync's own tests pin the rule that prevents it
 (`cmd/vmsync/checkpointfate_test.go`); this stage shows what the pair is left
 with.
+
+**33e is the moment a cleanup can come too early.** libvirt shows no backup
+job until it has made one, and the cleanup looks for the job once. So a run
+that was told to stop does not start a job any more, and a cleanup that finds
+the start still out waits for libvirt's answer, fifteen seconds at the most,
+before it stops the job and removes the checkpoint. The stage reads from the
+run's log whether the signals came that early: the run says that it received
+the signal before it says which port its backup job exports the disks on, or it
+never says the latter. A run stopped later than that is what 33a covers; what
+it left is checked all the same. It needs no agent in the guest.
 
 **A guest without an agent cannot be frozen.** 33b is recorded as `N/A` there
 and makes no sync after it; everything else still runs.
