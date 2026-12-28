@@ -141,7 +141,7 @@ STAGES="matrix,verify,reinit,snapshot,journal,retention"
 # The "want ..." list this was first copied from had checksum third, for
 # historical reasons, which made `--stages all` run stage 13 before stage 3
 # while --help promised stage-number order.
-ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job,relay-keepalive,frozen-start"
+ALL_STAGES="matrix,verify,reinit,snapshot,define,failover,fence-agent,verify-long,retention,restore,invert,wedge,checksum,verify-failure,commit-barrier,interrupted-reinit,journal,colocated,leftovers,reinit-order,lock-lease,redefine-probe,reinit-orphan,supervise,exclude,generation,qmp-census,ignore-disk,no-helper,source-job,relay-keepalive,frozen-start,stop-signal"
 
 # INTERRUPTED: vmsync catches SIGINT/SIGTERM itself (cleanup, then a plain
 # os.Exit(1) -- see cmd/vmsync/main.go's own signal handling), so a Ctrl+C
@@ -240,6 +240,7 @@ Options:
                                                      30  source-job
                                                      31  relay-keepalive
                                                      32  frozen-start
+                                                     33  stop-signal
                            Or one of two shorthands, used on their own rather
                            than inside a list:
                              all             every stage above, in that order
@@ -259,8 +260,8 @@ Options:
                            leftovers, reinit-order, lock-lease,
                            redefine-probe, reinit-orphan, supervise, exclude,
                            generation, no-helper, source-job,
-                           relay-keepalive and frozen-start are opt-in, see
-                           below.
+                           relay-keepalive, frozen-start and stop-signal
+                           are opt-in, see below.
                            commit-barrier additionally
                            needs a source domain with two or more qcow2 disks,
                            and skips cleanly without one. colocated needs
@@ -5507,7 +5508,7 @@ stage_fence_agent() {
 # counting as one of its own transport runs -- so a full --stages all run
 # reported Stage 1 as FAILED, with a count of "N of M vmsync runs exited
 # non-zero" that no transport combination in the matrix table accounts for.
-NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$|relay-keepalive$|frozen-start$)'
+NON_MATRIX_SCENARIOS='^(generation$|verify-|reinit-after-failures$|ext-snapshot$|define-|failover$|fence-agent$|retention$|restore$|invert$|wedge$|checksum$|commit-barrier$|interrupted-reinit$|journal$|colocated$|leftovers$|reinit-order$|lock-lease$|redefine-probe$|reinit-orphan$|supervise$|exclude$|qmp-census$|ignore-disk$|no-helper$|source-job$|relay-keepalive$|frozen-start$|stop-signal$)'
 
 # stage_pattern STAGE -> the regex matching that stage's scenario column.
 # --- Stage 8: verify after a long incremental chain --------------------------
@@ -15622,6 +15623,262 @@ stage_frozen_start() {
 	fi
 }
 
+# --- Stage 33: a stop signal ends a run through its cleanup -----------------
+#
+# THE CLAIM: a sync that is told to stop gives the source back before it ends,
+# however often it is told. The first stop signal starts its cleanup; a second,
+# a third and a fourth are logged and change nothing; the fifth ends the
+# process at once. And a run stopped at the very end of its copy leaves a pair
+# the next sync can use.
+#
+# TWO SIGNALS ARE WHAT A SUPERVISOR SENDS. systemd signals every process of
+# vmsync-agent's unit, and the agent signals each vmsync it started on top of
+# that. A cleanup that ended at the second one would leave a guest frozen, a
+# source suspended for -verify paused, and the backup job open.
+#
+# The signals go to the vmsync this stage has just started: the process whose
+# command line names that run's own metrics file. They are sent by a watcher
+# that waits for a line of that run's log, so the log of a phase that is tried
+# more than once is removed before each try: a line left there by the try
+# before would have the watcher signal the next run before it has said anything.
+#
+#   33a  two SIGTERMs while -test=stall-after-backup-start holds the run still
+#        with its backup job open. The run ends through its cleanup and says
+#        which signal would have ended it, no backup job and no checkpoint of
+#        that run stay on the source, and the next sync is incremental.
+#   33b  two SIGTERMs while -test=slow-backup-start holds the guest frozen
+#        behind a start that does not return. The guest's own agent says it is
+#        thawed after the run, and the rest as in 33a. It needs a guest that
+#        can be frozen, so one with an agent.
+#   33c  five SIGTERMs in the hold of 33a. The run says that the fifth ends it.
+#        What it left on the source is the next sync's to remove, and that sync
+#        is incremental.
+#   33d  one SIGTERM when the last disk of an ordinary sync is complete. The
+#        cleanup removes that run's checkpoint from the source while the run
+#        is on its last steps, so the run must not record it on the replica:
+#        the replica keeps the checkpoint it had, and the next sync is
+#        incremental.
+#
+# 33c and 33d depend on when a signal lands. 33c is graded when the fifth
+# signal reached the run before it had ended, and 33d when the cleanup did
+# remove the checkpoint. Each is tried up to three times, and recorded as N/A
+# when it never came to that.
+
+# stop_signal_run_pid PROM -- the process id of the vmsync whose command line
+# names the metrics file PROM, which is the run a phase of this stage has just
+# started. Nothing when there is none.
+stop_signal_run_pid() {
+	local prom="$1" pid
+	for pid in $(pgrep -x "$(basename "$VMSYNC_BIN")" 2>/dev/null); do
+		if tr '\0' '\n' 2>/dev/null <"/proc/$pid/cmdline" | grep_q -xF -- "$prom"; then
+			printf '%s' "$pid"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# stop_signal_send LOG MARKER PROM COUNT OUT -- wait for the run writing LOG to
+# say MARKER, then send it COUNT stop signals, three hundredths of a second
+# apart, and write to OUT how many it was sent. Runs in the background beside
+# the sync it watches; the stage ends it.
+#
+# OUT is written as each signal goes, and nothing follows the last one: a run
+# that ends at once on a signal has the stage end this watcher a moment later,
+# and what was sent by then has to be on record.
+stop_signal_send() {
+	local log_file="$1" marker="$2" prom="$3" count="$4" out="$5" i=0 pid sent=0
+	while [ $i -lt 6000 ]; do
+		if grep -q -- "$marker" "$log_file" 2>/dev/null; then
+			pid="$(stop_signal_run_pid "$prom")"
+			printf 'sent=0\n' >"$out"
+			while [ -n "$pid" ] && [ "$sent" -lt "$count" ]; do
+				[ "$sent" = 0 ] || sleep 0.03
+				kill -TERM "$pid" 2>/dev/null || break
+				sent=$((sent + 1))
+				printf 'sent=%s\n' "$sent" >"$out"
+			done
+			return 0
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# stop_signal_after_copy LOG PROM OUT -- wait for the run writing LOG to say
+# that every disk it reads is complete, then send it one stop signal at once,
+# and write to OUT whether it was sent. Runs in the background beside the sync
+# it watches; the stage ends it.
+#
+# The run says once for each disk that it reads it, and once that it is
+# complete. What the run does after the last of those lines is what this is
+# for: it stops its exports and stamps the replica before it keeps its
+# checkpoint, and a signal that lands there has the cleanup remove a checkpoint
+# the run is about to record.
+stop_signal_after_copy() {
+	local log_file="$1" prom="$2" out="$3" i=0 disks complete pid
+	while [ $i -lt 60000 ]; do
+		disks="$(grep -c 'reading disk via libvirt backup NBD tcp export' "$log_file" 2>/dev/null || true)"
+		complete="$(grep -c 'disk sync complete' "$log_file" 2>/dev/null || true)"
+		if [ "${disks:-0}" -gt 0 ] && [ "${complete:-0}" -ge "${disks:-0}" ]; then
+			pid="$(stop_signal_run_pid "$prom")"
+			if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then
+				printf 'sent=1\n' >"$out"
+			else
+				printf 'sent=0\n' >"$out"
+			fi
+			return 0
+		fi
+		sleep 0.01
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# stop_signal_ended_clean LOG -- whether the run writing LOG was told a second
+# time to stop, went on with its cleanup, and ended through it.
+stop_signal_ended_clean() {
+	local log_file="$1"
+	grep -q 'received stop signal number 2 while the cleanup is running' "$log_file" 2>/dev/null || return 1
+	grep -q 'cleanup complete, forcing process exit' "$log_file" 2>/dev/null || return 1
+	! grep -q 'exiting NOW without finishing the cleanup' "$log_file" 2>/dev/null
+}
+
+stage_stop_signal() {
+	log "=== Stage 33: a stop signal ends a run through its cleanup ==="
+	local sc=stop-signal ok before out watch sent state try last after
+
+	if [ "$DRY_RUN" = yes ]; then
+		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
+		return 0
+	fi
+	if [ -z "${TAMPER_DISK_DEV:-}" ]; then
+		warn "SKIP stage 33: needs TAMPER_DISK_DEV in $CONF -- it names the disk whose export tells whose backup job is running on the source."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP TAMPER_DISK_DEV unset"
+		return 0
+	fi
+	if [ "$(dom_state "$SOURCE_URI" "$SOURCE_DOMAIN" 2>/dev/null || true)" != running ]; then
+		warn "SKIP stage 33: $SOURCE_DOMAIN is not running, and a stop signal has the most to undo on a running guest."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP source not running"
+		return 0
+	fi
+	stage_needs_target_shutoff "$CSV" "$sc" "stage stop-signal" || return 0
+	if virsh_uri "$SOURCE_URI" backup-dumpxml "$SOURCE_DOMAIN" >/dev/null 2>&1; then
+		warn "SKIP stage 33: a backup job is already running on $SOURCE_DOMAIN. It may be a real one, so this stage does not touch it."
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP a backup job is already running"
+		return 0
+	fi
+
+	# The stage needs a pair whose syncs succeed, or a failure below would be
+	# anybody's.
+	bench_sync "$sc" baseline
+	if ! bench_sync_ok; then
+		warn "SKIP stage 33: the baseline sync failed, so a failure below would prove nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		results_row "$CSV" "$sc" precondition "" "" "" "" "" "" "SKIP baseline sync failed"
+		return 0
+	fi
+	out="$RUN_DIR/stop-signal.sent"
+
+	# --- 33a: told twice to stop, with its backup job open --------------------
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	stop_signal_send "$RUN_DIR/logs/$sc.two-signals.log" 'TEST FAULT stall-after-backup-start' "$RUN_DIR/prom/$sc.two-signals.prom" 2 "$out" &
+	watch=$!
+	bench_sync "$sc" two-signals -test=stall-after-backup-start
+	kill "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	if grep_q 'unknown -test fault' "$RUN_LOG"; then
+		fo_check "$sc" "a run can be held still with its backup job open" 1 \
+			"this vmsync does not know -test=stall-after-backup-start, so nothing in this stage can be staged with it. $(log_reason "$RUN_LOG")"
+		return 0
+	fi
+	sent="$(sed -n 's/^sent=//p' "$out" 2>/dev/null || true)"
+	if [ "${sent:-0}" = 2 ] && [ "$RUN_RC" != 0 ] && stop_signal_ended_clean "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "two-signals: a run told twice to stop ends through its cleanup" "$ok" \
+		"${sent:-0} of 2 signals were sent, exit=$RUN_RC, and $RUN_LOG has to say 'received stop signal number 2 while the cleanup is running' and then 'cleanup complete', and not that it is 'exiting NOW'. A run that ends at its second signal leaves its guest frozen and its backup job open, and two signals are what vmsync-agent's unit sends. $(log_reason "$RUN_LOG")"
+	if grep_q 'Stop signal number 5 forces an immediate exit' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "two-signals: the run says which stop signal would end it" "$ok" \
+		"$RUN_LOG does not say 'Stop signal number 5 forces an immediate exit': an operator whose run does not end has to be told how many it takes"
+	frozen_start_left_clean "$sc" "$before" two-signals
+
+	# --- 33b: told twice to stop, with its guest frozen ----------------------
+	before="$(source_own_checkpoints | tr '\n' ' ')"
+	rm -f "$out"
+	stop_signal_send "$RUN_DIR/logs/$sc.frozen.log" 'TEST FAULT slow-backup-start' "$RUN_DIR/prom/$sc.frozen.prom" 2 "$out" &
+	watch=$!
+	bench_sync "$sc" frozen -test=slow-backup-start
+	kill "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	sent="$(sed -n 's/^sent=//p' "$out" 2>/dev/null || true)"
+	state="$(frozen_start_guest_state)"
+	if grep_q 'needs a guest that could be frozen' "$RUN_LOG"; then
+		ungraded_row "$sc" "frozen: a guest frozen when its run is told twice to stop is thawed" N/A "the guest could not be frozen, so there was nothing to thaw"
+	else
+		if [ "${sent:-0}" = 2 ] && [ "$state" = thawed ] && stop_signal_ended_clean "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "frozen: a guest frozen when its run is told twice to stop is thawed" "$ok" \
+			"${sent:-0} of 2 signals were sent, the guest's agent says its filesystems are '${state:-nothing, it does not answer}' after the run, want 'thawed', and $RUN_LOG has to say 'received stop signal number 2 while the cleanup is running' and then 'cleanup complete'. A guest left frozen blocks on every write until somebody thaws it by hand. $(log_reason "$RUN_LOG")"
+		# The stage does not leave a guest frozen behind it either.
+		if [ "$state" = frozen ]; then
+			warn "stage 33: $SOURCE_DOMAIN was left with its filesystems frozen; thawing it"
+			virsh_uri "$SOURCE_URI" domfsthaw "$SOURCE_DOMAIN" >/dev/null 2>&1 || true
+		fi
+		frozen_start_left_clean "$sc" "$before" frozen
+	fi
+
+	# --- 33c: told five times to stop ----------------------------------------
+	try=0
+	while [ "$try" -lt 3 ]; do
+		try=$((try + 1))
+		rm -f "$RUN_DIR/logs/$sc.five-signals.log"
+		stop_signal_send "$RUN_DIR/logs/$sc.five-signals.log" 'TEST FAULT stall-after-backup-start' "$RUN_DIR/prom/$sc.five-signals.prom" 5 "$out" &
+		watch=$!
+		bench_sync "$sc" five-signals -test=stall-after-backup-start
+		kill "$watch" 2>/dev/null || true
+		wait "$watch" 2>/dev/null || true
+		! grep_q 'received stop signal number 5' "$RUN_LOG" || break
+	done
+	if grep_q 'received stop signal number 5' "$RUN_LOG"; then
+		if [ "$RUN_RC" != 0 ] && grep_q 'received stop signal number 4 while the cleanup is running' "$RUN_LOG" &&
+			grep_q 'received stop signal number 5: exiting NOW without finishing the cleanup' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "five-signals: the fifth stop signal ends the run, and the run says so" "$ok" \
+			"exit=$RUN_RC, and $RUN_LOG has to say 'received stop signal number 4 while the cleanup is running' and then 'received stop signal number 5: exiting NOW without finishing the cleanup'. The fifth is the way out of a cleanup that does not end, and the one before it is not. $(log_reason "$RUN_LOG")"
+	else
+		ungraded_row "$sc" "five-signals: the fifth stop signal ends the run, and the run says so" N/A "in three tries the run had ended before a fifth signal reached it"
+	fi
+	# A run ended without its cleanup may leave its backup job and its
+	# checkpoint on the source. Both are the next sync's to remove.
+	bench_sync "$sc" after-five-signals -verify=fast
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG" && [ -z "$(source_job_export)" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "five-signals: the next sync is incremental, verifies and leaves no backup job" "$ok" \
+		"exit=$RUN_RC, the source shows backup job '$(source_job_export)' after it, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. Whatever a run that was ended without its cleanup left on the source, the sync after it has to remove. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+
+	# --- 33d: told to stop when its last disk is complete --------------------
+	try=0
+	while [ "$try" -lt 3 ]; do
+		try=$((try + 1))
+		last="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+		rm -f "$RUN_DIR/logs/$sc.after-copy.log"
+		stop_signal_after_copy "$RUN_DIR/logs/$sc.after-copy.log" "$RUN_DIR/prom/$sc.after-copy.prom" "$out" &
+		watch=$!
+		bench_sync "$sc" after-copy
+		kill "$watch" 2>/dev/null || true
+		wait "$watch" 2>/dev/null || true
+		! grep_q 'removed checkpoint' "$RUN_LOG" || break
+	done
+	if grep_q 'removed checkpoint' "$RUN_LOG"; then
+		after="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)"
+		if [ "$RUN_RC" != 0 ] && [ -n "$last" ] && [ "$after" = "$last" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "after-copy: a run whose checkpoint its cleanup removed does not record it on the replica" "$ok" \
+			"exit=$RUN_RC, the replica's last_checkpoint was '$last' and is '$after', and $RUN_LOG says the cleanup 'removed checkpoint'. A replica that names a checkpoint its source no longer has is refused by every sync that follows. $(log_reason "$RUN_LOG")"
+	else
+		ungraded_row "$sc" "after-copy: a run whose checkpoint its cleanup removed does not record it on the replica" N/A "in three tries the signal did not land between the end of the copy and the moment the run keeps its checkpoint"
+	fi
+	bench_sync "$sc" after-after-copy -verify=fast
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "after-copy: the sync after a run stopped at the end of its copy is incremental and verifies" "$ok" \
+		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. A run that is stopped must cost the pair nothing. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+}
+
 stage_pattern() {
 	case "$1" in
 	# Anchored to the named sub-tests rather than a bare ^verify- , so a
@@ -15682,6 +15939,7 @@ stage_pattern() {
 	source-job) printf '^(source-job|precondition)$' ;;
 	relay-keepalive) printf '^(relay-keepalive|precondition)$' ;;
 	frozen-start) printf '^(frozen-start|precondition)$' ;;
+	stop-signal) printf '^(stop-signal|precondition)$' ;;
 	supervise) printf '^(supervise|precondition)$' ;;
 	exclude) printf '^(exclude|precondition)$' ;;
 	*) printf '$^' ;; # matches nothing
@@ -15734,6 +15992,7 @@ stage_number() {
 	source-job) printf '30' ;;
 	relay-keepalive) printf '31' ;;
 	frozen-start) printf '32' ;;
+	stop-signal) printf '33' ;;
 	*) printf '?' ;;
 	esac
 }
@@ -16478,6 +16737,16 @@ generate_report() {
                         section_no_rows_note frozen-start "opt in with \`--stages frozen-start\`; it holds a run still right after its backup start to see that the job is running and the guest thawed, then makes a start that libvirt accepted look refused, keeps one from returning, makes a freeze slower than -freeze-timeout, and keeps a freeze's answer back, and proves each time that the guest is given back, that no job and no checkpoint of that run stay on the source, and that the next sync is incremental. The checks about the thaw need a guest with an agent, and it takes about two minutes in all"
                 fi
                 echo
+                echo "## Stage 33: a stop signal ends a run through its cleanup"
+                echo
+                if awk -F, 'NR>1 && $1=="stop-signal" { found=1 } END { exit !found }' "$CSV"; then
+                        echo "| result | check | exit | wall (s) | detail | log |"
+                        echo "|---|---|---|---|---|---|"
+                        awk -F, "$REPORT_AWK"'NR>1 && $1=="stop-signal" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
+                else
+                        section_no_rows_note stop-signal "opt in with \`--stages stop-signal\`; it sends a run two stop signals with its backup job open and with its guest frozen, to see that the run still ends through its cleanup, then five to see that the fifth ends it at once, and one right when the last disk is complete, to see that a checkpoint the cleanup removed is not recorded on the replica."
+                fi
+                echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."
         } >"$report"
         # Only the report reads it, and a stale one left in the run directory
@@ -16560,6 +16829,7 @@ for s in "${stage_list[@]}"; do
         source-job) stage_source_job || stage_rc=$? ;;
         relay-keepalive) stage_relay_keepalive || stage_rc=$? ;;
         frozen-start) stage_frozen_start || stage_rc=$? ;;
+        stop-signal) stage_stop_signal || stage_rc=$? ;;
         supervise) stage_supervise || stage_rc=$? ;;
         exclude) stage_exclude || stage_rc=$? ;;
         *) die "unknown stage '$s' in --stages (want one of: $ALL_STAGES -- or the shorthands 'all' and 'all-but-matrix', which stand alone rather than inside a list)" ;;

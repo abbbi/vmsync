@@ -1521,6 +1521,11 @@ func main() {
 		// refused by the same check. Counted, it would also turn the first sync
 		// after the operator removed it into a full copy that an incremental
 		// would have done. See ErrTargetCannotBeRedefined.
+		// A run a signal stopped before its copy could be recorded is exempt
+		// because it says nothing about the replica: somebody stopped the run.
+		// Counted, every restart of whatever launches the syncs would bring a
+		// healthy replica one step closer to a full copy. See
+		// errStoppedBeforeRecording.
 		if cfg.ReinitAfterFailures > 0 && !isVerifyMismatch(err) &&
 			!errors.Is(err, libvirtsync.ErrRoleRefusesSync) &&
 			!errors.Is(err, libvirtsync.ErrExcludeRefusesSync) &&
@@ -1528,7 +1533,8 @@ func main() {
 			!errors.Is(err, libvirtsync.ErrServedLive) &&
 			!errors.Is(err, libvirtsync.ErrTargetCannotBeRedefined) &&
 			!errors.Is(err, nbdsync.ErrExportUnreachable) &&
-			!errors.Is(err, errThawFailed) {
+			!errors.Is(err, errThawFailed) &&
+			!errors.Is(err, errStoppedBeforeRecording) {
 			if count, rerr := libvirtsync.RecordTargetSyncFailure(cfg.TargetURI, cfg.TargetDomain); rerr != nil {
 				trace.Warning("failed to record sync failure in target metadata", "error", rerr)
 			} else if count == 0 {
@@ -2853,37 +2859,15 @@ func run(cfg syncConfig) (runErr error) {
 	// but nothing downstream (parent cleanup, checkpoint-on-failure cleanup,
 	// target metadata) should treat checkpointName as if it exists.
 	var checkpointAdvanced bool
-	// dataCopySucceeded is set (under checkpointMu, alongside checkpointName/
-	// checkpointAdvanced above) once every disk has actually finished
-	// copying (and verifying, if requested) without error -- specifically
-	// BEFORE the purely post-copy bookkeeping steps that follow (deleting
-	// the now-superseded parent checkpoint, redefining the target domain).
-	// Both the deferred checkpoint-delete-on-failure cleanup further down
-	// and the signal handler's own mirrored copy of it must check this: a
-	// failure in one of those bookkeeping steps still makes runErr non-nil,
-	// but the checkpoint just created correctly reflects data that DID
-	// finish copying successfully, and deleting it anyway would discard a
-	// perfectly good incremental baseline, forcing a needless full resync
-	// next run over what was, in the ways that actually matter, a
-	// successful sync.
-	var dataCopySucceeded bool
-	// copyCommitted is closed at the exact same moment dataCopySucceeded is
-	// set to true, below. A single snapshot read of dataCopySucceeded (all
-	// the signal handler's checkpoint-delete goroutine would otherwise have
-	// to go on) is not enough on its own to decide whether to delete the
-	// checkpoint: run()'s goroutine keeps executing independently of the
-	// signal handler regardless of what signal arrived, so a signal landing
-	// in the handful of Go statements between the disk-copy loop exiting
-	// and dataCopySucceeded actually being flipped to true would be read as
-	// "copy not done", and the handler would delete a checkpoint that, a
-	// moment later, run() commits to (deletes the parent checkpoint,
-	// writes this one's name into target metadata) -- permanently
-	// destroying the incremental chain with no recovery short of a full
-	// resync. Waiting on this channel (with a short bounded timeout as a
-	// fallback for the case where the copy is genuinely still running) lets
-	// the handler react to the actual transition instead of a stale
-	// snapshot of it.
-	copyCommitted := make(chan struct{})
+	// cptFate settles whether this run's checkpoint is kept or removed,
+	// between run() and the cleanup that can run beside it: see
+	// checkpointFate. run() keeps it once every disk has finished copying
+	// (and verifying, if requested), BEFORE the bookkeeping that follows --
+	// redefining the target domain, removing the parent checkpoint. A failure
+	// in one of those steps still fails the run, but by then the checkpoint
+	// stands for data that did finish copying and the target may already
+	// name it: removed, it would cost the pair a full copy.
+	cptFate := newCheckpointFate()
 	// srcFreeze follows this run's freeze of the source guest. Three parties
 	// can have to thaw it -- run() itself, the freeze timeout, and the signal
 	// handler's goroutine (thawSource, defined further down) -- and a signal can
@@ -3720,7 +3704,8 @@ func run(cfg syncConfig) (runErr error) {
 	// timeout below, so a slow or hung one does not eat into a budget
 	// shared with the rest, but they still run one at a time, in sequence,
 	// within a batch -- if something cuts this short regardless (an
-	// operator's second Ctrl+C forcing an immediate exit, say), attempting
+	// operator forcing an immediate exit with forceExitSignal stop signals,
+	// say), attempting
 	// the disk-lock holder first means it's the one most likely to have
 	// actually been reached, not the bridge helper sitting in front of it.
 	// A stray bridge helper left running is a harmless orphaned network
@@ -4088,7 +4073,7 @@ func run(cfg syncConfig) (runErr error) {
 
 	// cleanupOrphanedCheckpoint deletes checkpointName if, and only if, it
 	// was actually created this run (checkpointAdvanced) but the data copy
-	// it's meant to be the baseline for never finished (!dataCopySucceeded)
+	// it's meant to be the baseline for never finished (cptFate.discard)
 	// -- otherwise a failed or interrupted run leaves behind a checkpoint
 	// the next run would wrongly trust as a valid incremental baseline.
 	//
@@ -4102,7 +4087,7 @@ func run(cfg syncConfig) (runErr error) {
 	// the signal handler already tore down failing an in-flight call) while
 	// the signal handler's goroutine is still mid-cleanup, heading for its
 	// own os.Exit. In that overlap, two copies would read
-	// checkpointName/checkpointAdvanced/dataCopySucceeded independently --
+	// checkpointName/checkpointAdvanced and the checkpoint's fate independently --
 	// one of them easily without checkpointMu at all -- and could reach
 	// different conclusions about the exact same checkpoint from a torn or
 	// stale read, including the read that decides *not* to delete when
@@ -4115,34 +4100,22 @@ func run(cfg syncConfig) (runErr error) {
 	// anything.
 	cleanupOrphanedCheckpoint := func(trigger string) {
 		checkpointCleanupOnce.Do(func() {
-			// Snapshot all three under checkpointMu, once, rather than
-			// reading each separately -- a signal (or run()'s own defer)
-			// landing while the start of the backup is arming
-			// checkpointAdvanced must see either the
-			// fully-pre-checkpoint state or the fully-post-checkpoint
-			// state, never a stale mix of the two.
+			// Both under checkpointMu, once, rather than reading each
+			// separately -- a signal (or run()'s own defer) landing while
+			// the start of the backup is arming checkpointAdvanced must see
+			// either the fully-pre-checkpoint state or the
+			// fully-post-checkpoint state, never a stale mix of the two.
 			checkpointMu.Lock()
-			name, advanced, copySucceeded := checkpointName, checkpointAdvanced, dataCopySucceeded
+			name, advanced := checkpointName, checkpointAdvanced
 			checkpointMu.Unlock()
-			// A snapshot showing copySucceeded=false is not trustworthy on
-			// its own when called from the signal handler: run()'s
-			// goroutine keeps executing regardless of the signal, and
-			// might be a handful of Go statements away from flipping it to
-			// true (see copyCommitted's own doc comment for exactly why).
-			// Wait briefly for that transition before concluding the copy
-			// is still genuinely in progress. Called from run()'s own
-			// defer, run() has already fully returned by this point, so
-			// dataCopySucceeded is already final and copyCommitted (if the
-			// copy did succeed) is already closed -- this is then an
-			// instant, harmless no-op rather than a real wait.
-			if advanced && !copySucceeded {
-				select {
-				case <-copyCommitted:
-					copySucceeded = true
-				case <-time.After(200 * time.Millisecond):
-				}
+			if name == "" || !advanced {
+				return
 			}
-			if name == "" || !advanced || copySucceeded {
+			// The checkpoint is this cleanup's to remove unless run() has
+			// kept it, and run() is told the answer: once this says yes,
+			// run() does not record the checkpoint on the target (see
+			// checkpointFate, and discard for what the wait is for).
+			if !cptFate.discard(checkpointKeepGrace) {
 				return
 			}
 			if err := callOnSrcDom("delete checkpoint", srcDomCallTimeout, func() error {
@@ -4163,7 +4136,9 @@ func run(cfg syncConfig) (runErr error) {
 		})
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	// Room for every stop signal that counts (see forceExitSignal): the
+	// runtime drops a signal that finds this channel full.
+	sigCh := make(chan os.Signal, forceExitSignal)
 	doneCh := make(chan struct{})
 	// SIGHUP is in the list because Go's default disposition for it is to
 	// terminate the process -- immediately, with no traceback, no deferred
@@ -4191,25 +4166,12 @@ func run(cfg syncConfig) (runErr error) {
 			interruptedMu.Lock()
 			interrupted = true
 			interruptedMu.Unlock()
-			// A second signal arriving while the cleanup below is still
-			// running (each of its reconnect fallbacks is bounded, but
-			// "bounded" still means up to ~10s each, run in parallel below
-			// -- not instant) would otherwise be swallowed: this goroutine
-			// has already left its own select on sigCh and gone on to run
-			// cleanup inline, never coming back to read sigCh again, so an
-			// operator's second Ctrl+C/SIGTERM -- a completely reasonable
-			// reaction to a process that looks stuck -- would do nothing at
-			// all, leaving kill -9 from another terminal as the only way to
-			// actually force an exit (skipping this cleanup entirely,
-			// instead of just skipping the wait for it). This watcher gives
-			// a second signal real effect: an immediate, unconditional
-			// exit, same as a determined operator would reach for anyway.
-			go func() {
-				if sig2, ok := <-sigCh; ok {
-					trace.Warning("received second signal during cleanup, forcing immediate exit without waiting for it to finish", "signal", sig2.String())
-					os.Exit(1)
-				}
-			}()
+			// The stop signals that follow this one are counted and logged
+			// while the cleanup below runs, and only number forceExitSignal
+			// ends the process: see that constant for why a second one must
+			// not. This goroutine reads sigCh no further, so the watcher is
+			// its only reader from here on.
+			go watchRepeatedStopSignals(sigCh, doneCh, func() { os.Exit(1) })
 			// These touch independent connections (source libvirt, target
 			// SSH) with no dependency on each other, so run them
 			// concurrently -- worst-case wait is the slowest ONE of them,
@@ -8900,14 +8862,19 @@ func run(cfg syncConfig) (runErr error) {
 
 	// Every disk finished copying (and verifying, if requested) without
 	// error at this point -- from here on, only post-copy bookkeeping
-	// remains (parent-checkpoint cleanup, target domain redefinition). See
-	// dataCopySucceeded's own doc comment for why the checkpoint-delete-on-
-	// failure cleanup below (and its signal-handler-side mirror) must not
-	// treat a failure in one of those steps the same as a failed copy.
-	checkpointMu.Lock()
-	dataCopySucceeded = true
-	checkpointMu.Unlock()
-	close(copyCommitted)
+	// remains (target domain redefinition, parent-checkpoint cleanup), and a
+	// failure in one of those steps must not be treated like a failed copy:
+	// see cptFate.
+	//
+	// A stop signal's cleanup may have taken the checkpoint, to remove it
+	// from the source, while the last steps above were running. The target
+	// must then not be told of it: the run ends here, with the target still
+	// naming the checkpoint before it, and the next sync copies from there
+	// again.
+	if !cptFate.keep() {
+		return fmt.Errorf("%w: the cleanup of that signal removes checkpoint %s from the source, so nothing is recorded on %s and the next sync copies again from the checkpoint it already has",
+			errStoppedBeforeRecording, checkpointName, cfg.TargetDomain)
+	}
 
 	// The parent checkpoint is NOT deleted here: that ordering is what turns
 	// a failed redefine into a lost baseline.
@@ -9077,9 +9044,9 @@ func run(cfg syncConfig) (runErr error) {
 		// future run -- exactly the "target file changed out-of-band
 		// between syncs" detection this metadata exists for -- with only an
 		// easy-to-miss warning log to ever reveal it happened. Data copying
-		// already succeeded by this point (dataCopySucceeded is already
-		// true), so failing here does not risk the checkpoint-delete-on-
-		// failure cleanup discarding a valid checkpoint -- see its own
+		// already succeeded by this point (the checkpoint is already kept,
+		// see cptFate), so failing here does not risk the checkpoint-delete-
+		// on-failure cleanup discarding a valid checkpoint -- see its own
 		// doc comment.
 		return fmt.Errorf("update sync metadata (checkpoint=%s): %w", effectiveCheckpoint, err)
 	}

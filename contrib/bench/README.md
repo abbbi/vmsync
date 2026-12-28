@@ -153,6 +153,7 @@ vmsync itself to work at all).
 ./bench.sh --stages source-job     # 30 opt-in: vmsync only aborts its own backup job
 ./bench.sh --stages relay-keepalive # 31 opt-in: the source relay is still there for the verify
 ./bench.sh --stages frozen-start    # 32 opt-in: a guest is frozen for the start of its backup, and no longer
+./bench.sh --stages stop-signal     # 33 opt-in: a stop signal ends a run through its cleanup
 ```
 
 Stages 2, 3, 4, 9, 10 and 11 each run their own baseline `-reinit` full
@@ -2152,6 +2153,57 @@ stage's syncs are refused and nothing names the cause — the disk is raw, so
 `source_qcow_devs` cannot see it and stage 15's count, the base fingerprints and
 the target paths all still look right. The warning the stage prints on its way
 out gives the exact `virsh detach-disk` that removes it.
+
+### Stage 33 (`stop-signal`), opt-in — a stop signal ends a run through its cleanup
+
+The claim: **a sync that is told to stop gives the source back before it ends,
+however often it is told, and a run stopped at the very end of its copy leaves
+a pair the next sync can use.**
+
+The first stop signal starts the cleanup: the guest is thawed, a source
+suspended for `-verify` resumed, the backup job stopped, the exports torn
+down. A second, a third and a fourth are logged and change nothing, and each
+of those lines says that the fifth ends the run at once. Two signals are what
+a supervisor sends: systemd signals every process of `vmsync-agent`'s unit,
+and the agent signals each vmsync it started on top of that.
+
+| phase | what the run is sent | what must hold |
+|---|---|---|
+| 33a | two SIGTERMs while `-test=stall-after-backup-start` holds it still with its backup job open | the run logs the second signal, ends through its cleanup, and says which signal would have ended it. No backup job and no checkpoint of that run stay on the source, and the next sync is incremental and verifies |
+| 33b | two SIGTERMs while `-test=slow-backup-start` holds its guest frozen | the guest's own agent says it is thawed after the run, and the rest as in 33a |
+| 33c | five SIGTERMs in the hold of 33a | the run logs the fourth and says that the fifth ends it. The sync after it removes what that left on the source, is incremental and verifies |
+| 33d | one SIGTERM when its last disk is complete | the cleanup removes that run's checkpoint from the source while the run is on its last steps, so the run fails and the replica keeps the checkpoint it had. The next sync is incremental and verifies |
+
+**How the signals are sent.** A watcher waits for a line of the run's log and
+signals the run, which it finds as the vmsync whose command line names that
+run's own metrics file. The signals are three hundredths of a second apart.
+The log of a phase that is tried more than once is removed before each try, so
+that a line left by the try before cannot stand for the run being watched.
+
+**33c and 33d depend on when a signal lands**, and are tried up to three
+times. 33c is graded when the fifth signal reached the run before it had
+ended, and 33d when the cleanup did remove the checkpoint. Otherwise the check
+is recorded as `N/A`. The syncs after them are graded either way.
+
+**33d is the window this stage exists for.** Once its last disk is complete, a
+run still stops its exports and stamps the replica before it keeps its
+checkpoint. A stop signal that lands there has the cleanup remove the
+checkpoint, and a run that went on to record it would leave a replica naming a
+checkpoint its source no longer has: every later sync is then refused.
+vmsync's own tests pin the rule that prevents it
+(`cmd/vmsync/checkpointfate_test.go`); this stage shows what the pair is left
+with.
+
+**A guest without an agent cannot be frozen.** 33b is recorded as `N/A` there
+and makes no sync after it; everything else still runs.
+
+It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
+running), a running source and a shut-off target, and it stands down when a
+backup job is already running on the source. About a minute on a small guest.
+
+```bash
+./bench.sh --stages stop-signal
+```
 
 ### Stage 32 (`frozen-start`), opt-in — a guest is frozen for the start of its backup, and no longer
 
