@@ -9766,11 +9766,20 @@ stage_leftovers() {
 	local theirs="${TARGET_DISK_PATH%/}/not-${TARGET_DOMAIN}.qcow2.vmsync-replaced-${old_stamp}"
 	ssh_host_cmd "$TARGET_HOST" "dd if=/dev/zero of='$theirs' bs=1k count=8 2>/dev/null" >/dev/null 2>&1 || true
 
+	# A delta file that a rebuild set aside with its disk: the disk's displaced
+	# name, then the delta file's own tail. It is part of that set and as old,
+	# so the reclaim below has to take it with the disk. Counted before the
+	# reclaim, so that a file that could not be planted does not pass for one
+	# that was reclaimed.
+	ssh_host_cmd "$TARGET_HOST" "dd if=/dev/zero of='${replicas[0]}.vmsync-replaced-${old_stamp}_vmsync-cpt-bench-planted' bs=1k count=8 2>/dev/null" >/dev/null 2>&1 || true
+	local aged
+	aged="$(aside_count)"
+
 	bench_sync "$sc" reclaim "-reclaim-leftovers-after=24h"; bench_sync_ok || warn "the reclaiming run exited ${RUN_RC:-0}; see $RUN_LOG"
-	if [ "$(aside_count)" = 0 ]; then
+	if [ "$aged" = "$((n + 1))" ] && [ "$(aside_count)" = 0 ]; then
 		fo_check "$sc" "an aside older than the duration is reclaimed" 0
 	else
-		fo_check "$sc" "an aside older than the duration is reclaimed" 1 "$(aside_count) aside files older than the duration were left behind; see $RUN_LOG"
+		fo_check "$sc" "an aside older than the duration is reclaimed" 1 "$(aside_count) of $aged aside files older than the duration were left behind. There have to be $((n + 1)) before the reclaim, the $n disk(s) set aside and one delta file planted beside the first under the name a rebuild sets it aside with, and none after: a delta file that stays is one no duration removes; see $RUN_LOG"
 	fi
 	if ssh_host_cmd "$TARGET_HOST" "test -e '$theirs'" >/dev/null 2>&1; then
 		fo_check "$sc" "a co-located domain's aside is left alone" 0
@@ -15634,7 +15643,9 @@ stage_frozen_start() {
 # commits has written on the replica what it was about to do, and has left
 # beside the disks the delta files it was committing. The next sync finishes
 # that commit from them before it copies anything. Without them it refuses,
-# and a rebuild repairs the replica.
+# and a rebuild repairs the replica. A rebuild finishes nothing: the delta
+# files beside a disk go the way that disk goes, removed with it or set aside
+# under its name.
 #
 # TWO SIGNALS ARE WHAT A SUPERVISOR SENDS. systemd signals every process of
 # vmsync-agent's unit, and the agent signals each vmsync it started on top of
@@ -15690,8 +15701,17 @@ stage_frozen_start() {
 #        that a rebuild repairs it. It must not copy: a delta file of its own
 #        beside a record that is still there is one the sync after it would
 #        commit as if it finished that commit. The rebuild then repairs the
-#        replica, and takes away a file this stage leaves beside a disk under
-#        the name of a delta file, since no later sync would name it again.
+#        replica. It is made to delete the disks it replaces, and it has to
+#        remove a file this stage leaves beside a disk under the name of a
+#        delta file, since no later sync would name it again.
+#   33i  a rebuild that sets the disks aside, with such a file beside one of
+#        them. The file has to go where its disk goes: under the name the disk
+#        is set aside with, followed by what followed the disk's name in its
+#        own. A delta file is what completes a disk whose commit did not end,
+#        so a rebuild that keeps the disk keeps it, and under that name no
+#        promotion takes it for a delta file of the new disk. The sync after
+#        it is incremental. This phase kills nothing, and is made whether or
+#        not the kills of 33f and 33h landed.
 #
 # 33c, 33d, 33e, 33f and 33h depend on when a signal lands. 33c is graded when
 # the fifth signal reached the run before it had ended, 33d when the cleanup
@@ -15962,6 +15982,69 @@ stop_signal_plant_delta_file() {
 	ssh_host_cmd "$TARGET_HOST" "touch '$1'_vmsync-cpt-bench-planted" >/dev/null 2>&1 || true
 }
 
+# stop_signal_aside_files DISK -- what is set aside for DISK on the target: the
+# disk under the name a rebuild gave it, and the delta files that went with
+# it, one name to a line, or nothing when there is none.
+stop_signal_aside_files() {
+	# A disk with nothing set aside leaves the pattern unmatched, which ls says
+	# and ends on: neither is this function's to pass on.
+	ssh_host_cmd "$TARGET_HOST" "ls -1d '$1'.vmsync-replaced-*" 2>/dev/null || true
+}
+
+# stop_signal_aside_pair DISK FILES -- whether FILES, as stop_signal_aside_files
+# lists them, is DISK set aside under one stamp and, under that same name, the
+# delta file stop_signal_plant_delta_file left beside it: those two and nothing
+# else. It answers by its exit status, so it is only ever asked in a condition.
+stop_signal_aside_pair() {
+	local disk="$1" files="$2" stamp
+	stamp="${files%%$'\n'*}"
+	stamp="${stamp#"$disk".vmsync-replaced-}"
+	case "$stamp" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$files" = "$disk.vmsync-replaced-$stamp"$'\n'"$disk.vmsync-replaced-${stamp}_vmsync-cpt-bench-planted" ]
+}
+
+# stop_signal_sets_aside SC -- 33i: a rebuild that sets the disks aside, with a
+# file named like a delta file beside the first of them.
+#
+# It is a function of its own because the stage ends in two places, and this
+# phase is made at both: it needs a pair that can be rebuilt and nothing else.
+stop_signal_sets_aside() {
+	local sc="$1" ok disk saved_action left aside
+	local -a disks=()
+	mapfile -t disks < <(target_disk_paths)
+	disk="${disks[0]:-}"
+	if [ -z "$disk" ]; then
+		ungraded_row "$sc" "aside: a rebuild that sets a disk aside sets the delta files beside it aside under its name" N/A "the disks of $TARGET_DOMAIN could not be read from its definition, so there is no disk to leave a file beside"
+		ungraded_row "$sc" "aside: the sync after that rebuild is incremental and verifies" N/A "no rebuild was made"
+		return 0
+	fi
+	# What is counted below is this rebuild's, and the file left beside the
+	# disk is the only one there: a delta file of a run this stage killed would
+	# be set aside with it, and so would what an earlier rebuild set aside.
+	stop_signal_remove_delta_files
+	sweep_replaced_disks
+	stop_signal_plant_delta_file "$disk"
+	# Whatever the bench is set to: this rebuild sets aside what it replaces.
+	saved_action="$REPLACED_DISK_ACTION"
+	REPLACED_DISK_ACTION=rename
+	bench_sync "$sc" rebuilt-aside -reinit
+	REPLACED_DISK_ACTION="$saved_action"
+	left="$(stop_signal_delta_files)"
+	aside="$(stop_signal_aside_files "$disk")"
+	if bench_sync_ok && grep_q 'reinit: set aside the delta files' "$RUN_LOG" && [ -z "$left" ] && stop_signal_aside_pair "$disk" "$aside"; then ok=0; else ok=1; fi
+	fo_check "$sc" "aside: a rebuild that sets a disk aside sets the delta files beside it aside under its name" "$ok" \
+		"exit=$RUN_RC with -reinit and -replaced-disk-action=rename, the delta files beside the replica's disks are '$left' after it, want none, and $RUN_LOG has to say 'reinit: set aside the delta files'. Set aside for $disk on $TARGET_HOST: '$(printf '%s' "$aside" | tr '\n' ' ')', want that disk as <disk>.vmsync-replaced-<stamp> and, under that same name, the file this stage left beside it: <disk>.vmsync-replaced-<stamp>_vmsync-cpt-bench-planted, and nothing else. A delta file that is removed is what would have completed a disk whose commit did not end, and one that stays beside the new disk is one a promotion refuses over. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	# A full copy of every disk and that file: nothing in this stage reads
+	# them again.
+	sweep_replaced_disks
+	bench_sync "$sc" after-aside -verify=fast
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "aside: the sync after that rebuild is incremental and verifies" "$ok" \
+		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+}
+
 # 33g's writer on the TARGET: a qemu-nbd that exports a disk of the replica
 # read-write and serves nobody. It holds the image the way a commit does, with
 # the lock qemu takes on an image it writes, and it writes nothing. A unix
@@ -16001,7 +16084,7 @@ rm -f '$STOP_SIGNAL_HOLD_SOCK' '$STOP_SIGNAL_HOLD_PID'" >/dev/null 2>&1 || true
 
 stage_stop_signal() {
 	log "=== Stage 33: a stop signal ends a run through its cleanup ==="
-	local sc=stop-signal ok before out watch sent state try last after ahead record left
+	local sc=stop-signal ok before out watch sent state try last after ahead record left saved_action
 
 	if [ "$DRY_RUN" = yes ]; then
 		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
@@ -16175,6 +16258,7 @@ stage_stop_signal() {
 		ungraded_row "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" N/A "it is staged on a run killed in its commit, and none was"
 		ungraded_row "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" N/A "no run was killed in its commit"
 		ungraded_row "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" N/A "no run was killed in its commit"
+		stop_signal_sets_aside "$sc"
 		return 0
 	fi
 	record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
@@ -16223,8 +16307,7 @@ stage_stop_signal() {
 		ungraded_row "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" N/A "in three tries no second run was killed in its commit with the record of it left on the replica"
 		ungraded_row "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" N/A "no second run was killed in its commit"
 		ungraded_row "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" N/A "no second run was killed in its commit"
-		# Whatever those tries left, an ordinary sync puts right, and it is what
-		# says below whether the pair still syncs.
+		# Whatever those tries left, an ordinary sync puts right.
 		bench_sync "$sc" after-delta-gone-killed
 	else
 		stop_signal_remove_delta_files
@@ -16235,23 +16318,31 @@ stage_stop_signal() {
 		fo_check "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" "$ok" \
 			"exit=$RUN_RC, want a failure that is not 75, and $RUN_LOG has to say 'the delta file that would finish it is gone' and 'rebuild this replica with -reinit'. The replica's record, its recorded times and its files were '$before' and are '$after', want them unchanged. The delta files of $record were removed from $TARGET_HOST before that sync. A sync that copied into that replica all the same would leave a delta file of its own beside a record that is still there, and the sync after it would commit that one as if it finished the commit. $(log_reason "$RUN_LOG")"
 		# A file named like a delta file, beside the disk that commit was
-		# writing: the rebuild has to take it away with the disk.
+		# writing. Whatever the bench is set to, this rebuild deletes the disks
+		# it replaces: the file has to go with its disk.
 		stop_signal_plant_delta_file "$(disk_source_path "$TARGET_URI" "$TARGET_DOMAIN" "$ahead")"
+		saved_action="$REPLACED_DISK_ACTION"
+		REPLACED_DISK_ACTION=delete
 		bench_sync "$sc" rebuilt-delta-gone -reinit
+		REPLACED_DISK_ACTION="$saved_action"
 		record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
 		left="$(stop_signal_delta_files)"
 		if bench_sync_ok && grep_q 'reinit: removed the delta files' "$RUN_LOG" && [ -z "$record" ] && [ -z "$left" ]; then ok=0; else ok=1; fi
 		fo_check "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" "$ok" \
-			"exit=$RUN_RC with -reinit, the replica's replica_committing is '$record' after it, want none, the delta files beside its disks are '$left', want none, and $RUN_LOG has to say 'reinit: removed the delta files'. A file named like a delta file was left beside the disk of $ahead before the rebuild. One that stays there is one no later sync names again, and a promotion refuses over it. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+			"exit=$RUN_RC with -reinit and -replaced-disk-action=delete, the replica's replica_committing is '$record' after it, want none, the delta files beside its disks are '$left', want none, and $RUN_LOG has to say 'reinit: removed the delta files'. A file named like a delta file was left beside the disk of $ahead before the rebuild. One that stays there is one no later sync names again, and a promotion refuses over it. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
 		bench_sync "$sc" verified-delta-gone -verify=full
 		if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
 		fo_check "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" "$ok" \
 			"exit=$RUN_RC with -verify=full, which reads every block of both sides, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
 	fi
+
+	# --- 33i: a rebuild that sets the disks aside ------------------------------
+	stop_signal_sets_aside "$sc"
+
 	# A pair that still does not sync would have every stage after this one
 	# stand down at its baseline, for a reason that is this stage's.
 	if ! bench_sync_ok; then
-		warn "stage 33: the pair does not sync after a run was killed in its commit; rebuilding the replica, so that what runs after this stage starts from a pair that does"
+		warn "stage 33: the pair does not sync at the end of this stage; rebuilding the replica, so that what runs after it starts from a pair that does"
 		bench_sync "$sc" rebuilt-after-commit-killed -reinit
 	fi
 }
@@ -17121,7 +17212,7 @@ generate_report() {
                         echo "|---|---|---|---|---|---|"
                         awk -F, "$REPORT_AWK"'NR>1 && $1=="stop-signal" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
                 else
-                        section_no_rows_note stop-signal "opt in with \`--stages stop-signal\`; it sends a run two stop signals with its backup job open and with its guest frozen, to see that the run still ends through its cleanup, then five to see that the fifth ends it at once, and one right when the last disk is complete, to see that a checkpoint the cleanup removed is not recorded on the replica. Then it kills a run while it commits, to see that the next sync finishes that commit from the delta files the run left, and that a sync started while such a commit still writes stands down. It kills a second one and removes its delta files, to see that the next sync refuses and that a rebuild repairs the replica."
+                        section_no_rows_note stop-signal "opt in with \`--stages stop-signal\`; it sends a run two stop signals with its backup job open and with its guest frozen, to see that the run still ends through its cleanup, then five to see that the fifth ends it at once, and one right when the last disk is complete, to see that a checkpoint the cleanup removed is not recorded on the replica. Then it kills a run while it commits, to see that the next sync finishes that commit from the delta files the run left, and that a sync started while such a commit still writes stands down. It kills a second one and removes its delta files, to see that the next sync refuses and that a rebuild repairs the replica. Last it rebuilds once more with a file named like a delta file beside a disk, to see that a rebuild which sets the disk aside sets that file aside under the disk's name."
                 fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."

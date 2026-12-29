@@ -35,7 +35,9 @@ import (
 //   - "<disk>.vmsync-replaced-<unix>" -- a -reinit renamed the previous replica
 //     disks aside before writing new ones. A FULL-SIZE file per disk. It is the
 //     documented recovery for a rebuild that died half way, which is why it is
-//     made and why it must not be swept on sight.
+//     made and why it must not be swept on sight. A delta file that lay beside
+//     such a disk goes with it, as "<disk>.vmsync-replaced-<unix>_vmsync-cpt-..."
+//     (see DeltaFileMark): the same displaced set, found and removed with it.
 //   - "<disk>.vmsync-restoring-<unix>" -- a restore staged a copy beside the
 //     replica and did not get as far as promoting it. Junk from an interrupted
 //     run, the same class as a staging directory.
@@ -70,6 +72,22 @@ const (
 // couple two leaf packages that otherwise share nothing. All three copies are
 // pinned against each other by TestReplacedDiskSuffixIsOneString in cmd/vmsync.
 const ReplicaReplacedSuffix = ".vmsync-replaced-"
+
+// DeltaFileMark is what follows a replica disk's name in the name of one of
+// its delta files, "<disk>_vmsync-cpt-<generation>-<number>": the file an
+// incremental sync copies that disk's changes into before it commits them.
+//
+// It is here because a rebuild that sets a disk aside sets the delta files
+// beside it aside too, each under the disk's displaced name followed by what
+// followed the disk's name before:
+// "<disk>.vmsync-replaced-<unix>_vmsync-cpt-<...>". In such a name the stamp
+// is not the end, and ReplacedStamp is what reads it.
+//
+// A copy of what cmd/vmsync builds those names from (deltaFile and
+// libvirtsync.CheckpointPrefix), for the reason ReplicaReplacedSuffix is one:
+// this package imports neither. Pinned against both by
+// TestADeltaFileSetAsideIsReadByTheNameTheRebuildGivesIt in cmd/vmsync.
+const DeltaFileMark = "_vmsync-cpt-"
 
 const (
 	markerScan     = "__VMSYNC_LEFTOVER_SCAN__"
@@ -330,12 +348,32 @@ func sameDirAside(p, prefix string) bool {
 }
 
 // stampAfter reads the unix stamp following the last occurrence of sep.
+//
+// The stamp ends the name, with one exception: a delta file that a rebuild set
+// aside with its disk carries the disk's whole displaced name and then its
+// own tail, so there the stamp ends where DeltaFileMark begins. Only after
+// ReplicaReplacedSuffix, which is the only naming a rebuild writes that way.
 func stampAfter(p, sep string) (int64, bool) {
 	i := strings.LastIndex(p, sep)
 	if i < 0 {
 		return 0, false
 	}
-	return allDigits(p[i+len(sep):])
+	rest := p[i+len(sep):]
+	if sep == ReplicaReplacedSuffix {
+		rest, _, _ = strings.Cut(rest, DeltaFileMark)
+	}
+	return allDigits(rest)
+}
+
+// ReplacedStamp reads from p's own name when a rebuild displaced it: a disk
+// set aside ("<disk>.vmsync-replaced-<unix>"), or a delta file set aside with
+// that disk ("<disk>.vmsync-replaced-<unix>_vmsync-cpt-<...>"). False for any
+// other name, which is one somebody changed by hand.
+//
+// Exported for the agent's scan (pkg/inventory), which reports the files this
+// package's sweep removes and has to date them the same way.
+func ReplacedStamp(p string) (int64, bool) {
+	return stampAfter(p, ReplicaReplacedSuffix)
 }
 
 func allDigits(s string) (int64, bool) {
@@ -430,7 +468,7 @@ func LeftoverRemoveCommand(l Leftover) (string, error) {
 		return "", fmt.Errorf("refusing to remove %q: %q is not a kind of displaced set vmsync makes", l.Path, l.Kind)
 	}
 	if _, ok := stampAfter(l.Path, sep); !ok {
-		return "", fmt.Errorf("refusing to remove %q: a %s vmsync made ends in %q followed by a unix timestamp, and this does not, so it is not something this sweep created", l.Path, l.Kind, sep)
+		return "", fmt.Errorf("refusing to remove %q: a %s vmsync made carries a unix timestamp right after %q, and this does not, so it is not something vmsync created", l.Path, l.Kind, sep)
 	}
 	return "rm -rf -- " + shQuote(l.Path), nil
 }

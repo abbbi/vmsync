@@ -160,22 +160,49 @@ func TestADomainWithScatteredDisksHasNoStore(t *testing.T) {
 
 // --- displaced sets (CI-54) ------------------------------------------------
 
-func TestTrailingUnix(t *testing.T) {
-	for _, tc := range []struct {
-		name, sep string
-		want      int64
-	}{
-		{"web01.qcow2.vmsync-replaced-1758441600", failover.ReplicaReplacedSuffix, 1758441600},
-		{".replaced-vm-web01-1758441600", "-", 1758441600},
+// What a rebuild set aside is reported with the stamp its name carries: a
+// disk, and a delta file that went with it.
+func TestScanLeftoverDirDatesWhatARebuildSetAsideByItsName(t *testing.T) {
+	dir := t.TempDir()
+	const disk = "web01.qcow2"
+	want := map[string]int64{
+		disk + failover.ReplicaReplacedSuffix + "1758441600": 1758441600,
+		// A delta file set aside with that disk: the disk's displaced name,
+		// then its own tail. One set, one stamp.
+		disk + failover.ReplicaReplacedSuffix + "1758441600" + restorepoint.DeltaFileMark + "2612290917-d774-000001": 1758441600,
 		// An older build's naming, or a name somebody changed by hand. Reported as
 		// having no stamp rather than refused: the set is still there and still
 		// costs, and the age is the only thing unknown.
-		{"web01.qcow2.vmsync-replaced-", failover.ReplicaReplacedSuffix, 0},
-		{"web01.qcow2.vmsync-replaced-yesterday", failover.ReplicaReplacedSuffix, 0},
-		{"web01.qcow2", failover.ReplicaReplacedSuffix, 0},
-	} {
-		if got := trailingUnix(tc.name, tc.sep); got != tc.want {
-			t.Errorf("trailingUnix(%q, %q) = %d, want %d", tc.name, tc.sep, got, tc.want)
+		disk + failover.ReplicaReplacedSuffix:               0,
+		disk + failover.ReplicaReplacedSuffix + "yesterday": 0,
+	}
+	for name := range want {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	// Beside the live disk, and not displaced: a delta file is not a leftover.
+	live := disk + restorepoint.DeltaFileMark + "2612290917-d774-000002"
+	if err := os.WriteFile(filepath.Join(dir, live), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", live, err)
+	}
+
+	got := scanLeftoverDir(dir, map[string]bool{disk: true})
+	if len(got) != len(want) {
+		t.Errorf("got %d leftovers, want %d: %+v", len(got), len(want), got)
+	}
+	for _, l := range got {
+		name := filepath.Base(l.Path)
+		at, known := want[name]
+		if !known {
+			t.Errorf("%s was reported as a leftover", name)
+			continue
+		}
+		if l.Kind != "replaced-disk" {
+			t.Errorf("%s is a %q, want replaced-disk", name, l.Kind)
+		}
+		if l.AtUnix != at {
+			t.Errorf("%s is dated %d, want %d", name, l.AtUnix, at)
 		}
 	}
 }
@@ -372,6 +399,10 @@ func TestTheAgentScanAndTheEngineSweepAgreeOnWhatIsDisplaced(t *testing.T) {
 		disk + failover.ReplicaReplacedSuffix + "1758441600" + failover.ReplicaReplacedSuffix + "1758441700", // displaced twice, by hand
 		disk + failover.ReplicaReplacedSuffix + "notastamp",                                                  // no readable stamp
 		disk + restorepoint.RestoreTempSuffix + "1758441800",                                                 // a staged restore copy
+		// A delta file a rebuild set aside with its disk, and one that still
+		// lies beside the live disk.
+		disk + failover.ReplicaReplacedSuffix + "1758441600" + restorepoint.DeltaFileMark + "2612290917-d774-000001",
+		disk + restorepoint.DeltaFileMark + "2612290917-d774-000002",
 		disk + ".bak", // somebody else's
 		filepath.Join(dir, "db01-disk0.qcow2") + failover.ReplicaReplacedSuffix + "1758441600", // a co-located domain's
 	}
@@ -385,13 +416,22 @@ func TestTheAgentScanAndTheEngineSweepAgreeOnWhatIsDisplaced(t *testing.T) {
 	}
 
 	mine := map[string]string{}
+	mineAt := map[string]int64{}
 	for _, l := range LeftoversFor(d) {
 		mine[filepath.ToSlash(l.Path)] = l.Kind
+		mineAt[filepath.ToSlash(l.Path)] = l.AtUnix
 	}
 	theirsList, _ := restorepoint.AttributeLeftovers(scan, []string{filepath.ToSlash(disk)}, "web01")
 	theirs := map[string]string{}
 	for _, l := range theirsList {
 		theirs[l.Path] = l.Kind
+		// The same age for what a rebuild set aside, wherever the sweep reads
+		// one from the name: a file the agent reported as younger than the
+		// sweep takes it for would be removed while the report still said it
+		// had time. (A staged restore copy is reported with no age at all.)
+		if l.Kind == restorepoint.LeftoverReplacedDisk && l.StampFromName && mineAt[l.Path] != l.AtUnix {
+			t.Errorf("%s is dated %d by the agent and %d by the sweep", l.Path, mineAt[l.Path], l.AtUnix)
+		}
 	}
 
 	for p, kind := range mine {
@@ -413,5 +453,14 @@ func TestTheAgentScanAndTheEngineSweepAgreeOnWhatIsDisplaced(t *testing.T) {
 	}
 	if len(mine) == 0 {
 		t.Fatal("neither reader found anything, so this proved nothing")
+	}
+	// The delta file that was set aside is one of them, and the one beside
+	// the live disk is not.
+	aside := filepath.ToSlash(disk) + failover.ReplicaReplacedSuffix + "1758441600" + restorepoint.DeltaFileMark + "2612290917-d774-000001"
+	if mine[aside] != "replaced-disk" || mineAt[aside] != 1758441600 {
+		t.Errorf("the delta file set aside is %q dated %d to the agent, want replaced-disk dated 1758441600", mine[aside], mineAt[aside])
+	}
+	if live := filepath.ToSlash(disk) + restorepoint.DeltaFileMark + "2612290917-d774-000002"; mine[live] != "" || theirs[live] != "" {
+		t.Errorf("a delta file beside the live disk was taken for a displaced set (agent %q, sweep %q)", mine[live], theirs[live])
 	}
 }

@@ -871,10 +871,12 @@ func TestTheCopyNamesItsDeltaFileTheWayTheFinishLooksForIt(t *testing.T) {
 	}
 }
 
-// A rebuild replaces the disks, so the delta files beside them go first: no
-// later run would name them again, and a promotion refuses over any file
-// named like one.
-func TestARebuildRemovesTheDeltaFilesBesideEveryDiskItReplaces(t *testing.T) {
+// A rebuild replaces the disks and finishes nothing. The delta files beside a
+// disk go first, and the way the disk goes: set aside under the name the disk
+// is set aside with, or removed. A delta file that stayed where it was is one
+// no later run names again, and a promotion refuses over any file named like
+// one.
+func TestARebuildSendsTheDeltaFilesTheWayItSendsTheirDisk(t *testing.T) {
 	var loop *ast.RangeStmt
 	ast.Inspect(runBody(t), func(n ast.Node) bool {
 		l, ok := n.(*ast.RangeStmt)
@@ -883,18 +885,68 @@ func TestARebuildRemovesTheDeltaFilesBesideEveryDiskItReplaces(t *testing.T) {
 		}
 		return true
 	})
-	if loop == nil || len(loop.Body.List) < 3 {
+	if loop == nil || len(loop.Body.List) < 4 {
 		t.Fatalf("%s() has no `for _, d := range qcowDisks` that starts with `reinitTargetPath := replicaPath(cfg, d)`: this test can only vouch for the rebuild it recognises", runFuncName)
 	}
 
-	// The very next thing, for every disk: ahead of the `continue` of a disk
-	// that is not there, since a delta file can outlive its disk.
-	if got, want := source(loop.Body.List[1]), "removed, err := targetSSHClient.Run(ctx, removeDeltaFilesCommand(reinitTargetPath))"; got != want {
+	// ONE name for where the disk goes, built once, from the stamp every disk
+	// of this run shares.
+	if got, want := source(loop.Body.List[1]), "reinitAside := reinitTargetPath + replacedDiskSuffix + reinitStamp"; got != want {
 		t.Errorf("the rebuild goes on with `%s`, want `%s`", got, want)
 	}
-	failed, ok := loop.Body.List[2].(*ast.IfStmt)
-	if !ok || exprText(failed.Cond) != "err != nil" || len(failed.Body.List) != 1 || !returnsWrapped(failed.Body.List[0]) {
-		t.Error("a delta file that could not be removed does not end the rebuild with fmt.Errorf wrapping the error")
+
+	// The very next thing, for every disk: ahead of the `continue` of a disk
+	// that is not there, since a delta file can outlive its disk. With the
+	// action the operator chose for the disk, and with the disk's own new name.
+	displaced, ok := loop.Body.List[2].(*ast.IfStmt)
+	if !ok || displaced.Init == nil {
+		t.Fatalf("the third statement of the rebuild's loop is `%s`, want `if err := displaceDeltaFiles(...); err != nil`", source(loop.Body.List[2]))
+	}
+	if got, want := source(displaced.Init), "err := displaceDeltaFiles(ctx, targetSSHClient, cfg.ReplacedDiskAction, reinitTargetPath, reinitAside)"; got != want {
+		t.Errorf("the delta files beside a disk are dealt with by `%s`, want `%s`", got, want)
+	}
+	if exprText(displaced.Cond) != "err != nil" || len(displaced.Body.List) != 1 || source(displaced.Body.List[0]) != "return err" {
+		t.Error("a delta file that could not be set aside or removed does not end the rebuild with that error")
+	}
+
+	// The disk is then set aside under that same name. Two spellings would be
+	// a delta file named after a disk that is somewhere else.
+	renames := 0
+	ast.Inspect(loop.Body, func(n ast.Node) bool {
+		if a, ok := n.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && exprText(a.Lhs[0]) == "cmd" && hasStringLit(a, "mv -n") {
+			renames++
+			if got, want := source(a.Rhs[0]), `"mv -n " + util.ShQuote(reinitTargetPath) + " " + util.ShQuote(reinitAside)`; got != want {
+				t.Errorf("the disk is set aside with `%s`, want `%s`", got, want)
+			}
+		}
+		return true
+	})
+	if renames != 1 {
+		t.Errorf("the rebuild's loop sets a disk aside in %d places, want 1", renames)
+	}
+}
+
+// A promotion refuses over any file beside a replica disk that is named
+// "<disk>_...". The name a delta file is set aside with is chosen so that this
+// does not find it (TestSetAsideDeltaFilesCommandOnARealShell asks the same
+// pattern of real files), so the pattern has to be this one.
+func TestAPromotionLooksForDeltaFilesBesideTheDiskByThisPattern(t *testing.T) {
+	body := funcBodyNamed(reclaimWiringFile(t, "failover.go"), "inspectReplicaDisks")
+	if body == nil {
+		t.Fatal("no func inspectReplicaDisks() with a body in failover.go")
+	}
+	globs := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && exprText(call.Fun) == "filepath.Glob" {
+			globs++
+			if got, want := source(call), `filepath.Glob(d.Source + "_*")`; got != want {
+				t.Errorf("inspectReplicaDisks looks for delta files with `%s`, want `%s`", got, want)
+			}
+		}
+		return true
+	})
+	if globs != 1 {
+		t.Errorf("inspectReplicaDisks globs in %d places, want 1", globs)
 	}
 }
 

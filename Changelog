@@ -27,12 +27,13 @@ vmsync:
  * Add a 45s keepalive test for the bridge relay connection
  so long lasting checksum compute operations don't fail
  * Schedule a thaw operation in libvirt even when vmsync is
- killed once backup starts7
+ killed once backup starts
  * Avoid logging between freeze/thaw ops as a blocking log
  might prevent unthawing in time
  * Get a fallback libvirt connection for thaw operations
  if main connection dies
- * A failed commit can now be resumed by next sync
+ * A failed commit can now be resumed by next sync. Next sync honors
+ what -replaced-disk-action intended
  
  Fixes:
  * Fix vmsync could not be used anymore without the bridge helper

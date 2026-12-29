@@ -43,8 +43,9 @@ import (
 //     (finishInterruptedCommit). It stands down while that commit is still
 //     at work. Otherwise it commits the same delta files again and takes the
 //     record away itself.
-//   - a rebuild replaces the disks, so it removes the delta files beside
-//     them (removeDeltaFilesCommand).
+//   - a rebuild replaces the disks and finishes nothing. The delta files
+//     beside a disk go the way that disk goes: set aside with it, or removed
+//     (displaceDeltaFiles).
 //
 // THE RULE ALL OF IT RESTS ON: while the record is set, nothing writes a
 // delta file of a disk it names. A run that copied into such a replica would
@@ -126,10 +127,7 @@ func commitCommand(base, delta string) string {
 // whichever checkpoint it was copied against, and prints the path of each
 // file it removed, one to a line.
 //
-// For a rebuild, which replaces the disk. A delta file holds changes to the
-// disk that was there, and its name carries a checkpoint of the chain the
-// rebuild drops, so no later run would ever reuse or remove it. Left there,
-// it is what a promotion refuses over.
+// For a rebuild that deletes the disk it replaces: see displaceDeltaFiles.
 //
 // The disk's name is quoted and the pattern after it is not, so the shell
 // expands the pattern and nothing else. Where nothing matches, the pattern
@@ -142,6 +140,77 @@ func commitCommand(base, delta string) string {
 func removeDeltaFilesCommand(base string) string {
 	return "for f in " + deltaFile(util.ShQuote(base), libvirtsync.CheckpointPrefix+"-*") +
 		"; do [ -e \"$f\" ] || continue; rm -f -- \"$f\" || exit 1; echo \"$f\"; done"
+}
+
+// setAsideDeltaFilesCommand renames every delta file beside one replica disk
+// to the name it has beside that disk once the disk is set aside (aside), and
+// prints each new path, one to a line.
+//
+// For a rebuild that sets the disk aside: see displaceDeltaFiles.
+//
+// A delta file is named after its disk (deltaFile), and it keeps that tie.
+// What follows the disk's name in its own is carried over to the disk's new
+// name, so "<disk>_<checkpoint>" becomes "<aside>_<checkpoint>": the delta
+// file of the disk it lies beside, as before. The new name does not start
+// with "<disk>_", which is what a promotion looks for beside the disk that
+// follows, and it starts with the name every tool knows a displaced disk by.
+//
+// Both names reach the shell in variables and are quoted wherever they are
+// used. The one pattern is the constant part after the disk's name, as in
+// removeDeltaFilesCommand, and ${f#"$b"} is $f without the disk's name at its
+// start, whatever that name holds: a quoted pattern is taken as it is written.
+//
+// -n for the reason the disk's own rename has it: a file that is already
+// there is never overwritten. mv answers that with success on some systems
+// and with an error on others, so the command asks itself whether the file
+// has gone, and ends on one that has not: a delta file that stayed beside the
+// disk is what a promotion refuses over.
+func setAsideDeltaFilesCommand(base, aside string) string {
+	return "b=" + util.ShQuote(base) + "; a=" + util.ShQuote(aside) +
+		"; for f in " + deltaFile(`"$b"`, libvirtsync.CheckpointPrefix+"-*") +
+		`; do [ -e "$f" ] || continue; t=${f#"$b"}; mv -n -- "$f" "$a$t" && [ ! -e "$f" ] || exit 1; echo "$a$t"; done`
+}
+
+// displaceDeltaFiles sends the delta files beside one replica disk (base) the
+// way a rebuild sends that disk: set aside with it under
+// -replaced-disk-action=rename, where aside is the name the disk is given,
+// and removed under delete.
+//
+// A REBUILD FINISHES NOTHING. It replaces the disks, and what it does with the
+// old ones is the operator's choice; the delta files are part of the old ones.
+// A delta file holds changes to the disk that was there, and its name carries
+// a checkpoint of the chain the rebuild drops, so no later run would reuse or
+// remove it. Left beside the new disk, it is what a promotion refuses over.
+//
+// Set aside, it is still what completes its disk where the commit into that
+// disk had not ended: with both put back under their own names, that commit
+// is finished by hand (docs/RUNBOOK.md, "A commit that was interrupted").
+// Removing it there would leave a disk set aside that nothing can complete,
+// which is what -replaced-disk-action=delete asks for and rename does not.
+//
+// Called before the disk itself is looked at, because a delta file can
+// outlive the disk it was made for.
+func displaceDeltaFiles(ctx context.Context, runner commandRunner, action, base, aside string) error {
+	if action == replacedDiskRename {
+		out, err := runner.Run(ctx, setAsideDeltaFilesCommand(base, aside))
+		if err != nil {
+			return fmt.Errorf("reinit: set aside the delta files beside target disk %s: %w: %s", base, err, out)
+		}
+		if out = strings.TrimSpace(out); out != "" {
+			trace.Warning("reinit: set aside the delta files an earlier run left beside this target disk, under the name that disk is set aside with",
+				"path", base, "renamed_to", strings.ReplaceAll(out, "\n", ", "))
+		}
+		return nil
+	}
+	out, err := runner.Run(ctx, removeDeltaFilesCommand(base))
+	if err != nil {
+		return fmt.Errorf("reinit: remove the delta files beside target disk %s: %w: %s", base, err, out)
+	}
+	if out = strings.TrimSpace(out); out != "" {
+		trace.Info("reinit: removed the delta files an earlier run left beside this target disk",
+			"path", base, "removed", strings.ReplaceAll(out, "\n", ", "))
+	}
+	return nil
 }
 
 // writeCommitRecord tells the target which disks this run is about to commit

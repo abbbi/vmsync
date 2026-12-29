@@ -297,8 +297,9 @@ type LeftoverInfo struct {
 	// Path is the file or directory, as this host spells it.
 	Path string `json:"path"`
 	// Kind says which mechanism produced it, because the recovery differs:
-	// "replaced-disk" is a displaced replica disk (move it back), "aside-store"
-	// is a whole restore-point store a reinit set aside (its points are outside
+	// "replaced-disk" is a displaced replica disk (move it back), or a delta
+	// file a rebuild set aside with one, named after it. "aside-store" is a
+	// whole restore-point store a reinit set aside (its points are outside
 	// every store, so no command can name them), "restore-staging" is a copy a
 	// restore staged and did not consume.
 	Kind string `json:"kind"`
@@ -388,8 +389,12 @@ func scanLeftoverDir(dir string, bases map[string]bool) []LeftoverInfo {
 		var at int64
 		switch {
 		case displacedFrom(name, failover.ReplicaReplacedSuffix, bases):
+			// A disk a rebuild set aside, or a delta file set aside with
+			// it: one displaced set, dated by the one stamp both carry. The
+			// reading is the sweep's own, so that a file is reported with
+			// the age it is removed at.
 			kind = "replaced-disk"
-			at = trailingUnix(name, failover.ReplicaReplacedSuffix)
+			at, _ = restorepoint.ReplacedStamp(name)
 		case displacedFrom(name, restorepoint.RestoreTempSuffix, bases):
 			kind = "restore-staging"
 		default:
@@ -464,19 +469,4 @@ func displacedFrom(name, sep string, bases map[string]bool) bool {
 		return false
 	}
 	return bases[name[:i]]
-}
-
-// trailingUnix reads the unix stamp a displaced name ends with, after the last
-// occurrence of sep. 0 when there is none to read -- an older build's naming, or
-// a name somebody changed by hand.
-func trailingUnix(name, sep string) int64 {
-	i := strings.LastIndex(name, sep)
-	if i < 0 {
-		return 0
-	}
-	n, err := strconv.ParseInt(name[i+len(sep):], 10, 64)
-	if err != nil {
-		return 0
-	}
-	return n
 }

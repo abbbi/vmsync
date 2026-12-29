@@ -316,10 +316,96 @@ func TestStampAfterAndAllDigits(t *testing.T) {
 		// Two occurrences: the LAST one wins, because the first belongs to a
 		// name that was already displaced once.
 		{"/d/a" + ReplicaReplacedSuffix + "1" + ReplicaReplacedSuffix + "2", ReplicaReplacedSuffix, 2, true},
+		// A delta file a rebuild set aside with its disk: the disk's displaced
+		// name, then the delta file's own tail. The stamp is what stands
+		// between the two, whatever the tail is: the rebuild takes every file
+		// that starts like a delta file, also one with nothing after the mark.
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600" + DeltaFileMark + "2612290917-d774-000001", ReplicaReplacedSuffix, 1758441600, true},
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600" + DeltaFileMark + "hand made", ReplicaReplacedSuffix, 1758441600, true},
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600" + DeltaFileMark, ReplicaReplacedSuffix, 1758441600, true},
+		// Not that shape: no stamp ahead of the mark, something else between
+		// them, or a tail that is not a delta file's.
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + DeltaFileMark + "a-000001", ReplicaReplacedSuffix, 0, false},
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600x" + DeltaFileMark + "a-000001", ReplicaReplacedSuffix, 0, false},
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600_other", ReplicaReplacedSuffix, 0, false},
+		{"/d/web01.qcow2" + ReplicaReplacedSuffix + "1758441600.bak", ReplicaReplacedSuffix, 0, false},
+		// Only a rebuild sets a delta file aside. Under any other naming the
+		// stamp still has to end the name.
+		{"/d/web01.qcow2" + RestoreTempSuffix + "1758441600" + DeltaFileMark + "a-000001", RestoreTempSuffix, 0, false},
 	} {
 		got, ok := stampAfter(tc.name, tc.sep)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("stampAfter(%q) = %d,%v want %d,%v", tc.name, got, ok, tc.want, tc.ok)
+		}
+		// What the agent's scan is given is the same reading, for the one
+		// naming it is asked about.
+		if tc.sep == ReplicaReplacedSuffix {
+			if got, ok := ReplacedStamp(tc.name); got != tc.want || ok != tc.ok {
+				t.Errorf("ReplacedStamp(%q) = %d,%v want %d,%v", tc.name, got, ok, tc.want, tc.ok)
+			}
+		}
+	}
+}
+
+// A rebuild that sets a disk aside sets the delta files beside it aside with
+// it, under the disk's displaced name followed by the delta file's own tail.
+// They are one displaced set: found for the same domain, dated by the same
+// stamp, and removed by the same sweep. A delta file the sweep could not date
+// would be removed by no duration, and one it dated by its own file time would
+// go before the disk it completes.
+func TestADeltaFileSetAsideWithItsDiskIsFoundDatedAndRemovedWithIt(t *testing.T) {
+	const (
+		disk  = "/data/web01.qcow2"
+		stamp = "1758441600"
+		tail  = DeltaFileMark + "2612290917-d774-000001"
+	)
+	asideDisk := disk + ReplicaReplacedSuffix + stamp
+	asideDelta := asideDisk + tail
+	entries, err := ParseLeftoverScan(scanOut(
+		// The file time of the delta file is that of the copy that wrote it,
+		// days before the rebuild that set it aside.
+		"f\t1758000000\t"+asideDelta,
+		"f\t1758441590\t"+asideDisk,
+		// Not web01's: the same shape beside another domain's disk, and a
+		// delta file that still lies beside the live disk.
+		"f\t1758000000\t/data/db01.qcow2"+ReplicaReplacedSuffix+stamp+tail,
+		"f\t1758000000\t"+disk+tail,
+	))
+	if err != nil {
+		t.Fatalf("ParseLeftoverScan: %v", err)
+	}
+
+	got, _ := AttributeLeftovers(entries, []string{disk}, "web01")
+	if len(got) != 2 {
+		t.Fatalf("got %d leftovers, want the disk set aside and its delta file, and nothing else: %+v", len(got), got)
+	}
+	for _, l := range got {
+		if l.Path != asideDisk && l.Path != asideDelta {
+			t.Errorf("%s was attributed to web01", l.Path)
+		}
+		if l.Kind != LeftoverReplacedDisk {
+			t.Errorf("%s is a %q, want %q: it is part of what the rebuild displaced", l.Path, l.Kind, LeftoverReplacedDisk)
+		}
+		if l.AtUnix != 1758441600 || !l.StampFromName {
+			t.Errorf("%s is dated %d (from its name: %v), want 1758441600 from its name: the delta file must go when its disk goes, not when its own file time says", l.Path, l.AtUnix, l.StampFromName)
+		}
+		cmd, err := LeftoverRemoveCommand(l)
+		if err != nil {
+			t.Errorf("the sweep found %s and then refused to remove it: %v", l.Path, err)
+		}
+		if want := "rm -rf -- '" + l.Path + "'"; cmd != want {
+			t.Errorf("command = %q, want %q", cmd, want)
+		}
+	}
+
+	// A name that only looks like one is still refused by the naming re-check.
+	for _, p := range []string{
+		asideDisk + "_other",
+		disk + ReplicaReplacedSuffix + tail,
+		disk + tail,
+	} {
+		if cmd, err := LeftoverRemoveCommand(Leftover{Path: p, Kind: LeftoverReplacedDisk}); err == nil {
+			t.Errorf("%s was accepted and would have produced %q", p, cmd)
 		}
 	}
 }

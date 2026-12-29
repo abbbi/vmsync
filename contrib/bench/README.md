@@ -1464,7 +1464,7 @@ on the DR host that fails a commit for every VM on it.
 | a run with no duration reports the sets and removes none | **the reporting half**, which is what an estate that has been running a year needs first: the files are already there, and nothing named them. Also pins the default — a sweep that removed anything without being asked would have deleted the documented recovery for a failed rebuild on every estate that upgraded |
 | a duration under the floor is refused at startup | `0h` is what somebody writes meaning "off", and `30` is what they write meaning thirty days, which Go will not parse at all. Either obeyed would remove an aside made minutes earlier. Checked by exit code *and* by the files still being there, because "refused" has to mean before acting |
 | a fresh aside is not reclaimed | that the age test is doing the work, rather than the sweep taking everything it finds |
-| an aside older than the duration is reclaimed | that it does anything at all — the negative tests above all pass trivially against a sweep that is broken |
+| an aside older than the duration is reclaimed | that it does anything at all — the negative tests above all pass trivially against a sweep that is broken. A delta file is planted beside the first aged aside, under the name a rebuild sets one aside with (`<disk>.vmsync-replaced-<stamp>_vmsync-cpt-...`), and has to go with it: counted before the reclaim, so that a file that could not be planted does not pass for one that was reclaimed |
 | a co-located domain's aside is left alone | **stage 18's lesson in a new reader.** Replicas normally share one images directory, so a sweep reading the DIRECTORY rather than this domain's own disks charges every machine's asides to every machine, and offers one VM's only good copy as another's reclaimable space |
 | a restore point store moved aside is reclaimed | the sub-case nothing could previously name: these directories sit *beside* the per-domain stores, so `-list-restore-points` cannot see them and every point inside them is outside every store. Recorded as SKIP rather than PASS when `-reinit` had no store to move aside |
 | nothing is reclaimed while the replica is marked incomplete | **the interlock this feature could not ship without.** While `replica_incomplete` is set, the aside files *are* the complete replica the rebuild replaced and putting them back is the documented recovery; a sweep that took them would leave a half-written image whose metadata still reads healthy. Asserted by NAME, not by count: the measuring `-reinit` sets a fresh set aside of its own, so a count is satisfied by that set standing in for the aged one a broken sweep just deleted — D files before, D after |
@@ -2163,7 +2163,8 @@ backup job leaves no job behind. A run that is ended with no cleanup at all
 while it commits has written on the replica what it was about to do, and has
 left its delta files beside the disks. The next sync finishes that commit from
 them before it copies anything; without them it refuses, and a rebuild repairs
-the replica.**
+the replica. A rebuild finishes nothing: the delta files beside a disk go the
+way that disk goes, removed with it or set aside under its name.**
 
 The first stop signal starts the cleanup: the guest is thawed, a source
 suspended for `-verify` resumed, the backup job stopped, the exports torn
@@ -2181,7 +2182,8 @@ and the agent signals each vmsync it started on top of that.
 | 33e | two SIGTERMs when the run says it is starting its backup, a moment before it asks libvirt for the job | the run ends through its cleanup, and no backup job and no checkpoint of that run stay on the source. The next sync is incremental and verifies |
 | 33f | SIGKILL when the run says that it commits | the replica records which disks that commit was started into (`replica_committing`). The next sync is an ordinary one: it says that it has finished the commit a previous run left, is incremental, and leaves neither the record nor a delta file beside the replica's disks. A sync with `-verify=full` after it finds the replica equal to its source |
 | 33g | nothing: a sync is started while a disk that record names is held open for writing on the target | it stands down with exit 75, says so, and leaves the record, the recorded times and the files on the target as they were |
-| 33h | SIGKILL when a second run says that it commits, and its delta files are then removed from the target by hand | the next sync fails, with an exit that is not 75, says that the delta file is gone and that a rebuild repairs the replica, and leaves the record, the recorded times and the files as they were. A rebuild (`-reinit`) then ends well, says that it removed the delta files, and leaves no record and no delta file, not even one the stage plants beside a disk. A sync with `-verify=full` after it is incremental and finds the replica equal to its source |
+| 33h | SIGKILL when a second run says that it commits, and its delta files are then removed from the target by hand | the next sync fails, with an exit that is not 75, says that the delta file is gone and that a rebuild repairs the replica, and leaves the record, the recorded times and the files as they were. A rebuild (`-reinit`) that is made to delete what it replaces then ends well, says that it removed the delta files, and leaves no record and no delta file, not even one the stage plants beside a disk. A sync with `-verify=full` after it is incremental and finds the replica equal to its source |
+| 33i | nothing: a rebuild that is made to set aside what it replaces, with a file named like a delta file planted beside the first disk of the replica | it ends well and says that it set the delta files aside. No delta file is left beside the replica's disks, and what is set aside for that disk on the target is exactly the disk as `<disk>.vmsync-replaced-<stamp>` and the planted file as `<disk>.vmsync-replaced-<stamp>_vmsync-cpt-bench-planted`, one stamp for both. The sync after it is incremental and verifies |
 
 **How the signals are sent.** A watcher waits for a line of the run's log and
 signals the run, which it finds as the vmsync whose command line names that
@@ -2197,7 +2199,8 @@ told to stop before the start of its backup job had answered, and 33f and 33h
 when the kill left a disk of the replica newer than the time on record for it.
 Otherwise the check is recorded as `N/A`. The syncs after 33c, 33d and 33e are
 graded either way; those of 33f, 33g and 33h are made only when 33f was graded,
-and those of 33h only when its own kill landed as well.
+and those of 33h only when its own kill landed as well. 33i kills nothing and
+is made whether or not those kills landed.
 
 **33d is the window this stage exists for.** Once its last disk is complete, a
 run still stops its exports and stamps the replica before it keeps its
@@ -2244,6 +2247,22 @@ record as one that is. A rebuild is the repair. Before it, the stage leaves an
 empty file beside a disk under the name of a delta file, because a rebuild
 starts a new chain of checkpoints and no later sync would name such a file
 again: the rebuild has to remove it, or a promotion refuses over it for good.
+That rebuild is made with `-replaced-disk-action=delete`, whatever
+`REPLACED_DISK_ACTION` says, so that the phase means the same on every bench.
+
+**33i is the other action.** A rebuild that keeps the disks it replaces has to
+keep the delta files beside them: where a commit into a disk did not end, its
+delta file is what completes that disk, and a copy set aside without it could
+never be made whole. The stage plants a file under the name of a delta file
+beside the first disk of the replica, after it has cleared away what its own
+kills left beside the disks and what an earlier rebuild set aside, and rebuilds
+with `-replaced-disk-action=rename`. The file has to end up under the name the
+disk was set aside with, followed by what followed the disk's name in its own.
+That name does not start with the disk's own name and an underscore, so no
+promotion takes it for a delta file of the new disk, and it starts with the
+name the leftover sweep knows a displaced disk by, so
+`-reclaim-leftovers-after` removes it with the disk (stage 19 checks that).
+What the rebuild set aside is removed again before the stage goes on.
 
 **33g needs a writer, and a real commit ends too soon to be one.** The stage
 starts a `qemu-nbd` on the target that exports the disk read-write and serves
@@ -2257,9 +2276,9 @@ and makes no sync after it; everything else still runs.
 
 It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
 running), a running source and a shut-off target, and it stands down when a
-backup job is already running on the source. About a minute on a small guest,
-and longer by two full comparisons of the replica (33f, 33h) and one rebuild of
-it (33h).
+backup job is already running on the source. About a minute and a half on a
+small guest, and longer by two full comparisons of the replica (33f, 33h) and
+two rebuilds of it (33h, 33i).
 
 ```bash
 ./bench.sh --stages stop-signal

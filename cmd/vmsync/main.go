@@ -5693,24 +5693,20 @@ func run(cfg syncConfig) (runErr error) {
 
 		for _, d := range qcowDisks {
 			reinitTargetPath := replicaPath(cfg, d)
+			// The name this disk is set aside with, where it is. reinitStamp,
+			// fixed once above this loop: everything this run sets aside lands
+			// under the SAME suffix, so one name identifies the whole displaced
+			// machine and the promotion refusal can tell an operator what to
+			// put back.
+			reinitAside := reinitTargetPath + replacedDiskSuffix + reinitStamp
 
-			// The delta files beside this disk go with it, whichever
-			// checkpoint they were copied against. A copy that was killed
-			// leaves one, and so does a commit that did not end. They hold
-			// changes to the disk being replaced, and their names carry a
-			// checkpoint of the chain this rebuild drops: no later run would
-			// reuse or remove them, and a promotion refuses over any file
-			// named like one. See removeDeltaFilesCommand.
-			//
-			// Before the look at the disk itself, because a delta file can
-			// outlive the disk it was made for.
-			removed, err := targetSSHClient.Run(ctx, removeDeltaFilesCommand(reinitTargetPath))
-			if err != nil {
-				return fmt.Errorf("reinit: remove the delta files beside target disk %s: %w: %s", reinitTargetPath, err, removed)
-			}
-			if removed = strings.TrimSpace(removed); removed != "" {
-				trace.Info("reinit: removed the delta files an earlier run left beside this target disk",
-					"path", reinitTargetPath, "removed", strings.ReplaceAll(removed, "\n", ", "))
+			// The delta files beside this disk go the way the disk goes,
+			// whichever checkpoint they were copied against. A copy that was
+			// killed leaves one, and so does a commit that did not end. Before
+			// the look at the disk itself, because a delta file can outlive
+			// the disk it was made for. See displaceDeltaFiles.
+			if err := displaceDeltaFiles(ctx, targetSSHClient, cfg.ReplacedDiskAction, reinitTargetPath, reinitAside); err != nil {
+				return err
 			}
 
 			// Nothing to replace is an ordinary state, not a failure, and it
@@ -5754,18 +5750,12 @@ func run(cfg syncConfig) (runErr error) {
 				// Suffix, not a different directory: a sibling path is on the
 				// same filesystem, so the rename is atomic and cannot fail
 				// part-way or silently copy gigabytes.
-				//
-				// reinitStamp, fixed once above this loop: every disk of this
-				// run lands under the SAME suffix, so one name identifies the
-				// whole displaced machine and the promotion refusal can tell
-				// an operator what to put back.
-				aside := reinitTargetPath + replacedDiskSuffix + reinitStamp
 				trace.Warning("reinit: renaming target disk aside instead of deleting it",
-					"path", reinitTargetPath, "renamed_to", aside)
+					"path", reinitTargetPath, "renamed_to", reinitAside)
 				// -n so an existing file at the destination is never
 				// clobbered; the run fails instead of destroying a previous
 				// set that was itself kept deliberately.
-				cmd = "mv -n " + util.ShQuote(reinitTargetPath) + " " + util.ShQuote(aside)
+				cmd = "mv -n " + util.ShQuote(reinitTargetPath) + " " + util.ShQuote(reinitAside)
 			default:
 				trace.Info("reinit: removing target disk", "path", reinitTargetPath)
 				cmd = "rm -f " + util.ShQuote(reinitTargetPath)

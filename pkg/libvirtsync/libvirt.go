@@ -691,7 +691,9 @@ const (
 	//
 	// Stripped wherever MetadataFieldPendingCheckpoint is, for the same
 	// reasons. A rebuild does not finish anything: it replaces the disks, and
-	// removes the delta files beside them.
+	// the delta files beside a disk go the way that disk goes, set aside with
+	// it or removed. Set aside, they are what finishes the commit by hand
+	// once the pair is put back (docs/RUNBOOK.md).
 	MetadataFieldReplicaCommitting = "replica_committing"
 
 	// MetadataFieldReplicaIncomplete is written on the TARGET before a full

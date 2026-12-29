@@ -29,6 +29,8 @@ import (
 	"strings"
 	"testing"
 
+	"vmsync/pkg/libvirtsync"
+	"vmsync/pkg/restorepoint"
 	"vmsync/pkg/util"
 )
 
@@ -752,4 +754,363 @@ func TestRemoveDeltaFilesCommandOnARealShell(t *testing.T) {
 			t.Errorf("left on the target: %q, want %q: the command went on after a removal failed", left, want)
 		}
 	})
+}
+
+func TestSetAsideDeltaFilesCommand(t *testing.T) {
+	got := setAsideDeltaFilesCommand("/r/web 01.qcow2", "/r/web 01.qcow2.vmsync-replaced-1766900123")
+	want := `b='/r/web 01.qcow2'; a='/r/web 01.qcow2.vmsync-replaced-1766900123'; for f in "$b"_vmsync-cpt-*; do [ -e "$f" ] || continue; t=${f#"$b"}; mv -n -- "$f" "$a$t" && [ ! -e "$f" ] || exit 1; echo "$a$t"; done`
+	if got != want {
+		t.Errorf("setAsideDeltaFilesCommand = %q, want %q", got, want)
+	}
+}
+
+// shellsOnThisMachine lists the shells a command for the target can be asked
+// of here, each as the words that run one command with it. The target's own
+// shell is whatever its SSH user logs in with, so every one that is found is
+// asked.
+func shellsOnThisMachine() [][]string {
+	var found [][]string
+	for _, words := range [][]string{{"sh", "-c"}, {"bash", "-c"}, {"dash", "-c"}, {"busybox", "sh", "-c"}} {
+		if _, err := exec.LookPath(words[0]); err == nil {
+			found = append(found, words)
+		}
+	}
+	return found
+}
+
+// deltaDir is a directory of the target as a test stages it: the files in it,
+// by name, with what each holds.
+type deltaDir struct {
+	t   *testing.T
+	dir string
+}
+
+func newDeltaDir(t *testing.T, files map[string]string) deltaDir {
+	t.Helper()
+	d := deltaDir{t: t, dir: t.TempDir()}
+	for name, holds := range files {
+		if err := os.WriteFile(filepath.Join(d.dir, name), []byte(holds), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return d
+}
+
+// run executes command with shell in that directory. It returns the lines the
+// command printed, with the directory taken off the front of each, and its
+// error.
+func (d deltaDir) run(shell []string, command string) ([]string, error) {
+	d.t.Helper()
+	out, err := exec.Command(shell[0], append(append([]string{}, shell[1:]...), command)...).CombinedOutput()
+	var printed []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line != "" {
+			printed = append(printed, strings.TrimPrefix(line, d.dir+string(filepath.Separator)))
+		}
+	}
+	sort.Strings(printed)
+	return printed, err
+}
+
+// holds is what is in the directory now: every file by name, with what it
+// holds.
+func (d deltaDir) holds() map[string]string {
+	d.t.Helper()
+	entries, err := os.ReadDir(d.dir)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	now := map[string]string{}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(d.dir, e.Name()))
+		if err != nil {
+			d.t.Fatal(err)
+		}
+		now[e.Name()] = string(data)
+	}
+	return now
+}
+
+// The command is run by a shell on the target, so what it does is asked of
+// every shell there is here: which files it renames, to what, which it leaves,
+// and what it says.
+func TestSetAsideDeltaFilesCommandOnARealShell(t *testing.T) {
+	shells := shellsOnThisMachine()
+	if len(shells) == 0 {
+		t.Skip("no shell on this machine")
+	}
+	for _, shell := range shells {
+		t.Run(shell[0], func(t *testing.T) {
+			t.Run("the delta files of that disk take the name of the disk set aside, and nothing else moves", func(t *testing.T) {
+				const (
+					disk  = "web 01's.qcow2"
+					aside = disk + replacedDiskSuffix + "1766900123"
+				)
+				kept := map[string]string{
+					disk:                                     "the disk itself",
+					disk + replacedDiskSuffix + "1766900000": "what an earlier rebuild set aside",
+					disk + "_other":                          "not named like a delta file",
+					"db01.qcow2_vmsync-cpt-a-000001":         "another disk's delta file",
+					"web 01's.qcow2x_vmsync-cpt-a-000001":    "a longer name that starts the same",
+				}
+				deltas := map[string]string{
+					"_vmsync-cpt-2612281445-2fac-000007": "the delta of a commit that did not end",
+					"_vmsync-cpt-2501010000-9abc-000001": "the delta of a copy that was killed",
+					"_vmsync-cpt-hand made":              "a file somebody named like one",
+				}
+				staged := map[string]string{}
+				want := map[string]string{}
+				var wantPrinted []string
+				for name, holds := range kept {
+					staged[name], want[name] = holds, holds
+				}
+				for tail, holds := range deltas {
+					staged[disk+tail] = holds
+					want[aside+tail] = holds
+					wantPrinted = append(wantPrinted, aside+tail)
+				}
+				sort.Strings(wantPrinted)
+
+				d := newDeltaDir(t, staged)
+				printed, err := d.run(shell, setAsideDeltaFilesCommand(filepath.Join(d.dir, disk), filepath.Join(d.dir, aside)))
+				if err != nil {
+					t.Fatalf("the command failed: %v (%v)", err, printed)
+				}
+				if got := d.holds(); !reflect.DeepEqual(got, want) {
+					t.Errorf("on the target:\n  %v\nwant:\n  %v", got, want)
+				}
+				if !reflect.DeepEqual(printed, wantPrinted) {
+					t.Errorf("it said %q, want %q: the new path of each file, one to a line, and no other word", printed, wantPrinted)
+				}
+
+				// What the rebuild wrote is what everything else has to read.
+				// The sweep finds each of those files for this disk, dates it
+				// by the stamp the disk was set aside with, and removes it.
+				var scan []restorepoint.ScanEntry
+				for name := range want {
+					scan = append(scan, restorepoint.ScanEntry{Path: "/r/" + name, MtimeUnix: 1})
+				}
+				found, _ := restorepoint.AttributeLeftovers(scan, []string{"/r/" + disk}, "web01")
+				dated := map[string]int64{}
+				for _, l := range found {
+					if !l.StampFromName {
+						continue
+					}
+					if _, err := restorepoint.LeftoverRemoveCommand(l); err != nil {
+						t.Errorf("the sweep would not remove %s: %v", l.Path, err)
+						continue
+					}
+					dated[strings.TrimPrefix(l.Path, "/r/")] = l.AtUnix
+				}
+				for _, name := range wantPrinted {
+					if dated[name] != 1766900123 {
+						t.Errorf("the sweep dates %s %d, want 1766900123, the stamp of the disk it went with: it would never be reclaimed", name, dated[name])
+					}
+				}
+				// And a promotion looks for delta files with this pattern,
+				// beside the disk that follows: it must find none of them.
+				beside, err := filepath.Glob(filepath.Join(d.dir, disk) + "_*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := []string{filepath.Join(d.dir, disk+"_other")}; !reflect.DeepEqual(beside, want) {
+					t.Errorf("beside the disk, named like a delta file: %q, want %q", beside, want)
+				}
+			})
+
+			t.Run("a disk whose name holds pattern characters is taken as it is written", func(t *testing.T) {
+				const (
+					disk  = "we*b[1]?.qcow2"
+					aside = disk + replacedDiskSuffix + "1766900123"
+					tail  = "_vmsync-cpt-a-000001"
+					// What that name matches when it is read as a pattern.
+					other = "weXb1Y.qcow2"
+				)
+				d := newDeltaDir(t, map[string]string{disk + tail: "its delta", other + tail: "another disk's delta"})
+				printed, err := d.run(shell, setAsideDeltaFilesCommand(filepath.Join(d.dir, disk), filepath.Join(d.dir, aside)))
+				if err != nil {
+					t.Fatalf("the command failed: %v (%v)", err, printed)
+				}
+				want := map[string]string{aside + tail: "its delta", other + tail: "another disk's delta"}
+				if got := d.holds(); !reflect.DeepEqual(got, want) {
+					t.Errorf("on the target: %v, want %v", got, want)
+				}
+				if want := []string{aside + tail}; !reflect.DeepEqual(printed, want) {
+					t.Errorf("it said %q, want %q", printed, want)
+				}
+			})
+
+			t.Run("no delta file: nothing is renamed and nothing is said", func(t *testing.T) {
+				staged := map[string]string{"web01.qcow2": "disk", "web01.qcow2" + replacedDiskSuffix + "1766900000": "aside"}
+				d := newDeltaDir(t, staged)
+				printed, err := d.run(shell, setAsideDeltaFilesCommand(filepath.Join(d.dir, "web01.qcow2"), filepath.Join(d.dir, "web01.qcow2"+replacedDiskSuffix+"1766900123")))
+				if err != nil || len(printed) != 0 {
+					t.Errorf("printed %q, error %v, want nothing and no error: a run would report a rename that did not happen", printed, err)
+				}
+				if got := d.holds(); !reflect.DeepEqual(got, staged) {
+					t.Errorf("on the target: %v, want %v", got, staged)
+				}
+			})
+
+			t.Run("a rename that fails ends the command with an error, whatever comes after it", func(t *testing.T) {
+				staged := map[string]string{"web01.qcow2_vmsync-cpt-a-000001": "first", "web01.qcow2_vmsync-cpt-b-000001": "second"}
+				d := newDeltaDir(t, staged)
+				// A name in a directory that is not there: no file can be given it.
+				printed, err := d.run(shell, setAsideDeltaFilesCommand(filepath.Join(d.dir, "web01.qcow2"), filepath.Join(d.dir, "gone", "web01.qcow2"+replacedDiskSuffix+"1766900123")))
+				if err == nil {
+					t.Errorf("the command ended well (printed %q) although a delta file could not be renamed", printed)
+				}
+				if got := d.holds(); !reflect.DeepEqual(got, staged) {
+					t.Errorf("on the target: %v, want %v: the command went on after a rename failed", got, staged)
+				}
+			})
+
+			t.Run("a file that is already there is not overwritten, and that ends the command with an error", func(t *testing.T) {
+				const aside = "web01.qcow2" + replacedDiskSuffix + "1766900123"
+				staged := map[string]string{
+					"web01.qcow2_vmsync-cpt-a-000001": "the delta file",
+					aside + "_vmsync-cpt-a-000001":    "what was there",
+					"web01.qcow2_vmsync-cpt-b-000001": "the one after it",
+				}
+				d := newDeltaDir(t, staged)
+				printed, err := d.run(shell, setAsideDeltaFilesCommand(filepath.Join(d.dir, "web01.qcow2"), filepath.Join(d.dir, aside)))
+				if err == nil {
+					t.Errorf("the command ended well (printed %q) although a delta file stayed beside the disk: a promotion refuses over it", printed)
+				}
+				if got := d.holds(); !reflect.DeepEqual(got, staged) {
+					t.Errorf("on the target: %v, want %v", got, staged)
+				}
+			})
+		})
+	}
+}
+
+// The name a delta file is set aside with is read by two packages that cannot
+// see this one: the sweep (pkg/restorepoint) and, through it, the agent's
+// scan. Each holds a copy of what the name is built from.
+func TestADeltaFileSetAsideIsReadByTheNameTheRebuildGivesIt(t *testing.T) {
+	const checkpoint = "2612290917-d774-000001"
+	delta := deltaFile("/r/web01.qcow2", libvirtsync.CheckpointPrefix+"-"+checkpoint)
+	if want := "/r/web01.qcow2" + restorepoint.DeltaFileMark + checkpoint; delta != want {
+		t.Errorf("a delta file is named %q, and pkg/restorepoint takes it to be named %q: restorepoint.DeltaFileMark is out of step with deltaFile and libvirtsync.CheckpointPrefix", delta, want)
+	}
+	// Set aside, it is the delta file of the disk it went with.
+	aside := deltaFile("/r/web01.qcow2"+replacedDiskSuffix+"1766900123", libvirtsync.CheckpointPrefix+"-"+checkpoint)
+	if at, ok := restorepoint.ReplacedStamp(aside); !ok || at != 1766900123 {
+		t.Errorf("restorepoint.ReplacedStamp(%q) = %d, %v, want 1766900123, true", aside, at, ok)
+	}
+}
+
+// deltaTarget is a target that is sent a rebuild's command about the delta
+// files of one disk. It keeps what it was sent, and answers as it is told to.
+type deltaTarget struct {
+	sent  []string
+	says  string
+	fails error
+}
+
+func (d *deltaTarget) Run(_ context.Context, cmd string) (string, error) {
+	d.sent = append(d.sent, cmd)
+	return d.says, d.fails
+}
+
+func TestDisplaceDeltaFiles(t *testing.T) {
+	const (
+		base  = "/r/web01.qcow2"
+		aside = base + replacedDiskSuffix + "1766900123"
+	)
+	lost := errors.New("ssh: connection lost")
+
+	for _, tc := range []struct {
+		name   string
+		action string
+		target deltaTarget
+		// wantSent is the one command the target must be sent.
+		wantSent string
+		// wantSaid is what the run must log, and wantNotSaid what it must not.
+		wantSaid    []string
+		wantNotSaid []string
+		// wantErr is what a failure must say, empty when the call must end well.
+		wantErr []string
+	}{
+		{
+			name:        "a rebuild that sets the disk aside sets its delta files aside with it",
+			action:      replacedDiskRename,
+			target:      deltaTarget{says: aside + "_vmsync-cpt-a-000001\n" + aside + "_vmsync-cpt-b-000001\n"},
+			wantSent:    setAsideDeltaFilesCommand(base, aside),
+			wantSaid:    []string{"WARNING", "reinit: set aside the delta files", "path=" + base, aside + "_vmsync-cpt-a-000001, " + aside + "_vmsync-cpt-b-000001"},
+			wantNotSaid: []string{"removed the delta files"},
+		},
+		{
+			name:        "a rebuild that deletes the disk deletes its delta files",
+			action:      replacedDiskDelete,
+			target:      deltaTarget{says: base + "_vmsync-cpt-a-000001\n" + base + "_vmsync-cpt-b-000001\n"},
+			wantSent:    removeDeltaFilesCommand(base),
+			wantSaid:    []string{"INFO", "reinit: removed the delta files", "path=" + base, base + "_vmsync-cpt-a-000001, " + base + "_vmsync-cpt-b-000001"},
+			wantNotSaid: []string{"set aside the delta files"},
+		},
+		{
+			name:        "set aside: no delta file was there, and nothing is said",
+			action:      replacedDiskRename,
+			target:      deltaTarget{says: "\n"},
+			wantSent:    setAsideDeltaFilesCommand(base, aside),
+			wantNotSaid: []string{"the delta files"},
+		},
+		{
+			name:        "delete: no delta file was there, and nothing is said",
+			action:      replacedDiskDelete,
+			target:      deltaTarget{},
+			wantSent:    removeDeltaFilesCommand(base),
+			wantNotSaid: []string{"the delta files"},
+		},
+		{
+			name:        "set aside: a failure ends the rebuild, and says which disk and what the target answered",
+			action:      replacedDiskRename,
+			target:      deltaTarget{says: "mv: cannot move", fails: lost},
+			wantSent:    setAsideDeltaFilesCommand(base, aside),
+			wantNotSaid: []string{"the delta files an earlier run left"},
+			wantErr:     []string{"reinit: set aside the delta files beside target disk " + base, lost.Error(), "mv: cannot move"},
+		},
+		{
+			name:        "delete: a failure ends the rebuild, and says which disk and what the target answered",
+			action:      replacedDiskDelete,
+			target:      deltaTarget{says: "rm: cannot remove", fails: lost},
+			wantSent:    removeDeltaFilesCommand(base),
+			wantNotSaid: []string{"the delta files an earlier run left"},
+			wantErr:     []string{"reinit: remove the delta files beside target disk " + base, lost.Error(), "rm: cannot remove"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			said := captureAsideTrace(t)
+			target := tc.target
+			err := displaceDeltaFiles(context.Background(), &target, tc.action, base, aside)
+
+			if !reflect.DeepEqual(target.sent, []string{tc.wantSent}) {
+				t.Errorf("the target was sent %q, want the one command %q", target.sent, tc.wantSent)
+			}
+			if len(tc.wantErr) == 0 && err != nil {
+				t.Errorf("error = %v, want none", err)
+			}
+			if len(tc.wantErr) > 0 {
+				if !errors.Is(err, lost) {
+					t.Errorf("error = %v, want one that wraps what the target's connection said", err)
+				}
+				for _, want := range tc.wantErr {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Errorf("error = %v, want it to contain %q", err, want)
+					}
+				}
+			}
+			for _, want := range tc.wantSaid {
+				if !strings.Contains(said.String(), want) {
+					t.Errorf("the run did not say %q: %s", want, said.String())
+				}
+			}
+			for _, not := range tc.wantNotSaid {
+				if strings.Contains(said.String(), not) {
+					t.Errorf("the run said %q: %s", not, said.String())
+				}
+			}
+		})
+	}
 }

@@ -2189,7 +2189,29 @@ check "including the aside restore-point stores, which the helper cannot reach" 
 check "no return of any form sits between 19f's sweep and the body's cleanup" 0 \
 	"$(s1619_between "$stage19" 'incomplete -reinit' "rm -f '\${rp}'.vmsync-replaced-\*" 'return ')"
 
-unset -f s1619_real s1619_code s1619_line s1619_between s16_fake_sweep s16_gate s16_count_fatal
+# --- stage 19: a delta file that went aside with a disk is reclaimed with it --
+#
+# A rebuild that sets a disk aside sets the delta files beside it aside under
+# the disk's displaced name. The sweep has to date such a file by that name and
+# take it with the disk: one it could not date would be removed by no duration.
+check "a delta file is planted under the name a rebuild sets it aside with, as old as the asides, after they are aged and before the reclaim" 1 \
+	"$(s1619_between "$stage19" 'restamp_asides "\$old_stamp"' 'bench_sync "\$sc" reclaim ' "of='\\\${replicas\[0\]}.vmsync-replaced-\\\${old_stamp}_vmsync-cpt-bench-planted' bs=1k count=8")"
+check "what is aside is counted once it is planted, and before the reclaim" 1 \
+	"$(s1619_between "$stage19" "_vmsync-cpt-bench-planted' bs=1k count=8" 'bench_sync "\$sc" reclaim ' '^	aged="\$(aside_count)"$')"
+check "the reclaim is graded on one file more than there are disks before it, and none after" 1 \
+	"$(s1619_code "$stage19" | grep -c '^	if \[ "\$aged" = "\$((n + 1))" \] && \[ "\$(aside_count)" = 0 \]; then$')"
+# The condition retyped and driven, for the reason given at s16_gate.
+s19_gate() {
+	local aged="$1" n="$2" left="$3"
+	aside_count() { printf '%s\n' "$left"; }
+	if [ "$aged" = "$((n + 1))" ] && [ "$(aside_count)" = 0 ]; then echo pass; else echo fail; fi
+	unset -f aside_count
+}
+check "two disks set aside and the delta file, all reclaimed: passes" pass "$(s19_gate 3 2 0)"
+check "a delta file that could not be planted does not pass for one that was reclaimed" fail "$(s19_gate 2 2 0)"
+check "one file left behind fails, and it is the delta file where the sweep cannot date it" fail "$(s19_gate 3 2 1)"
+
+unset -f s1619_real s1619_code s1619_line s1619_between s16_fake_sweep s16_gate s16_count_fatal s19_gate
 unset stage16 stage19 s16_swept s16_gate_line
 
 
@@ -4216,6 +4238,9 @@ eval "$(extract "$BENCH" stop_signal_delta_patterns)"
 eval "$(extract "$BENCH" stop_signal_delta_files)"
 eval "$(extract "$BENCH" stop_signal_remove_delta_files)"
 eval "$(extract "$BENCH" stop_signal_plant_delta_file)"
+eval "$(extract "$BENCH" stop_signal_aside_files)"
+eval "$(extract "$BENCH" stop_signal_aside_pair)"
+eval "$(extract "$BENCH" stop_signal_sets_aside)"
 eval "$(extract "$BENCH" stop_signal_hold_begin)"
 eval "$(extract "$BENCH" stop_signal_hold_alive)"
 eval "$(extract "$BENCH" stop_signal_hold_end)"
@@ -4668,6 +4693,55 @@ check "nor is what it warns of while it lists" "/r/vdb.qcow2_vmsync-cpt-1" \
 	"$(ssh_host_cmd() { echo /r/vdb.qcow2_vmsync-cpt-1; echo warned >&2; }; stop_signal_delta_files 2>&1)"
 check "a target that answers none of the three does not end the stage" "went on" \
 	"$( (set -euo pipefail; ssh_host_cmd() { return 1; }; stop_signal_plant_delta_file /nowhere/x; stop_signal_remove_delta_files; stop_signal_delta_files; echo "went on") 2>&1)"
+
+# WHAT A REBUILD SET ASIDE FOR A DISK, listed on this machine: the disk under
+# its new name and a delta file that went with it, and neither the disk that
+# is there now nor a file that lies beside it.
+printf 'x' >"$s33_r/vda.qcow2.vmsync-replaced-1_vmsync-cpt-bench-planted"
+check "what is set aside for a disk is listed one name to a line: the disk under its new name, then the delta file that went with it" \
+	"$s33_r/vda.qcow2.vmsync-replaced-1|$s33_r/vda.qcow2.vmsync-replaced-1_vmsync-cpt-bench-planted" \
+	"$(stop_signal_aside_files "$s33_r/vda.qcow2" | tr '\n' '|' | sed 's/|$//')"
+: >"$s33_noise"
+check "a disk with nothing set aside: nothing, the function ends in order under the bench's own shell options, and says nothing else" "|0|" \
+	"$( (set -euo pipefail; stop_signal_aside_files "$s33_r/vdb.qcow2") 2>"$s33_noise"; echo "|$?|$(cat "$s33_noise")")"
+check "the target is asked for them by the disk's own name, quoted, and what a rebuild puts after it" "$TARGET_HOST ls -1d '/r/vda.qcow2'.vmsync-replaced-*" \
+	"$(ssh_host_cmd() { echo "$*" >"$s33_asked"; }; stop_signal_aside_files /r/vda.qcow2 >/dev/null; cat "$s33_asked")"
+check "what a target warns of while it lists them is not passed on" "/r/vda.qcow2.vmsync-replaced-1" \
+	"$(ssh_host_cmd() { echo /r/vda.qcow2.vmsync-replaced-1; echo warned >&2; }; stop_signal_aside_files /r/vda.qcow2 2>&1)"
+check "a target that does not answer does not end the stage" "went on" \
+	"$( (set -euo pipefail; ssh_host_cmd() { return 1; }; stop_signal_aside_files /nowhere/x; echo "went on") 2>&1)"
+
+# AND WHETHER THAT IS THE PAIR 33i ASKS FOR: the disk under one stamp, and under
+# that same name the file the stage planted beside it.
+s33_pair() { if stop_signal_aside_pair "$1" "$2"; then echo yes; else echo no; fi; }
+s33_a="/r/vda.qcow2.vmsync-replaced-1766900123"
+check "the disk set aside and, under its name, the planted file: that is the pair" yes \
+	"$(s33_pair /r/vda.qcow2 "$s33_a"$'\n'"${s33_a}_vmsync-cpt-bench-planted")"
+check "the disk alone is not: the file was removed, or stayed where it was" no "$(s33_pair /r/vda.qcow2 "$s33_a")"
+check "nor is the file alone" no "$(s33_pair /r/vda.qcow2 "${s33_a}_vmsync-cpt-bench-planted")"
+check "nor is nothing at all" no "$(s33_pair /r/vda.qcow2 "")"
+check "a file set aside under another stamp than its disk's is not" no \
+	"$(s33_pair /r/vda.qcow2 "$s33_a"$'\n'"/r/vda.qcow2.vmsync-replaced-1766900124_vmsync-cpt-bench-planted")"
+check "a file that kept another name is not" no \
+	"$(s33_pair /r/vda.qcow2 "$s33_a"$'\n'"${s33_a}_vmsync-cpt-other")"
+check "a third file set aside is not: an older set, or a second file" no \
+	"$(s33_pair /r/vda.qcow2 "/r/vda.qcow2.vmsync-replaced-1766900000"$'\n'"$s33_a"$'\n'"${s33_a}_vmsync-cpt-bench-planted")"
+check "nor is one after the pair" no \
+	"$(s33_pair /r/vda.qcow2 "$s33_a"$'\n'"${s33_a}_vmsync-cpt-bench-planted"$'\n'"${s33_a}_vmsync-cpt-z")"
+check "nor is one between the two: a second delta file that was set aside with the disk" no \
+	"$(s33_pair /r/vda.qcow2 "$s33_a"$'\n'"${s33_a}_vmsync-cpt-a"$'\n'"${s33_a}_vmsync-cpt-bench-planted")"
+check "a stamp that is not a number is not one a rebuild wrote" no \
+	"$(s33_pair /r/vda.qcow2 "/r/vda.qcow2.vmsync-replaced-keep"$'\n'"/r/vda.qcow2.vmsync-replaced-keep_vmsync-cpt-bench-planted")"
+check "nor is no stamp at all" no \
+	"$(s33_pair /r/vda.qcow2 "/r/vda.qcow2.vmsync-replaced-"$'\n'"/r/vda.qcow2.vmsync-replaced-_vmsync-cpt-bench-planted")"
+check "the pair of another disk is not this disk's" no \
+	"$(s33_pair /r/vda.qcow2 "/r/vdb.qcow2.vmsync-replaced-1766900123"$'\n'"/r/vdb.qcow2.vmsync-replaced-1766900123_vmsync-cpt-bench-planted")"
+check "a disk whose name holds a space or a pattern character is taken as it is written" "yes no" \
+	"$(s33_pair '/r/v d[a]*.qcow2' "/r/v d[a]*.qcow2.vmsync-replaced-7"$'\n'"/r/v d[a]*.qcow2.vmsync-replaced-7_vmsync-cpt-bench-planted") $(s33_pair '/r/v d[a]*.qcow2' "/r/v daX.qcow2.vmsync-replaced-7"$'\n'"/r/v daX.qcow2.vmsync-replaced-7_vmsync-cpt-bench-planted")"
+check "asked outside a condition under the bench's own shell options, a pair that is not one ends nothing it is not asked to" "1 went on" \
+	"$( (set -euo pipefail; stop_signal_aside_pair /r/vda.qcow2 "$s33_a" || echo "$? went on") 2>&1)"
+unset -f s33_pair
+unset s33_a
 unset s33_r s33_noise s33_three
 unset -f target_disk_paths
 
@@ -4921,6 +4995,17 @@ unset s33_log s33_three s33_starts s33_told s33_exports s33_relays
 #   S33_GONE_VERIFY  incr | full | fail the sync that compares every block
 #                  after that rebuild
 #   S33_AFTER_GONE incr | fail          the sync made when 33h was not staged
+#   S33_DISKS      two | none           can the disks of the replica be read
+#   S33_ACTION     what the bench is set to do with a disk a rebuild replaces
+#   S33_ASIDE      ok | fail | silent | left | copied | removed | kept | stamps
+#                  | more  the rebuild of 33i: fail does all that ok does and
+#                  ends in failure, silent does not say that it set delta
+#                  files aside, left leaves the planted file beside the disk,
+#                  copied sets it aside and leaves it there as well, removed
+#                  removes it, kept sets it aside under the name it had with
+#                  the stamp after it, stamps sets it aside under another
+#                  stamp than its disk's, and more sets a second file aside
+#   S33_AFTER_ASIDE  incr | full | fail the sync after that rebuild
 #   S33_AFTER      incr | full | fail   the sync after 33a and 33b
 #   S33_KNOWN      yes | no             does this vmsync know the fault
 #   S33_STATE, S33_TARGET, S33_BUSY, S33_BASELINE  what the stage finds
@@ -4931,13 +5016,15 @@ s33_stage() {
 	mkdir -p "$RUN_DIR/logs"
 	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" guestf="$RUN_DIR/guest" lastf="$RUN_DIR/last" watchf="$RUN_DIR/watchers" n=1 five=0 copy=0 starts=0 started=0
 	local recf="$RUN_DIR/record" aheadf="$RUN_DIR/ahead" statef="$RUN_DIR/state" holdf="$RUN_DIR/hold" didf="$RUN_DIR/did" commits=0
-	local deltaf="$RUN_DIR/deltas" gones=0
+	local deltaf="$RUN_DIR/deltas" gones=0 asidef="$RUN_DIR/aside"
 	: >"$jobf"
 	: >"$watchf"
 	: >"$recf"
 	: >"$aheadf"
 	: >"$didf"
 	: >"$deltaf"
+	: >"$asidef"
+	REPLACED_DISK_ACTION="${S33_ACTION:-configured}"
 	echo "vdb|vda=1,vdb=2|/r/vdb.qcow2 9 9;" >"$statef"
 	echo "vmsync-cpt-1" >"$cpsf"
 	echo thawed >"$guestf"
@@ -5001,6 +5088,14 @@ s33_stage() {
 	stop_signal_plant_delta_file() {
 		echo "plant $1" >>"$didf"
 		printf '%s_vmsync-cpt-bench-planted' "$1" >"$deltaf"
+	}
+	# The disks of the replica, in the order of its definition, and what is
+	# set aside for them on the target, as $asidef has it.
+	target_disk_paths() { [ "${S33_DISKS:-two}" = none ] || printf '/r/vda.qcow2\n/r/vdb.qcow2\n'; }
+	stop_signal_aside_files() { cat "$asidef"; }
+	sweep_replaced_disks() {
+		echo swept >>"$didf"
+		: >"$asidef"
 	}
 	bench_sync_ok() { [ "$RUN_RC" = 0 ]; }
 	bench_sync_hint() { :; }
@@ -5309,31 +5404,29 @@ s33_stage() {
 			RUN_RC="$rc"
 			;;
 		rebuilt-delta-gone)
-			echo "sync $phase" >>"$didf"
+			echo "sync $phase $REPLACED_DISK_ACTION" >>"$didf"
+			# What a rebuild says before it copies: of the delta files beside
+			# a disk, then of the disk. It says the second of every disk it
+			# replaces, whatever it did and said of the files beside it, so
+			# that line is in the log of the rebuild that is silent too.
+			[ "${S33_REBUILD:-ok}" = silent ] || said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
+			said "INFO reinit: removing target disk path=/r/vdb.qcow2"
+			# And what it leaves on the target.
 			case "${S33_REBUILD:-ok}" in
 			fail)
-				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
 				: >"$recf"
 				: >"$deltaf"
 				RUN_RC=1
 				;;
-			silent)
-				next full
-				: >"$recf"
-				: >"$deltaf"
-				;;
 			kept)
-				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
 				next full
 				: >"$deltaf"
 				;;
 			left)
-				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
 				next full
 				: >"$recf"
 				;;
 			*)
-				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
 				next full
 				: >"$recf"
 				: >"$deltaf"
@@ -5346,6 +5439,64 @@ s33_stage() {
 			: >"$recf"
 			: >"$deltaf"
 			;;
+		rebuilt-aside)
+			# The disk of the replica that comes first is set aside under one
+			# stamp, and the file planted beside it under that name.
+			echo "sync $phase $REPLACED_DISK_ACTION" >>"$didf"
+			local a="/r/vda.qcow2.vmsync-replaced-1766900123"
+			# What a rebuild says before it copies: of the delta files beside
+			# a disk, then of the disk. It says the second of every disk it
+			# sets aside, whatever it did and said of the files beside it, so
+			# that line is in the log of the rebuild that is silent too.
+			case "${S33_ASIDE:-ok}" in
+			silent) ;;
+			removed) said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vda.qcow2" ;;
+			*) said "WARNING reinit: set aside the delta files an earlier run left beside this target disk, under the name that disk is set aside with path=/r/vda.qcow2" ;;
+			esac
+			said "WARNING reinit: renaming target disk aside instead of deleting it path=/r/vda.qcow2 renamed_to=$a"
+			# And what it leaves on the target.
+			case "${S33_ASIDE:-ok}" in
+			fail)
+				: >"$deltaf"
+				printf '%s\n%s_vmsync-cpt-bench-planted\n' "$a" "$a" >"$asidef"
+				RUN_RC=1
+				;;
+			left)
+				next full
+				printf '%s\n' "$a" >"$asidef"
+				;;
+			copied)
+				next full
+				printf '%s\n%s_vmsync-cpt-bench-planted\n' "$a" "$a" >"$asidef"
+				;;
+			removed)
+				next full
+				: >"$deltaf"
+				printf '%s\n' "$a" >"$asidef"
+				;;
+			kept)
+				next full
+				printf '/r/vda.qcow2_vmsync-cpt-bench-planted.vmsync-replaced-1766900123' >"$deltaf"
+				printf '%s\n' "$a" >"$asidef"
+				;;
+			stamps)
+				next full
+				: >"$deltaf"
+				printf '%s\n/r/vda.qcow2.vmsync-replaced-1766900124_vmsync-cpt-bench-planted\n' "$a" >"$asidef"
+				;;
+			more)
+				next full
+				: >"$deltaf"
+				printf '%s\n%s_vmsync-cpt-bench-planted\n%s_vmsync-cpt-other\n' "$a" "$a" "$a" >"$asidef"
+				;;
+			*)
+				next full
+				: >"$deltaf"
+				printf '%s\n%s_vmsync-cpt-bench-planted\n' "$a" "$a" >"$asidef"
+				;;
+			esac
+			;;
+		after-aside) next "${S33_AFTER_ASIDE:-incr}" ;;
 		rebuilt-after-commit-killed) next full ;;
 		after-*)
 			: >"$jobf"
@@ -5355,6 +5506,8 @@ s33_stage() {
 		esac
 	}
 	stage_stop_signal
+	# What the bench is set to do with a replaced disk, once the stage is over.
+	printf '%s' "$REPLACED_DISK_ACTION" >"$RUN_DIR/knob"
 	awk -F, 'NR>1 && ($2 == "precondition" || $2 == "dryrun") { print $2 "=" $9 }' "$CSV"
 	sed 's/^/started /' "$watchf"
 	sed 's/^/did /' "$didf"
@@ -5379,9 +5532,9 @@ CONF=/etc/bench.conf
 # before any of them runs.
 check "each try at a run killed in its commit is counted, and there are three at the most" "1 1" \
 	"$(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^		try=\$((try + 1))$') $(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^	while \[ "\$try" -lt 3 \]; do$')"
-check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
+check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
 check "with one run under each hold and three that are not held, each followed by an ordinary sync, and the last by one that compares every block" \
-	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast|ran start: |ran after-start: -verify=fast|ran commit-killed: |ran commit-running: |ran after-commit-killed: |ran verified-commit-killed: -verify=full|ran delta-gone-killed: |ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full" \
+	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast|ran start: |ran after-start: -verify=fast|ran commit-killed: |ran commit-running: |ran after-commit-killed: |ran verified-commit-killed: -verify=full|ran delta-gone-killed: |ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full|ran rebuilt-aside: -reinit|ran after-aside: -verify=fast" \
 	"$(s33_runs)"
 check "each watcher reads the log and names the metrics file of the run it is for" \
 	"started watch two-signals: logs/stop-signal.two-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.two-signals.prom | 2 | stop-signal.sent|started watch frozen: logs/stop-signal.frozen.log | TEST FAULT slow-backup-start | prom/stop-signal.frozen.prom | 2 | stop-signal.sent|started watch five-signals: logs/stop-signal.five-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.five-signals.prom | 5 | stop-signal.sent|started watch after-copy: logs/stop-signal.after-copy.log | prom/stop-signal.after-copy.prom | stop-signal.sent|started watch start: logs/stop-signal.start.log | starting [a-z]* pull backup | prom/stop-signal.start.prom | 2 | stop-signal.sent|started watch commit-killed: logs/stop-signal.commit-killed.log | prom/stop-signal.commit-killed.prom|started watch delta-gone-killed: logs/stop-signal.delta-gone-killed.log | prom/stop-signal.delta-gone-killed.prom" \
@@ -5389,7 +5542,7 @@ check "each watcher reads the log and names the metrics file of the run it is fo
 check "those are the names a run of the bench gives its log and its metrics file" 2 \
 	"$(extract "$BENCH" run_vmsync | grep -c -e '^        local prom_file="\$RUN_DIR/prom/\${scenario}.\${phase}.prom"$' -e '^        local log_file="\$RUN_DIR/logs/\${scenario}.\${phase}.log"$')"
 check "a guest with no agent: the frozen run is not graded and nothing is synced after it, the rest passes" \
-	"0 0 0 0 N/A 0 0 0 0 0 0 0 0 0 0 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
+	"0 0 0 0 N/A 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
 	"$(S33_AGENT=no s33_rows)|$(S33_AGENT=no s33_stage | grep '^ran ' | sed -n '/^ran frozen/,/^ran five-signals/p' | tr '\n' '|' | sed 's/|$//')"
 
 s33_ends="two-signals: a run told twice to stop ends through its cleanup"
@@ -5485,8 +5638,8 @@ s33_stopped="start: a run told to stop while its backup job is being started end
 s33_starting() {
 	printf '%s|%s' "$(s33_said "$s33_stopped")" "$([ -e "$WORK/s33/given-back" ] && echo thawed-by-the-stage)"
 }
-# s33_last3 -- the three checks of 33e, which the seven of 33f, 33g and 33h follow
-s33_last3() { s33_rows | awk '{ print $(NF-9), $(NF-8), $(NF-7) }'; }
+# s33_last3 -- the three checks of 33e, which the nine of 33f to 33i follow
+s33_last3() { s33_rows | awk '{ print $(NF-11), $(NF-10), $(NF-9) }'; }
 check "33e: the line the watcher signals on is what a run says when it starts its backup, incremental or full, and nothing else it says" "1 1 0 0" \
 	"$(for line in 'INFO starting incremental pull backup parent_checkpoint=a' 'INFO starting full pull backup (no incremental bitmap)' 'ERROR sync failed error=start pull backup (tcp 127.0.0.1:10809): refused' 'INFO creating incremental checkpoint=a parent=b'; do echo "$line" | grep -c 'starting [a-z]* pull backup' || true; done | tr '\n' ' ' | sed 's/ $//')"
 check "33e: a run that leaves nothing passes, and the stage does not thaw its guest" "0|" "$(s33_starting)"
@@ -5526,29 +5679,35 @@ s33_equal="commit-killed: the replica compares equal to its source after it"
 s33_refused="delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it"
 s33_rebuilt="delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks"
 s33_synced="delta-gone: the rebuilt replica syncs incrementally and compares equal to its source"
-# s33_last4 -- the four checks of 33f and 33g, which the three of 33h follow
-s33_last4() { s33_rows | awk '{ print $(NF-6), $(NF-5), $(NF-4), $(NF-3) }'; }
-# s33_gone3 -- the three checks of 33h, which are the stage's last
-s33_gone3() { s33_rows | awk '{ print $(NF-2), $(NF-1), $NF }'; }
+# s33_last4 -- the four checks of 33f and 33g, which the three of 33h and the
+# two of 33i follow
+s33_last4() { s33_rows | awk '{ print $(NF-8), $(NF-7), $(NF-6), $(NF-5) }'; }
+# s33_gone3 -- the three checks of 33h, which the two of 33i follow
+s33_gone3() { s33_rows | awk '{ print $(NF-4), $(NF-3), $(NF-2) }'; }
+# s33_aside2 -- the two checks of 33i, which are the stage's last
+s33_aside2() { s33_rows | awk '{ print $(NF-1), $NF }'; }
 # s33_did -- what the stage asked of the guest and of the target around the
-# runs it kills, and the two syncs of 33h among them, in order
+# runs it kills and the rebuilds it makes, and the syncs of 33h and 33i that
+# act on it among them, in order
 s33_did() { s33_stage | sed -n 's/^did //p' | tr '\n' ' ' | sed 's/ $//'; }
 # s33_why LABEL -- why that check was not graded, in the stage's last run
 s33_why() { awk -F'\t' -v label="$1" '$1 == label { print $2 }' "$WORK/s33/reasons" | cut -d' ' -f1-6; }
-# What 33f and 33g ask, and what 33h asks after them, when each is staged at
-# its first try.
+# What 33f and 33g ask, what 33h asks after them, when each is staged at its
+# first try, and what 33i asks at the end. Each rebuild is noted with what it
+# is made to do with the disks it replaces.
 s33_fg="dirty ran over ahead begin /r/vdb.qcow2 end"
-s33_h="dirty ran over ahead removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone"
+s33_h="dirty ran over ahead removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone delete"
+s33_i="removed swept plant /r/vda.qcow2 sync rebuilt-aside rename swept"
 check "33f: a run killed in its commit that left its record, and a next sync that finishes that commit: all four checks pass" "0 0 0 0" "$(s33_last4)"
 check "33f: the guest is asked to write, the run is made, its commit is waited for, and only then is the replica looked at; 33g holds the disk that is ahead, and lets go of it" \
-	"$s33_fg $s33_h" "$(s33_did)"
-check "33f: a guest that is not to be written to is not asked" "${s33_fg#dirty } ${s33_h#dirty }" "$(S33_DIRTY=no s33_did)"
-check "33f: nor is one whose agent runs no command" "${s33_fg#dirty } ${s33_h#dirty }" "$(S33_EXEC=no s33_did)"
+	"$s33_fg $s33_h $s33_i" "$(s33_did)"
+check "33f: a guest that is not to be written to is not asked" "${s33_fg#dirty } ${s33_h#dirty } $s33_i" "$(S33_DIRTY=no s33_did)"
+check "33f: nor is one whose agent runs no command" "${s33_fg#dirty } ${s33_h#dirty } $s33_i" "$(S33_EXEC=no s33_did)"
 check "33f: a guest that could not write does not end the stage" 1 \
 	"$(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^		if \[ "\$GUEST_DIRTY" = yes \] && guest_exec_available; then guest_dirty || true; fi$')"
 check "33f: a record that names another disk than the one that is ahead fails that check, and there is nothing for a sync to stand down for" \
 	"1 N/A 0 0" "$(S33_KILLED=other s33_last4)"
-check "33f: a vmsync that leaves no record fails it too, and the stage holds no disk" "1 N/A 0 0|dirty ran over ahead $s33_h" \
+check "33f: a vmsync that leaves no record fails it too, and the stage holds no disk" "1 N/A 0 0|dirty ran over ahead $s33_h $s33_i" \
 	"$(S33_KILLED=norecord s33_last4)|$(S33_KILLED=norecord s33_did)"
 check "33f: and why 33g is not graded then is said" "the replica has no record of" \
 	"$(S33_KILLED=norecord s33_stage >/dev/null; s33_why "$s33_down")"
@@ -5558,10 +5717,10 @@ check "33f: only in the second try: two, and it is graded" "2|0 0 0 0" \
 check "33f: in the third: three, and it is graded" "3|0 0 0 0" \
 	"$(S33_KILLED_AT=3 s33_tries commit-killed)|$(S33_KILLED_AT=3 s33_last4)"
 check "33f: each try asks the guest to write anew, and looks at the replica once that run's commit is over" \
-	"dirty ran over ahead dirty ran over ahead $s33_fg $s33_h" "$(S33_KILLED_AT=3 s33_did)"
-check "33f: never: three tries, none of the seven checks that follow is graded, nothing is held, removed or planted, and nothing is synced after" \
-	"3|N/A N/A N/A N/A|N/A N/A N/A|dirty ran over ahead dirty ran over ahead dirty ran over ahead|ran commit-killed: " \
-	"$(S33_KILLED_AT=never s33_tries commit-killed)|$(S33_KILLED_AT=never s33_last4)|$(S33_KILLED_AT=never s33_gone3)|$(S33_KILLED_AT=never s33_did)|$(S33_KILLED_AT=never s33_stage | grep '^ran ' | tail -1)"
+	"dirty ran over ahead dirty ran over ahead $s33_fg $s33_h $s33_i" "$(S33_KILLED_AT=3 s33_did)"
+check "33f: never: three tries, none of the seven checks that follow is graded, nothing is held, and the stage goes straight on to 33i" \
+	"3|N/A N/A N/A N/A|N/A N/A N/A|dirty ran over ahead dirty ran over ahead dirty ran over ahead $s33_i|ran commit-killed: |ran rebuilt-aside: -reinit|ran after-aside: -verify=fast" \
+	"$(S33_KILLED_AT=never s33_tries commit-killed)|$(S33_KILLED_AT=never s33_last4)|$(S33_KILLED_AT=never s33_gone3)|$(S33_KILLED_AT=never s33_did)|$(S33_KILLED_AT=never s33_stage | grep '^ran ' | tail -3 | tr '\n' '|' | sed 's/|$//')"
 check "33f: and why is said for each of them" "in three tries no run was|it is staged on what a|no run was killed in its|no run was killed in its|it is staged on a run|no run was killed in its|no run was killed in its" \
 	"$(S33_KILLED_AT=never s33_stage >/dev/null; printf '%s|%s|%s|%s|%s|%s|%s' "$(s33_why "$s33_rec")" "$(s33_why "$s33_down")" "$(s33_why "$s33_again")" "$(s33_why "$s33_equal")" "$(s33_why "$s33_refused")" "$(s33_why "$s33_rebuilt")" "$(s33_why "$s33_synced")")"
 check "33f: no try finds the log the try before it left" "" \
@@ -5580,36 +5739,39 @@ check "33g: one that does not say it stands down fails" 1 "$(S33_DURING="75 quie
 check "33g: one after which the replica's records or its files are not what they were fails" 1 \
 	"$(S33_DURING="75 down changed" s33_said "$s33_down")"
 check "33g: a writer that is gone when the sync has ended proves nothing, and fails" 1 "$(S33_HOLD=gone s33_said "$s33_down")"
-check "33g: the writer is ended whatever the sync did" "$s33_fg $s33_h" \
+check "33g: the writer is ended whatever the sync did" "$s33_fg $s33_h $s33_i" \
 	"$(S33_DURING="1 quiet changed" s33_did)"
 check "33g: a target on which no writer could be started: not graded, no sync is made beside nothing, what was left is still removed, and the rest is graded" \
-	"0 SKIP 0 0|$s33_fg $s33_h|0" \
+	"0 SKIP 0 0|$s33_fg $s33_h $s33_i|0" \
 	"$(S33_HOLD=no s33_last4)|$(S33_HOLD=no s33_did)|$(S33_HOLD=no s33_tries commit-running)"
 check "33g: and why is said" "no qemu-nbd could be started on" "$(S33_HOLD=no s33_stage >/dev/null; s33_why "$s33_down")"
 
 check "33h: a second run killed in its commit, its delta files removed, a sync that refuses and a rebuild that repairs: all three checks pass" "0 0 0" "$(s33_gone3)"
-check "33h: the delta files are removed before the sync that has to refuse, and the file is planted after it, beside the disk that kill left ahead, before the rebuild" \
-	"removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone" "$(s33_did | sed 's/^.* ahead //')"
+check "33h: the delta files are removed before the sync that has to refuse, and the file is planted after it, beside the disk that kill left ahead, before a rebuild that is made to delete" \
+	"removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone delete" "$(s33_did | sed -e 's/^.* ahead //' -e "s| $s33_i\$||")"
+check "33h: that rebuild deletes whatever the bench is set to, and the bench's setting is given back after it" \
+	"sync rebuilt-delta-gone delete|sync rebuilt-delta-gone delete|rename" \
+	"$(S33_ACTION=rename s33_did | grep -o 'sync rebuilt-delta-gone [a-z]*')|$(S33_ACTION=delete s33_did | grep -o 'sync rebuilt-delta-gone [a-z]*')|$(S33_ACTION=rename S33_ASIDE=fail s33_stage >/dev/null; cat "$WORK/s33/knob")"
 check "33h: a kill that leaves a disk ahead at once: one try" 1 "$(s33_tries delta-gone-killed)"
 check "33h: only in the second try: two, and it is graded" "2|0 0 0" \
 	"$(S33_GONE_AT=2 s33_tries delta-gone-killed)|$(S33_GONE_AT=2 s33_gone3)"
 check "33h: in the third: three, and it is graded" "3|0 0 0" \
 	"$(S33_GONE_AT=3 s33_tries delta-gone-killed)|$(S33_GONE_AT=3 s33_gone3)"
-check "33h: never: three tries, none of its three checks is graded, nothing is removed or planted, and one ordinary sync says whether the pair still syncs" \
-	"3|N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead|ran after-delta-gone-killed: " \
-	"$(S33_GONE_AT=never s33_tries delta-gone-killed)|$(S33_GONE_AT=never s33_gone3)|$(S33_GONE_AT=never s33_did)|$(S33_GONE_AT=never s33_stage | grep '^ran ' | tail -1)"
+check "33h: never: three tries, none of its three checks is graded, nothing is removed or planted for it, and one ordinary sync puts right what the tries left before 33i" \
+	"3|N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead $s33_i|ran after-delta-gone-killed: |ran rebuilt-aside: -reinit|ran after-aside: -verify=fast" \
+	"$(S33_GONE_AT=never s33_tries delta-gone-killed)|$(S33_GONE_AT=never s33_gone3)|$(S33_GONE_AT=never s33_did)|$(S33_GONE_AT=never s33_stage | grep '^ran ' | tail -3 | tr '\n' '|' | sed 's/|$//')"
 check "33h: and why is said for each of them" "in three tries no second run|no second run was killed in|no second run was killed in" \
 	"$(S33_GONE_AT=never s33_stage >/dev/null; printf '%s|%s|%s' "$(s33_why "$s33_refused")" "$(s33_why "$s33_rebuilt")" "$(s33_why "$s33_synced")")"
 check "33h: no try finds the log the try before it left" "" \
 	"$(S33_GONE_AT=never s33_stage | grep '^stale ' | tr '\n' '|')"
 check "33h: the four checks before it are graded all the same" "0 0 0 0" "$(S33_GONE_AT=never s33_last4)"
-check "33h: a kill that left a disk ahead and no record of its commit: not graded, and nothing is removed or planted" \
-	"N/A N/A N/A|$s33_fg dirty ran over ahead|ran after-delta-gone-killed: " \
-	"$(S33_GONE_KILLED=norecord s33_gone3)|$(S33_GONE_KILLED=norecord s33_did)|$(S33_GONE_KILLED=norecord s33_stage | grep '^ran ' | tail -1)"
+check "33h: a kill that left a disk ahead and no record of its commit: not graded, and nothing is removed or planted for it" \
+	"N/A N/A N/A|$s33_fg dirty ran over ahead $s33_i|ran after-delta-gone-killed: " \
+	"$(S33_GONE_KILLED=norecord s33_gone3)|$(S33_GONE_KILLED=norecord s33_did)|$(S33_GONE_KILLED=norecord s33_stage | grep '^ran ' | tail -3 | head -1)"
 check "33h: a record that an earlier sync left on the replica does not stand for a kill that left no disk ahead" \
-	"N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead" \
+	"N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead $s33_i" \
 	"$(S33_REPAIR=kept S33_GONE_AT=never s33_gone3)|$(S33_REPAIR=kept S33_GONE_AT=never s33_did)"
-check "33h: nor is one whose record names another disk than the one that is ahead" "N/A N/A N/A|$s33_fg dirty ran over ahead" \
+check "33h: nor is one whose record names another disk than the one that is ahead" "N/A N/A N/A|$s33_fg dirty ran over ahead $s33_i" \
 	"$(S33_GONE_KILLED=other s33_gone3)|$(S33_GONE_KILLED=other s33_did)"
 check "33h: a sync that ends well fails: it copied into a replica whose commit nothing can finish" "1 0 0" "$(S33_GONE="0 refused same" s33_gone3)"
 check "33h: one that stands down fails: no commit is at work for it to wait for" "1 0 0" "$(S33_GONE="75 refused same" s33_gone3)"
@@ -5619,24 +5781,49 @@ check "33h: one that says nothing of either fails" 1 "$(S33_GONE="1 quiet same" 
 check "33h: one after which the replica's records or its files are not what they were fails" 1 \
 	"$(S33_GONE="1 refused changed" s33_said "$s33_refused")"
 check "33h: the rebuild is made, and the comparison after it, whatever that sync did" \
-	"$s33_fg $s33_h|ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full" \
-	"$(S33_GONE="0 quiet changed" s33_did)|$(S33_GONE="0 quiet changed" s33_stage | grep '^ran ' | tail -3 | tr '\n' '|' | sed 's/|$//')"
+	"$s33_fg $s33_h $s33_i|ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full" \
+	"$(S33_GONE="0 quiet changed" s33_did)|$(S33_GONE="0 quiet changed" s33_stage | grep '^ran ' | tail -5 | head -3 | tr '\n' '|' | sed 's/|$//')"
 check "33h: a rebuild that fails fails that check, and the comparison after it is still made" "0 1 0" "$(S33_REBUILD=fail s33_gone3)"
 check "33h: one that does not say it removed delta files fails" "0 1 0" "$(S33_REBUILD=silent s33_gone3)"
 check "33h: one after which the record is still on the replica fails" "0 1 0" "$(S33_REBUILD=kept s33_gone3)"
 check "33h: one that leaves the planted file beside the disk fails" "0 1 0" "$(S33_REBUILD=left s33_gone3)"
 check "33h: a comparison of every block that fails fails" "0 0 1" "$(S33_GONE_VERIFY=fail s33_gone3)"
 check "33h: one made by a full copy proves nothing about the pair, and fails" "0 0 1" "$(S33_GONE_VERIFY=full s33_gone3)"
-check "a pair that syncs at the end of the stage is not rebuilt once more" "0 0 0" \
-	"$(s33_tries rebuilt-after-commit-killed) $(S33_GONE_VERIFY=full s33_tries rebuilt-after-commit-killed) $(S33_GONE_AT=never s33_tries rebuilt-after-commit-killed)"
+
+s33_aside="aside: a rebuild that sets a disk aside sets the delta files beside it aside under its name"
+s33_after_aside="aside: the sync after that rebuild is incremental and verifies"
+check "33i: a rebuild that sets the disk aside and, under its name, the file left beside it, and an incremental sync after it: both checks pass" "0 0" "$(s33_aside2)"
+check "33i: what the kills left beside the disks is removed and what an earlier rebuild set aside is swept, the file is planted beside the first disk of the replica, the rebuild is made to set aside, and what it set aside is swept before the sync after it" \
+	"$s33_i" "$(s33_did | sed 's/^.* delete //')"
+check "33i: that rebuild sets aside whatever the bench is set to, and the bench's setting is given back after it" \
+	"sync rebuilt-aside rename|sync rebuilt-aside rename|delete|configured" \
+	"$(S33_ACTION=delete s33_did | grep -o 'sync rebuilt-aside [a-z]*')|$(S33_ACTION=rename s33_did | grep -o 'sync rebuilt-aside [a-z]*')|$(S33_ACTION=delete S33_ASIDE=fail s33_stage >/dev/null; cat "$WORK/s33/knob")|$(S33_KILLED_AT=never s33_stage >/dev/null; cat "$WORK/s33/knob")"
+check "33i: it is made, and graded, when no run was killed in its commit" "0 0" "$(S33_KILLED_AT=never s33_aside2)"
+check "33i: and when the second kill staged nothing" "0 0" "$(S33_GONE_AT=never s33_aside2)"
+check "33i: a rebuild that fails fails that check, and the sync after it is still made" "1 0|ran after-aside: -verify=fast" \
+	"$(S33_ASIDE=fail s33_aside2)|$(S33_ASIDE=fail s33_stage | grep '^ran ' | sed -n '/^ran rebuilt-aside/{n;p;}')"
+check "33i: one that does not say it set delta files aside fails" "1 0" "$(S33_ASIDE=silent s33_aside2)"
+check "33i: one that leaves the file beside the new disk fails" "1 0" "$(S33_ASIDE=left s33_aside2)"
+check "33i: one that sets it aside and leaves it beside the new disk as well fails: a promotion refuses over it" "1 0" "$(S33_ASIDE=copied s33_aside2)"
+check "33i: one that removes it fails: it is what would complete a disk whose commit did not end" "1 0" "$(S33_ASIDE=removed s33_aside2)"
+check "33i: one that sets it aside under the name it had fails: a promotion finds it beside the new disk" "1 0" "$(S33_ASIDE=kept s33_aside2)"
+check "33i: one that sets it aside under another stamp than its disk's fails" "1 0" "$(S33_ASIDE=stamps s33_aside2)"
+check "33i: one that sets aside more than the disk and that file fails" "1 0" "$(S33_ASIDE=more s33_aside2)"
+check "33i: a sync after it that copies in full fails" "0 1" "$(S33_AFTER_ASIDE=full s33_aside2)"
+check "33i: a sync after it that fails fails" "0 1" "$(S33_AFTER_ASIDE=fail s33_aside2)"
+check "33i: a replica whose disks cannot be read: neither check is graded, and nothing is removed, swept, planted or rebuilt" \
+	"N/A N/A|$s33_fg $s33_h|ran verified-delta-gone: -verify=full" \
+	"$(S33_DISKS=none s33_aside2)|$(S33_DISKS=none s33_did)|$(S33_DISKS=none s33_stage | grep '^ran ' | tail -1)"
+check "33i: and why is said for both" "the disks of s33-tgt could not|no rebuild was made" \
+	"$(S33_DISKS=none s33_stage >/dev/null; printf '%s|%s' "$(s33_why "$s33_aside")" "$(s33_why "$s33_after_aside")")"
+check "33i: the checks before it are graded all the same" "0 0 0" "$(S33_ASIDE=removed s33_gone3)"
+check "a pair that syncs at the end of the stage is not rebuilt once more" "0 0 0 0" \
+	"$(s33_tries rebuilt-after-commit-killed) $(S33_GONE_VERIFY=fail s33_tries rebuilt-after-commit-killed) $(S33_GONE_AT=never S33_AFTER_GONE=fail s33_tries rebuilt-after-commit-killed) $(S33_ASIDE=fail s33_tries rebuilt-after-commit-killed)"
 check "one that does not is, so that what runs after this stage has a pair that syncs" \
-	"ran verified-delta-gone: -verify=full|ran rebuilt-after-commit-killed: -reinit" \
-	"$(S33_GONE_VERIFY=fail s33_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
-check "and so is one that does not sync after tries of 33h that staged nothing" \
-	"ran after-delta-gone-killed: |ran rebuilt-after-commit-killed: -reinit" \
-	"$(S33_GONE_AT=never S33_AFTER_GONE=fail s33_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
-unset -f s33_tries s33_last4 s33_gone3 s33_did s33_why
-unset s33_rec s33_down s33_again s33_equal s33_refused s33_rebuilt s33_synced s33_fg s33_h
+	"ran after-aside: -verify=fast|ran rebuilt-after-commit-killed: -reinit" \
+	"$(S33_AFTER_ASIDE=fail s33_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
+unset -f s33_tries s33_last4 s33_gone3 s33_aside2 s33_did s33_why
+unset s33_rec s33_down s33_again s33_equal s33_refused s33_rebuilt s33_synced s33_fg s33_h s33_i s33_aside s33_after_aside
 
 # WHAT THE STAGE STANDS DOWN FOR, before it runs anything.
 check "no TAMPER_DISK_DEV: stood down, nothing synced" \
@@ -5675,7 +5862,26 @@ check "it tries three times at the most, and stops at the first try that left a 
 check "the stage makes that run once for 33f and once for 33h, and reads what it left right after each" \
 	'killed commit-killed|ahead|killed delta-gone-killed|ahead' \
 	"$(s33_code | sed -n -e 's/^	stop_signal_killed_in_commit "\$sc" \([a-z-]*\)$/killed \1/p' -e 's/^	ahead="\$STOP_SIGNAL_AHEAD"$/ahead/p' | tr '\n' '|' | sed 's/|$//')"
-unset -f s33_killed_code
+# 33h's rebuild and 33i's each run under an action of their own, and the bench's
+# setting is put back on the line after the rebuild.
+check "33h: the bench's setting is kept, the rebuild is made to delete, and the setting is put back right after it" \
+	'save|delete|rebuild|restore' \
+	"$(s33_code | sed -n -e 's/^		saved_action="\$REPLACED_DISK_ACTION"$/save/p' -e 's/^		REPLACED_DISK_ACTION=delete$/delete/p' \
+		-e 's/^		bench_sync "\$sc" rebuilt-delta-gone -reinit$/rebuild/p' -e 's/^		REPLACED_DISK_ACTION="\$saved_action"$/restore/p' | tr '\n' '|' | sed 's/|$//')"
+s33_aside_code() { extract "$BENCH" stop_signal_sets_aside | grep -v '^[[:space:]]*#'; }
+check "33i: the ground is cleared, the file planted, the bench's setting kept, the rebuild made to set aside, the setting put back right after it, and only then is the target looked at" \
+	'clear|sweep|plant|save|rename|rebuild|restore|left|aside|sweep|sync' \
+	"$(s33_aside_code | sed -n -e 's/^	stop_signal_remove_delta_files$/clear/p' -e 's/^	sweep_replaced_disks$/sweep/p' -e 's/^	stop_signal_plant_delta_file "\$disk"$/plant/p' \
+		-e 's/^	saved_action="\$REPLACED_DISK_ACTION"$/save/p' -e 's/^	REPLACED_DISK_ACTION=rename$/rename/p' \
+		-e 's/^	bench_sync "\$sc" rebuilt-aside -reinit$/rebuild/p' -e 's/^	REPLACED_DISK_ACTION="\$saved_action"$/restore/p' \
+		-e 's/^	left="\$(stop_signal_delta_files)"$/left/p' -e 's/^	aside="\$(stop_signal_aside_files "\$disk")"$/aside/p' \
+		-e 's/^	bench_sync "\$sc" after-aside -verify=fast$/sync/p' | tr '\n' '|' | sed 's/|$//')"
+check "33i: the disk it leaves the file beside is the first of the replica's, read the way the bench's shell options allow" "1 1" \
+	"$(s33_aside_code | grep -c '^	mapfile -t disks < <(target_disk_paths)$') $(s33_aside_code | grep -c '^	disk="\${disks\[0\]:-}"$')"
+check "the stage makes 33i at both of its ends: where no run was killed in its commit, right before it returns, and after 33h" \
+	'aside|return|aside' \
+	"$(s33_code | sed -n -e '/^		stop_signal_sets_aside "\$sc"$/{s//aside/p;n;s/^		return 0$/return/p;}' -e 's/^	stop_signal_sets_aside "\$sc"$/aside/p' | tr '\n' '|' | sed 's/|$//')"
+unset -f s33_killed_code s33_aside_code
 # WHERE A STAGE HAS TO BE LISTED to be run at all: the list behind `--stages
 # all`, the dispatcher, and --help.
 check "the stage is in the list of all stages, after stage 32" 1 \
@@ -5691,7 +5897,8 @@ check "the report has its section, with its own rows and its own note when it ha
 unset -f s33_stage s33_said s33_rows s33_runs s33_code s33_process s33_end stage_stop_signal stop_signal_run_pid stop_signal_send stop_signal_after_copy stop_signal_ended_clean stop_signal_before_start
 unset -f stop_signal_kill_at_commit stop_signal_commit_over stop_signal_disk_ahead stop_signal_record_names stop_signal_replica_state stop_signal_hold_begin stop_signal_hold_alive stop_signal_hold_end
 unset -f stop_signal_killed_in_commit stop_signal_delta_patterns stop_signal_delta_files stop_signal_remove_delta_files stop_signal_plant_delta_file
-unset STOP_SIGNAL_AHEAD
+unset -f stop_signal_aside_files stop_signal_aside_pair stop_signal_sets_aside target_disk_paths sweep_replaced_disks
+unset STOP_SIGNAL_AHEAD REPLACED_DISK_ACTION
 unset -f frozen_start_left_clean frozen_start_guest_state dom_state stage_needs_target_shutoff virsh_uri source_job_export source_own_checkpoints vmsync_meta_field
 unset -f bench_sync bench_sync_ok bench_sync_hint log_reason said fault again cleaned forced told leaves next watched
 unset -f guest_exec_available guest_dirty disk_source_path ssh_host_cmd

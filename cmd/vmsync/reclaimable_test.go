@@ -124,7 +124,7 @@ func has(ls []restorepoint.Leftover, substr string) bool {
 // removal has to be something the remover will actually remove.
 //
 // leftoversToReclaim decided on age alone, while LeftoverRemoveCommand refuses
-// any path not ending in its kind's suffix followed by a unix timestamp -- the
+// any path that carries no unix timestamp right after its kind's suffix -- the
 // only evidence vmsync made the thing. A set whose age came from an mtime
 // therefore satisfied the first and failed the second, on every run, for ever:
 // selected, refused, "leaving a displaced set in place" in the log, repeat.

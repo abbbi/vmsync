@@ -21,10 +21,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"vmsync/pkg/libvirtsync"
 	"vmsync/pkg/restorepoint"
 )
 
@@ -256,5 +259,53 @@ func TestOneFailedRemovalDoesNotStopTheRest(t *testing.T) {
 		if strings.Contains(l.Path, restorepoint.RestoreTempSuffix) {
 			t.Errorf("%s failed to be removed and was still recorded as removed", l.Path)
 		}
+	}
+}
+
+// A delta file that a rebuild set aside with its disk is part of that
+// displaced set, and goes when its disk goes. Its age is the stamp in its
+// name, which is the disk's, and not its own file time: the copy that wrote
+// it can be days older than the rebuild that set it aside.
+func TestTheSweepTakesADeltaFileSetAsideWhenItTakesItsDisk(t *testing.T) {
+	oldStamp := reclaimNow.Add(-40 * 24 * time.Hour).Unix()
+	freshStamp := reclaimNow.Add(-1 * time.Hour).Unix()
+	// When every one of these files was last written: long before either
+	// rebuild, so that only the names can tell the two sets apart.
+	written := reclaimNow.Add(-90 * 24 * time.Hour).Unix()
+
+	// The names a rebuild gives: the disk's, and for the delta file that lay
+	// beside it the name it has beside that disk now.
+	setAside := func(stamp int64) (disk, delta string) {
+		disk = fmt.Sprintf("/data/web01.qcow2%s%d", replacedDiskSuffix, stamp)
+		return disk, deltaFile(disk, libvirtsync.CheckpointPrefix+"-2612290917-d774-000001")
+	}
+	oldDisk, oldDelta := setAside(oldStamp)
+	freshDisk, freshDelta := setAside(freshStamp)
+
+	var scan, sizes []string
+	for _, p := range []string{oldDisk, oldDelta, freshDisk, freshDelta} {
+		scan = append(scan, fmt.Sprintf("f\t%d\t%s", written, p))
+		sizes = append(sizes, fmt.Sprintf("%d\t%s", int64(1)<<30, p))
+	}
+	r := &sweepRunner{
+		scan:  leftoverScanMarker + "\n" + strings.Join(scan, "\n") + "\n",
+		sizes: leftoverScanMarker + "\n" + strings.Join(sizes, "\n") + "\n",
+	}
+
+	sweep := sweepDisplacedSets(context.Background(), sweepCfg(), r, "", nil,
+		[]string{"/data/web01.qcow2"}, reclaimNow)
+
+	if len(sweep.Found) != 4 {
+		t.Errorf("found %d displaced files, want the two disks and the two delta files: %v", len(sweep.Found), pathsOf(sweep.Found))
+	}
+	removed := append([]string(nil), r.removed...)
+	sort.Strings(removed)
+	want := []string{oldDisk, oldDelta}
+	sort.Strings(want)
+	if !reflect.DeepEqual(removed, want) {
+		t.Errorf("rm -rf was pointed at %v, want %v: the set that is old enough, disk and delta file, and nothing of the one set aside an hour ago", removed, want)
+	}
+	if len(sweep.Unreclaimable) != 0 {
+		t.Errorf("Unreclaimable = %v: a delta file a rebuild set aside was reported as something vmsync did not make and will never remove", pathsOf(sweep.Unreclaimable))
 	}
 }

@@ -135,8 +135,8 @@ func leftoversToReclaim(found []restorepoint.Leftover, after time.Duration, now 
 			// rm -rf AT IT. Selecting these anyway is what made this an rm -rf
 			// that never ran.
 			//
-			// LeftoverRemoveCommand refuses any path not ending in its kind's
-			// suffix followed by a unix timestamp, because that stamp is the
+			// LeftoverRemoveCommand refuses any path that does not carry a unix
+			// timestamp right after its kind's suffix, because that stamp is the
 			// only evidence vmsync made the thing. So a set without one was
 			// chosen here on every run and refused there on every run, logging
 			// "leaving a displaced set in place" each time while the space was
@@ -145,9 +145,11 @@ func leftoversToReclaim(found []restorepoint.Leftover, after time.Duration, now 
 			//
 			// Aligned on the CONSERVATIVE side rather than by relaxing the
 			// remover, because of what an unstamped set actually IS. Every
-			// name vmsync writes ends in its suffix followed by the unix time
-			// it was displaced, and AttributeLeftovers only attributes a path
-			// carrying that suffix at all -- so a set reaching here has
+			// name vmsync writes carries the unix time it was displaced right
+			// after its suffix: at the end of the name, or ahead of the tail
+			// of a delta file that was set aside with its disk
+			// (restorepoint.ReplacedStamp). AttributeLeftovers only attributes
+			// a path carrying that suffix at all -- so a set reaching here has
 			// vmsync's suffix with something other than a timestamp after it.
 			// Nothing in this program produces that. A hand rename does, and
 			// an operator who renamed a disk aside to keep it has said the
@@ -316,7 +318,7 @@ func sweepDisplacedSets(ctx context.Context, cfg syncConfig, runner remoteRunner
 			"sets", len(unstamped), "bytes", sweep.UnreclaimableBytes,
 			"mtime_of_oldest", time.Unix(oldestUnstamped.AtUnix, 0).UTC().Format(time.RFC3339),
 			"oldest_path", oldestUnstamped.Path,
-			"note", "vmsync does not create these: every name it writes ends in the suffix followed by the time of the displacement, so the likeliest explanation is that somebody renamed a set aside deliberately -- in which case it is being kept on purpose and should not be deleted at all. vmsync will not rm -rf something it cannot prove it created, and an mtime is not that proof: it is whenever the file was last written, which for a disk aside is the moment the replica it replaced was last synced and not the moment it was set aside")
+			"note", "vmsync does not create these: every name it writes carries the time of the displacement right after the suffix, so the likeliest explanation is that somebody renamed a set aside deliberately -- in which case it is being kept on purpose and should not be deleted at all. vmsync will not rm -rf something it cannot prove it created, and an mtime is not that proof: it is whenever the file was last written, which for a disk aside is the moment the replica it replaced was last synced and not the moment it was set aside")
 	}
 
 	for _, l := range reclaim {
