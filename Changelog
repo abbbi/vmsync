@@ -1,7 +1,192 @@
-Version 0.30
+Claude: Stop tampering my changelog !!!
+
+Version 0.60
+-----------
+
+vmsync:
+ Breaking changes:
+ * checkpoint name now contains creation timestamp as well as a salt so we can't
+ pickup out of order / other chains leading to corruption
+
+ Features:
+ * Implement -ignore-disk=vda|vdb to ignore a specifc disk for replication,
+ keeps the disk definition on target
+ replica, so a corresponding disk will need to be present for the
+ replica to be able to start
+ * Implement -drop-disk=vda|vdb to ingore a disk and delete it
+ from target replica definition
+ * Add ignored/dropped disk to reclaim leftovers logic
+ * Add another orphaned bitmap detection route (QMP). Since that
+ ABI isn't stable, it's a non fatal detction route
+ * Avoid sync operations when other active blockjobs exists
+ (other backup tools)
+ * Detect 3rd party libvirt checkpoints in order to prevent
+ sync failures while another backup tool runs
+ * Keep disk filenames on target when blockpull jobs are made on source
+ * Early exit when target VM has snapshots unless -force-clean is used
+ * Add a 45s keepalive test for the bridge relay connection
+ so long lasting checksum compute operations don't fail
+ * Schedule a thaw operation in libvirt even when vmsync is
+ killed once backup starts7
+ * Avoid logging between freeze/thaw ops as a blocking log
+ might prevent unthawing in time
+ * Get a fallback libvirt connection for thaw operations
+ if main connection dies
+ * A failed commit can now be resumed by next sync
+ 
+ Fixes:
+ * Fix vmsync could not be used anymore without the bridge helper
+ * Fix vmsync should complain when we have VMs with non replicable disks
+ * Fix vmsync killed mid-flight cannot resume with -reinit if the last reported checkpoint can't be deleted, now
+ only deleting the checkpoint metadata in that case
+ * Fix vmsync killed mid-flight would try to abort **all** blockjobs instead of it's owned ones
+ * Fix -reinit-after-failures didn't work when target VM definition didn't exist since reinit counter wouldn't increase
+ * Fix quiescing timing where backup started shortly after a thaw preventing perfect coherency in certain scenarios
+ 
+ Misc:
+ * Default binary paths are now /usr/bin instead of /usr/local/bin since we're supposed to use RPM/DEB packages
+ * Compute average thoughput per timeframe for log lines instead of per actual copy process
+ * CTRL+C and SIGTERMs sent from agent now wait for queued cleanup
+ * Don't start a backup job nor count it towards failures when
+ CTRL+C or SIGTERM is sent to vmsync and job is not started yet
+
+Version 0.50 (never officially released, big beta testing)
+-----------
+
+vmsync:
+
+ Features:
+ * vmsync now also replicates NVRAM from UEFI machines
+ * Detect TPM devices and warn about missing replication
+
+ * Improve verification speed by re-using hole detection
+ from sync process
+ * Improve verification speed by only sending checksums
+ over internet (except for qemu-img test which is a real test ?)
+ * Implement a heartbeat by vmsync-bridge-helper while
+ verification process is ongoing
+ * Improve recovery after last sync window failed
+ * Add opt-in auto recovery after a failed verify via
+ -verify-failure-reinit
+ * Add optional time drift tolerance. This setings helps recover after
+ a timedrift. Has to be used manually.
+ 
+
+ * Implement opt-out sync xxhash64 checksumming on written
+ data before commiting (excludes cache) (disable via -no-checksum)
+ * Implement verify xxhash64 checksumming instead of
+ transferring all data through wire 
+ * Implement agent vm replication inversion
+ * Implement -force-clean to remove failure metadata
+ from a replication target
+ * Implement -result-json for diagnostic outputs against UI
+ * Implement before sync merge checksum tampering test (catch transport/write errors)
+ * Implement fsthaw retries as well as prometheus metrics for it
+ * Fix possible NBD target overlap when multiple VMs
+ are synced at the same time
+ with the same port settings (can't happen with vmsync-parallel.sh)
+ * Improve hole/zero detection granularity to lessen
+ data transfer size
+ * Make source / target ports default to port ranges,
+ and resolve used ports by chosing
+ next open one
+ * Increase FSThaw timeout from 5 to 15 seconds, and
+ differentiate thaw timeout and failure
+ * Make builds reproducible
+ * Target disks are only commited if all disks properly
+ could be properly replicated & verified
+ * Fix possible connection close for long verify ops
+ might mark replication as failed by inserting a wrong metadata timestamp
+ * Delete target base image only after successful domain
+ redefine for recovery purpose in next run
+ * Improve bench testing harness by adding fault injection
+ in verify runs, run weding and commit barrier checks
+ * Record autostart status in target VM metadata, disable autostart on
+ target VM and set it again on promotion/inversion/fencing,
+ so a hypervirsor reboot doesn't create split-brains
+ * Disable autostart on target VM so a hypervisor reboot doesn't create split-brains
+ * Change default path for pid/socket files from /tmp to /run in order
+ to deal with polyinstanciation, also make the path configurable
+ * Improve stale checkpoint detection
+ * Implement an action journal
+ * Add -reinit intent metadata, fixes failed reinit could still be promoted
+ * Fix restorepoints names could collide between different VMs
+ * Implement lock checks via bridge helper, falls back to simple ssh checks
+ * Implement SSH keepalive
+ * Allow -reinit to take over orphaned bitmaps and remove them
+ * Allow sync process to take over ovrphaned bitmaps and remove them
+ * Fix domain redefinition keeps TPM
+ * Add a keepalive signal in vmsync-bridge-helper
+ * Allow vmsync-bridge-helper to supervise remote ssh command
+ execution (timeouts + process IO activity monitoring)
+ * Add a new vmsync metadata `exclude` that simply prevents vmsync from
+ interacting with source / target VM holding that metadata
+
+vmsync agent:
+ * Add a new monitor mode that reports only to control plane UI which becomes RO
+ * Add scheduling templates
+ * Add verification scheduling
+ * Merge systemd service files into a single one
+ * Make inventory less verbose, but allow a full inventory call via SIGUSR1
+ * Push verify results to control plane inventory
+ * Implement action-id given to vmsync for journal log
+
+misc:
+ * Add rpm and deb packaging
+ * Fix port accounting in vmsync-parallel runner
+
+Version 0.40 (never officially released, big beta testing)
+-----------
+ * Set proper directory and qcow2 disk file ownership for replicated VMs
+ * Implement restore points history on target replica
+ * Implement restore points retention policiy, including survival after
+ * a -reinit issued command
+ * Avoid -reinit-after-failures to delete restore points
+ * Fix rebuilding a target definition by patching source definition instead
+ of reconstruction to avoid losing source configs like uuid or TPM
+ * Fix metadata is now written via libvirt's API for validation purposes
+ * Record last_replicated_at/last_replicated_to on source
+ * Added a control plane (disaster recovery UI) that can control registered
+ vmsync agents. Agents still work in "last known mode" when UI cannot be
+ reached. Agents poll the UI so control plane has zero knowledge of hypervisors
+ * UI failover page drives promotion, replication inversion, clean shutdown
+ and role changes
+ * UI shows VM disk usage and free space on storage
+ * Agent reports fence state so the UI shows when a VM was fenced
+ * Shutdown timeout is now confirurage estate-wide or per VM via agent
+ * UI can now edit estate defaults (shutdown timeout, concurrent syncs)
+ * bench: Added agent checks
+ * Misc: Properly detect hostname instead of local 127.0.0.1
+
+Version 0.30 (never officially released, big beta testing)
 -----------
  * Implement persistent replication roles in order to avoid clobbering
  existing VMs
+ * Fix: a role set on a target no longer disappears on the next successful
+ sync, and a source's own role is no longer stamped onto its replicas
+ * Fix: the target's role is re-checked before the domain is redefined, so
+ a promotion performed mid-sync is no longer silently reverted
+ * Fix: recording a sync failure no longer rewrites a running target's
+ persistent definition from its live XML
+ * Fix: a target carrying libvirt checkpoints can now be redefined, which
+ previously failed at the last step of every sync in a reversed direction
+ * -replaced-disk-action=rename|delete chooses what happens to a target disk
+ that is about to be discarded and rebuilt. Now defaults to rename, so a
+ -reinit against a former primary no longer destroys the only copy of the
+ data written since the last successful sync. Aside files are never reaped
+ automatically
+ * Implement -promote, to make a replica serve live after a failover. It
+ refuses unless the target actually holds a usable replica, and reports the
+ data-loss window it accepts, measured from the checkpoint the replica
+ corresponds to rather than from the end of the last copy
+ * Implement -invert, to reverse a pair's direction after a promotion
+ * Implement -shutdown-domain, the source half of a planned failover: a
+ clean guest shutdown that never falls back to destroying the domain, then
+ replication paused
+ * Implement a target-side run lock, so no vmsync instance can act on a
+ target domain while another already is. Held over SSH for the run's
+ duration and released when the connection closes, so a crash leaves no
+ stale lock behind
  * -source-nbd-port/-target-nbd-port now also accept a range (20000-20100)
  or "auto", picking a free contiguous block on the host instead of a fixed
  port, so concurrent syncs no longer collide. A fixed port still works as
