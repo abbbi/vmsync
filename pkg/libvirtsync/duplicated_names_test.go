@@ -51,6 +51,7 @@ func TestFailoverFieldNamesMatch(t *testing.T) {
 		{MetadataFieldLastSync, failover.FieldLastSync, "last_sync_timestamp"},
 		{MetadataFieldReplicaWrittenAt, failover.FieldReplicaWrittenAt, "replica_written_at"},
 		{MetadataFieldPendingCheckpoint, failover.FieldPendingCheckpoint, "pending_checkpoint"},
+		{MetadataFieldReplicaCommitting, failover.FieldReplicaCommitting, "replica_committing"},
 		{MetadataFieldReplicaIncomplete, failover.FieldReplicaIncomplete, "replica_incomplete"},
 		{MetadataFieldVerifyState, failover.FieldVerifyState, "verify_state"},
 		{MetadataFieldVerifyFailedAt, failover.FieldVerifyFailedAt, "verify_failed_at"},
@@ -91,6 +92,7 @@ func TestRestorePointFieldNamesMatch(t *testing.T) {
 		{MetadataFieldLastSync, restorepoint.FieldLastSync, "last_sync_timestamp"},
 		{MetadataFieldReplicaWrittenAt, restorepoint.FieldReplicaWrittenAt, "replica_written_at"},
 		{MetadataFieldPendingCheckpoint, restorepoint.FieldPendingCheckpoint, "pending_checkpoint"},
+		{MetadataFieldReplicaCommitting, restorepoint.FieldReplicaCommitting, "replica_committing"},
 		{MetadataFieldReplicaIncomplete, restorepoint.FieldReplicaIncomplete, "replica_incomplete"},
 		{MetadataFieldVerifyState, restorepoint.FieldVerifyState, "verify_state"},
 		{MetadataFieldVerifyFailedAt, restorepoint.FieldVerifyFailedAt, "verify_failed_at"},
@@ -151,6 +153,78 @@ func TestRoleGatesDifferOnlyOnPaused(t *testing.T) {
 			t.Errorf("role %q: sync allowed=%v, restore allowed=%v, wanted restore allowed=%v", role, syncOK, restoreOK, want)
 		}
 	}
+}
+
+// replica_committing is a TARGET-only field too, so the same four places have
+// to take it away, and they are asserted together for the reason given below
+// for replica_incomplete. What each costs when it is the one forgotten:
+//
+//   - UpdateSyncMetadata: a source that was once a replica hands its own
+//     record to the target, whose promotion is then refused over a commit
+//     that never ran there.
+//   - RecordReplicaTarget: that source keeps the record, which is where
+//     UpdateSyncMetadata would inherit it from.
+//   - AssessInvert, both ends: the same inheritance, reached by reversing a
+//     pair.
+//   - restorepoint.MetadataPlan: a restored replica, whose disks were all
+//     just replaced, still refuses to be promoted.
+func TestTheCommitRecordIsClearedEverywhereATargetOnlyFieldMustBe(t *testing.T) {
+	const named = "vda,vdb"
+
+	t.Run("UpdateSyncMetadata does not hand a source's record to its target", func(t *testing.T) {
+		base := minimalDomainXML("testvm", "12345678-1234-1234-1234-123456789abc", "/var/lib/libvirt/images/x.qcow2")
+		withField, err := SetMetadataFields(base, map[string]string{MetadataFieldReplicaCommitting: named})
+		if err != nil {
+			t.Fatalf("SetMetadataFields: %v", err)
+		}
+		out, err := UpdateSyncMetadata(withField, "vmsync-cpt-000005", "src-host", "srcvm", RoleTarget, 1700000000, false, "", AutostartIntentUnknown, DiskExclusions{})
+		if err != nil {
+			t.Fatalf("UpdateSyncMetadata: %v", err)
+		}
+		if got, _ := ParseMetadata(out, MetadataFieldReplicaCommitting); got != "" {
+			t.Errorf("a successful sync defined its target with %s=%q: -promote refuses that replica, and the next sync treats its disks as half committed",
+				MetadataFieldReplicaCommitting, got)
+		}
+	})
+
+	t.Run("RecordReplicaTarget strips it from a domain acting as a source", func(t *testing.T) {
+		if !slices.Contains(recordReplicaTargetStrips, MetadataFieldReplicaCommitting) {
+			t.Errorf("RecordReplicaTarget does not strip %s, so a source that was once somebody's replica keeps it", MetadataFieldReplicaCommitting)
+		}
+	})
+
+	t.Run("AssessInvert strips it from both ends", func(t *testing.T) {
+		plan, err := failover.AssessInvert(failover.PairState{
+			OldSource: failover.DomainEnd{Host: "prod01", Domain: "web01", Role: failover.RoleSource,
+				ReplicaTargets: []string{"dr01:web01"}},
+			Promoted: failover.DomainEnd{Host: "dr01", Domain: "web01", Role: failover.RolePromoted,
+				ReplicaSource: "prod01:web01"},
+		})
+		if err != nil {
+			t.Fatalf("AssessInvert: %v", err)
+		}
+		for name, list := range map[string][]string{
+			"NewTargetRemovals": plan.NewTargetRemovals,
+			"NewSourceRemovals": plan.NewSourceRemovals,
+		} {
+			if !slices.Contains(list, failover.FieldReplicaCommitting) {
+				t.Errorf("AssessInvert's %s does not strip %s", name, failover.FieldReplicaCommitting)
+			}
+		}
+	})
+
+	t.Run("restorepoint.MetadataPlan removes it", func(t *testing.T) {
+		st := restorepoint.Status{
+			Checkpoint: "vmsync-cpt-000042", CheckpointAt: 1, TakenAt: 2, Disks: []string{"d.qcow2"},
+		}
+		updates, removals := restorepoint.MetadataPlan(st, restorepoint.Provenance{Tag: "2-vmsync-cpt-000042", AtUnix: 3, By: "alice"})
+		if !slices.Contains(removals, restorepoint.FieldReplicaCommitting) {
+			t.Errorf("a restore does not remove %s: the replica whose disks it has just replaced is refused by -promote", restorepoint.FieldReplicaCommitting)
+		}
+		if _, set := updates[restorepoint.FieldReplicaCommitting]; set {
+			t.Errorf("a restore sets %s", restorepoint.FieldReplicaCommitting)
+		}
+	})
 }
 
 // replica_incomplete is a TARGET-only field, and "forgot one of the strip

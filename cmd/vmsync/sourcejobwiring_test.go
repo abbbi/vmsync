@@ -46,6 +46,7 @@ func TestStoodDown(t *testing.T) {
 		{errors.New("copy failed"), false},
 		{fmt.Errorf("target web01: %w", util.ErrLockHeld), true},
 		{fmt.Errorf("%w: a backup job is running", libvirtsync.ErrSourceJobRunning), true},
+		{fmt.Errorf("%w: vda is still open for writing", errReplicaCommitRunning), true},
 	} {
 		if got := stoodDown(tc.err); got != tc.want {
 			t.Errorf("stoodDown(%v) = %t, want %t", tc.err, got, tc.want)

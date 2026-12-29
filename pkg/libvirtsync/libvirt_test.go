@@ -684,6 +684,29 @@ func TestBuildMetadataEntry(t *testing.T) {
 	}
 }
 
+// The records that say whether the disks are what the rest of the metadata
+// describes are written together, in the order they come into play: the
+// checkpoint the source is advancing to, the disks a commit was started into,
+// and a full copy that was writing them. Somebody reading `virsh dumpxml` in
+// the middle of an incident finds them in one place.
+func TestTheCommitRecordIsWrittenBesideTheOtherDiskRecords(t *testing.T) {
+	entry := buildMetadataElement(map[string]string{
+		MetadataFieldFailureCount:      "0",
+		MetadataFieldReplicaIncomplete: "verb=reinit,at=1700000100",
+		MetadataFieldReplicaCommitting: "vda",
+		MetadataFieldPendingCheckpoint: "vmsync-cpt-000002",
+	})
+	order := []string{MetadataFieldPendingCheckpoint, MetadataFieldReplicaCommitting, MetadataFieldReplicaIncomplete, MetadataFieldFailureCount}
+	last := -1
+	for _, field := range order {
+		at := strings.Index(entry, fieldTag(field))
+		if at <= last {
+			t.Fatalf("%s is not written after the field before it in %v, got: %s", field, order, entry)
+		}
+		last = at
+	}
+}
+
 // TestBuildMetadataEntryUnknownFields covers the write-side half of not
 // silently dropping fields outside metadataFieldOrder: a field the writer
 // doesn't itself enumerate must still be emitted (after every known field,

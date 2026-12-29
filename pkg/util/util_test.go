@@ -22,6 +22,7 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,6 +242,70 @@ func TestRemotePathExists(t *testing.T) {
 		}
 		if !exists {
 			t.Fatal("expected exists=true after trimming whitespace")
+		}
+	})
+}
+
+// recordingRunner answers with out and err, and keeps the commands it was given.
+type recordingRunner struct {
+	out      string
+	err      error
+	commands *[]string
+}
+
+func (r recordingRunner) Run(_ context.Context, cmd string) (string, error) {
+	*r.commands = append(*r.commands, cmd)
+	return r.out, r.err
+}
+
+// What the answer of the remote check means. What the check itself does on a
+// host is in imageheld_linux_test.go, which runs it.
+func TestRemoteImageHeldForWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		out      string
+		err      error
+		wantHeld bool
+		wantErr  bool
+	}{
+		{name: "another process writes it", out: "VMSYNC_IMAGE_HELD\n", wantHeld: true},
+		{name: "nobody has it open for writing", out: "VMSYNC_IMAGE_FREE\n"},
+		// Missing or unreadable is a different finding, which the caller's own
+		// look at the file names. It is not a writer.
+		{name: "it cannot be opened at all", out: "VMSYNC_IMAGE_UNREADABLE\n"},
+		{name: "surrounding whitespace is trimmed", out: "  VMSYNC_IMAGE_HELD \n", wantHeld: true},
+		// The two that must never read as "nobody is writing": the caller
+		// would start a copy beside a commit that may still be running.
+		{name: "the check could not be made", err: errors.New("ssh connection lost"), wantErr: true},
+		{name: "an answer that is none of the three", out: "qemu-img: command not found", wantErr: true},
+		{name: "no answer", out: "", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var commands []string
+			held, err := RemoteImageHeldForWriting(context.Background(), recordingRunner{out: tc.out, err: tc.err, commands: &commands}, "/data/replicas/web01.qcow2")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want an error: %t", err, tc.wantErr)
+			}
+			if held != tc.wantHeld {
+				t.Errorf("held = %t, want %t", held, tc.wantHeld)
+			}
+			if len(commands) != 1 {
+				t.Fatalf("the host was asked %d times, want once", len(commands))
+			}
+		})
+	}
+
+	t.Run("the path is quoted for the shell both times it is named", func(t *testing.T) {
+		var commands []string
+		const awkward = "/data/it's here/web 01.qcow2"
+		if _, err := RemoteImageHeldForWriting(context.Background(), recordingRunner{out: "VMSYNC_IMAGE_FREE", commands: &commands}, awkward); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Count(commands[0], ShQuote(awkward)); got != 2 {
+			t.Errorf("the quoted path appears %d times in %q, want 2", got, commands[0])
+		}
+		if strings.Count(commands[0], awkward) != 0 {
+			t.Errorf("the path appears unquoted in %q", commands[0])
 		}
 	})
 }

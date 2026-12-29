@@ -93,6 +93,7 @@ func TestFailoverStateFromXML(t *testing.T) {
 				MetadataFieldVerifyState:         VerifyStateFailed,
 				MetadataFieldVerifyFailedAt:      "1700000500",
 				MetadataFieldReplicaIncomplete:   "verb=reinit,at=1700000100,action=9f3c1a2b4d5e6f70,host=prod01,aside=1700000100",
+				MetadataFieldReplicaCommitting:   "vda,vdb",
 				MetadataFieldFenceID:             "0123456789abcdef0123456789abcdef",
 				MetadataFieldFenceSource:         "prod01:web01",
 				MetadataFieldFenceArmedBy:        "ops@example.org",
@@ -116,6 +117,8 @@ func TestFailoverStateFromXML(t *testing.T) {
 				// would also have to decide what an unreadable value means,
 				// and the answer -- refuse anyway -- is not a metadata rule.
 				ReplicaIncomplete: "verb=reinit,at=1700000100,action=9f3c1a2b4d5e6f70,host=prod01,aside=1700000100",
+				// Raw as well: pkg/failover refuses on its presence alone.
+				ReplicaCommitting: "vda,vdb",
 				// Raw and unparsed for the same reason, and a target carrying it
 				// alongside role=target is a real state rather than a contrived
 				// one: it is what a promoted copy looks like after somebody
@@ -233,6 +236,22 @@ func TestFailoverStateFromXML(t *testing.T) {
 				Role:              RoleTarget,
 				ReplicaSource:     "prod01:web01",
 				ReplicaIncomplete: "written by something newer",
+			},
+		},
+		{
+			// The record of a commit that was never accounted for arrives as
+			// written, whatever it holds: a list this build would read as
+			// naming no disk still says that a commit was started.
+			name: "a commit record that names nothing readable still arrives, raw",
+			fields: map[string]string{
+				MetadataFieldReplicationRole:   RoleTarget,
+				MetadataFieldReplicaSource:     "prod01:web01",
+				MetadataFieldReplicaCommitting: " , ",
+			},
+			want: FailoverState{
+				Role:              RoleTarget,
+				ReplicaSource:     "prod01:web01",
+				ReplicaCommitting: " , ",
 			},
 		},
 	} {

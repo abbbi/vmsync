@@ -15630,7 +15630,11 @@ stage_frozen_start() {
 # a third and a fourth are logged and change nothing; the fifth ends the
 # process at once. A run stopped at the very end of its copy leaves a pair the
 # next sync can use, and one stopped while libvirt is starting its backup job
-# leaves no job behind.
+# leaves no job behind. A run that is ended with no cleanup at all while it
+# commits has written on the replica what it was about to do, and has left
+# beside the disks the delta files it was committing. The next sync finishes
+# that commit from them before it copies anything. Without them it refuses,
+# and a rebuild repairs the replica.
 #
 # TWO SIGNALS ARE WHAT A SUPERVISOR SENDS. systemd signals every process of
 # vmsync-agent's unit, and the agent signals each vmsync it started on top of
@@ -15665,12 +15669,37 @@ stage_frozen_start() {
 #        it once: so the run must not start a job it was told to stop before,
 #        and must wait for the answer of a start that is out. No backup job
 #        and no checkpoint of that run stay on the source.
+#   33f  SIGKILL when an ordinary sync says that it commits. No cleanup answers
+#        that, and the commit goes on without the run, so a disk of the replica
+#        ends up newer than any time on record for it. Before its first commit
+#        the run wrote on the replica which disks it was about to commit, and
+#        it left its delta files beside them. So the next sync does not take
+#        that disk for one somebody else wrote: before it copies anything it
+#        finishes that commit, by committing those delta files again, and
+#        takes the record and the files away. The replica compares equal to
+#        its source after it.
+#   33g  between that kill and that next sync, a sync started while a disk the
+#        record names is still open for writing. It stands down, with the exit
+#        of a run that found a lock held, and leaves the record, the recorded
+#        times and the files on the target as they were. The writer is a
+#        qemu-nbd this stage starts on the target, since a commit on real
+#        storage ends too soon to start a sync beside it.
+#   33h  a second run killed in its commit, and its delta files removed from
+#        the target by hand. Nothing on the target can finish that commit any
+#        more, so the next sync refuses, leaves the replica as it is, and says
+#        that a rebuild repairs it. It must not copy: a delta file of its own
+#        beside a record that is still there is one the sync after it would
+#        commit as if it finished that commit. The rebuild then repairs the
+#        replica, and takes away a file this stage leaves beside a disk under
+#        the name of a delta file, since no later sync would name it again.
 #
-# 33c, 33d and 33e depend on when a signal lands. 33c is graded when the fifth
-# signal reached the run before it had ended, 33d when the cleanup did remove
-# the checkpoint, and 33e when the run was told to stop before the start of
-# its backup job had answered. Each is tried up to three times, and recorded as
-# N/A when it never came to that.
+# 33c, 33d, 33e, 33f and 33h depend on when a signal lands. 33c is graded when
+# the fifth signal reached the run before it had ended, 33d when the cleanup
+# did remove the checkpoint, 33e when the run was told to stop before the start
+# of its backup job had answered, and 33f and 33h when the kill left a disk of
+# the replica newer than the time on record for it. Each is tried up to three
+# times, and recorded as N/A when it never came to that. 33g is staged on what
+# 33f left, and is N/A with it.
 
 # stop_signal_run_pid PROM -- the process id of the vmsync whose command line
 # names the metrics file PROM, which is the run a phase of this stage has just
@@ -15772,9 +15801,207 @@ stop_signal_before_start() {
 	[ -z "$started" ] || [ "$told" -lt "$started" ]
 }
 
+# stop_signal_kill_at_commit LOG PROM -- wait for the run writing LOG to say
+# that it commits, then end it with SIGKILL. Runs in the background beside the
+# sync it watches; the stage ends it.
+#
+# SIGKILL is the end that no cleanup answers, so what the run has written on
+# the replica by then is all the next sync has to go on. The run says that it
+# commits once for each disk. The first time is the one waited for: the record
+# of the commit is on the replica before that line.
+stop_signal_kill_at_commit() {
+	local log_file="$1" prom="$2" i=0 pid
+	while [ $i -lt 60000 ]; do
+		if grep -q -- 'Committing changes to base' "$log_file" 2>/dev/null; then
+			pid="$(stop_signal_run_pid "$prom")"
+			[ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+			return 0
+		fi
+		sleep 0.01
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# stop_signal_commit_over -- wait until no qemu-img on the target names a disk
+# of the replica, two minutes at the most. The commit of a run that was killed
+# goes on without it, and what it leaves can only be read once it has ended.
+stop_signal_commit_over() {
+	local i=0 paths path running busy
+	paths="$(target_disk_paths)"
+	while [ $i -lt 120 ]; do
+		running="$(ssh_host_cmd "$TARGET_HOST" "pgrep -a -x qemu-img || true" 2>/dev/null || true)"
+		busy=no
+		while IFS= read -r path; do
+			[ -n "$path" ] || continue
+			if printf '%s\n' "$running" | grep_q -F -- "$path"; then busy=yes; fi
+		done <<<"$paths"
+		[ "$busy" = yes ] || return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# stop_signal_disk_ahead -- the first disk of the replica whose file on the
+# target is newer than the time the replica records for it, or nothing.
+#
+# That time is what a sync compares the file with before it copies. A file that
+# is ahead of it, with nothing on record to say why, is refused as written by
+# somebody else: by that sync, and by every one after it.
+stop_signal_disk_ahead() {
+	local stamps dev pair stamp path mtime
+	stamps="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_written_at)"
+	for dev in $(source_qcow_devs); do
+		stamp=""
+		for pair in ${stamps//,/ }; do
+			[ "${pair%%=*}" != "$dev" ] || stamp="${pair#*=}"
+		done
+		path="$(disk_source_path "$TARGET_URI" "$TARGET_DOMAIN" "$dev")" || true
+		mtime="$(ssh_host_cmd "$TARGET_HOST" stat -c '%Y' "$path" 2>/dev/null)" || true
+		# A time that is missing on either side, or is not a number, is not a
+		# comparison: the test fails, quietly, and the disk is not ahead.
+		if [ "$mtime" -gt "$stamp" ] 2>/dev/null; then
+			printf '%s' "$dev"
+			return 0
+		fi
+	done
+	return 0
+}
+
+# stop_signal_record_names RECORD DEV -- whether RECORD, the disks a replica
+# records a commit as started into, names DEV. It answers by its exit status,
+# so it is only ever asked in a condition.
+stop_signal_record_names() {
+	case ",$1," in
+	*",$2,"*) return 0 ;;
+	esac
+	return 1
+}
+
+# stop_signal_replica_state -- what a sync that stands down has to leave as it
+# found it: the replica's record of a commit, the time it records for each
+# disk, and the size and the time of every disk file on the target and of the
+# deltas beside them.
+stop_signal_replica_state() {
+	local path files=""
+	while IFS= read -r path; do
+		[ -z "$path" ] || files="$files '$path' '$path'_*"
+	done < <(target_disk_paths)
+	printf '%s|%s|' "$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)" \
+		"$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_written_at)"
+	# A disk with no delta beside it leaves its pattern unmatched, which stat
+	# says and ends on: neither is this function's to pass on.
+	[ -z "$files" ] || ssh_host_cmd "$TARGET_HOST" "stat -c '%n %s %Y' $files" 2>/dev/null | tr '\n' ';' || true
+}
+
+# stop_signal_killed_in_commit SC PHASE -- a sync of phase PHASE killed when it
+# says that it commits, tried up to three times. STOP_SIGNAL_AHEAD is then the
+# disk of the replica whose file is newer than the time on record for it, and
+# empty when no try left one.
+#
+# It runs in the stage's own shell and answers in a variable, because
+# bench_sync leaves the run's exit and its log there for the stage to read.
+stop_signal_killed_in_commit() {
+	local sc="$1" phase="$2" try=0 watch
+	while [ "$try" -lt 3 ]; do
+		try=$((try + 1))
+		# Something to commit, where the guest can be asked to write it. A run
+		# with nothing to commit never says that it commits, and is not killed.
+		if [ "$GUEST_DIRTY" = yes ] && guest_exec_available; then guest_dirty || true; fi
+		rm -f "$RUN_DIR/logs/$sc.$phase.log"
+		stop_signal_kill_at_commit "$RUN_DIR/logs/$sc.$phase.log" "$RUN_DIR/prom/$sc.$phase.prom" &
+		watch=$!
+		bench_sync "$sc" "$phase"
+		kill "$watch" 2>/dev/null || true
+		wait "$watch" 2>/dev/null || true
+		stop_signal_commit_over
+		STOP_SIGNAL_AHEAD="$(stop_signal_disk_ahead)"
+		[ -z "$STOP_SIGNAL_AHEAD" ] || break
+	done
+}
+
+# A delta file is what a sync copies a disk's changes into before it commits
+# them: the disk's own name, then _vmsync-cpt- and the checkpoint the copy was
+# taken against. A sync that ends well leaves none beside the replica's disks.
+# A run that was killed in its commit leaves its own, and the next sync
+# finishes that commit from them.
+
+# stop_signal_delta_patterns -- one shell pattern for each disk of the replica,
+# which the delta files beside that disk match, on one line.
+stop_signal_delta_patterns() {
+	local path
+	while IFS= read -r path; do
+		[ -z "$path" ] || printf " '%s'_vmsync-cpt-*" "$path"
+	done < <(target_disk_paths)
+}
+
+# stop_signal_delta_files -- the delta files beside the disks of the replica,
+# on one line, or nothing when there is none.
+stop_signal_delta_files() {
+	local patterns
+	patterns="$(stop_signal_delta_patterns)"
+	# A disk with no delta file beside it leaves its pattern unmatched, which ls
+	# says and ends on: neither is this function's to pass on.
+	[ -z "$patterns" ] || ssh_host_cmd "$TARGET_HOST" "ls -d $patterns" 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+# stop_signal_remove_delta_files -- remove them, which is what somebody who
+# tidies the replica's datastore does. It is what 33h tampers with.
+stop_signal_remove_delta_files() {
+	local patterns
+	patterns="$(stop_signal_delta_patterns)"
+	[ -z "$patterns" ] || ssh_host_cmd "$TARGET_HOST" "rm -f $patterns" >/dev/null 2>&1 || true
+}
+
+# stop_signal_plant_delta_file DISK -- leave an empty file beside DISK on the
+# target that is named like a delta file. No sync made it and none will name
+# it again, which is what a delta file of a chain of checkpoints that a
+# rebuild drops is. A rebuild has to take it away with the disk.
+stop_signal_plant_delta_file() {
+	ssh_host_cmd "$TARGET_HOST" "touch '$1'_vmsync-cpt-bench-planted" >/dev/null 2>&1 || true
+}
+
+# 33g's writer on the TARGET: a qemu-nbd that exports a disk of the replica
+# read-write and serves nobody. It holds the image the way a commit does, with
+# the lock qemu takes on an image it writes, and it writes nothing. A unix
+# socket and not a port, for the reason given at SUPERVISE_NBD_SOCK.
+STOP_SIGNAL_HOLD_SOCK="/tmp/vmsync-bench-stop-signal-hold.sock"
+STOP_SIGNAL_HOLD_PID="/tmp/vmsync-bench-stop-signal-hold.pid"
+
+# stop_signal_hold_begin IMAGE -- start that qemu-nbd on IMAGE. --fork returns
+# once the image is open, so the image is held by the time this returns.
+stop_signal_hold_begin() {
+	ssh_host_cmd "$TARGET_HOST" "rm -f '$STOP_SIGNAL_HOLD_SOCK' '$STOP_SIGNAL_HOLD_PID'; qemu-nbd --fork -f qcow2 -k '$STOP_SIGNAL_HOLD_SOCK' --pid-file '$STOP_SIGNAL_HOLD_PID' '$1'" >/dev/null 2>&1 || true
+}
+
+# stop_signal_hold_alive -- "yes" when that qemu-nbd is there, "no" when it is
+# not, and nothing when the target could not be asked.
+#
+# The process the pid file names has to be the one whose command line names
+# the socket. A pid file outlives its process, so the number in it may be
+# somebody else's by now; and whatever else it may hold names no process whose
+# command line does.
+stop_signal_hold_alive() {
+	ssh_host_cmd "$TARGET_HOST" "p=\$(cat '$STOP_SIGNAL_HOLD_PID' 2>/dev/null || true); \
+if tr '\\0' ' ' < \"/proc/\$p/cmdline\" 2>/dev/null | grep -qF '$STOP_SIGNAL_HOLD_SOCK'; then echo yes; else echo no; fi" 2>/dev/null |
+		tr -dc 'a-z' || true
+}
+
+# stop_signal_hold_end -- end that qemu-nbd, wait for it to let go of the
+# image, and remove what it left. SIGTERM first, which has it close the image
+# in order, and SIGKILL after five seconds. Nothing is signalled unless the
+# pid file names that qemu-nbd, as stop_signal_hold_alive reads it.
+stop_signal_hold_end() {
+	ssh_host_cmd "$TARGET_HOST" "p=\$(cat '$STOP_SIGNAL_HOLD_PID' 2>/dev/null || true); \
+if tr '\\0' ' ' < \"/proc/\$p/cmdline\" 2>/dev/null | grep -qF '$STOP_SIGNAL_HOLD_SOCK'; then kill \"\$p\" 2>/dev/null || true; \
+i=0; while [ \$i -lt 5 ] && kill -0 \"\$p\" 2>/dev/null; do sleep 1; i=\$((i + 1)); done; kill -9 \"\$p\" 2>/dev/null || true; fi; \
+rm -f '$STOP_SIGNAL_HOLD_SOCK' '$STOP_SIGNAL_HOLD_PID'" >/dev/null 2>&1 || true
+}
+
 stage_stop_signal() {
 	log "=== Stage 33: a stop signal ends a run through its cleanup ==="
-	local sc=stop-signal ok before out watch sent state try last after
+	local sc=stop-signal ok before out watch sent state try last after ahead record left
 
 	if [ "$DRY_RUN" = yes ]; then
 		results_row "$CSV" "$sc" dryrun DRYRUN "" "" "" "" "" "SKIP dry run"
@@ -15936,6 +16163,97 @@ stage_stop_signal() {
 	# libvirt shows no job until it has made one, and the cleanup looks once: a
 	# job that appears after it has looked stays open until the next sync.
 	frozen_start_left_clean "$sc" "$before" start
+
+	# --- 33f: killed while it commits ----------------------------------------
+	stop_signal_killed_in_commit "$sc" commit-killed
+	ahead="$STOP_SIGNAL_AHEAD"
+	if [ -z "$ahead" ]; then
+		ungraded_row "$sc" "commit-killed: a run killed while it commits has left the record of that commit on the replica" N/A "in three tries no run was killed between the start of its commit and the moment it records the end of it"
+		ungraded_row "$sc" "commit-running: a sync stands down while a disk that record names is still being written" N/A "it is staged on what a run killed in its commit leaves, and none was"
+		ungraded_row "$sc" "commit-killed: the next sync finishes that commit from its delta files and takes the record away" N/A "no run was killed in its commit"
+		ungraded_row "$sc" "commit-killed: the replica compares equal to its source after it" N/A "no run was killed in its commit"
+		ungraded_row "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" N/A "it is staged on a run killed in its commit, and none was"
+		ungraded_row "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" N/A "no run was killed in its commit"
+		ungraded_row "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" N/A "no run was killed in its commit"
+		return 0
+	fi
+	record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
+	if stop_signal_record_names "$record" "$ahead"; then ok=0; else ok=1; fi
+	fo_check "$sc" "commit-killed: a run killed while it commits has left the record of that commit on the replica" "$ok" \
+		"the file of $ahead on the target is newer than the time the replica records for it, and the replica's replica_committing is '$record', want it to name $ahead. With no such record the next sync takes that file for one somebody else wrote and refuses the replica, and so does every sync after it. $(log_reason "$RUN_LOG")"
+
+	# --- 33g: a sync started while that disk is still being written ----------
+	if [ "$ok" = 0 ]; then
+		stop_signal_hold_begin "$(disk_source_path "$TARGET_URI" "$TARGET_DOMAIN" "$ahead")"
+		if [ "$(stop_signal_hold_alive)" = yes ]; then
+			before="$(stop_signal_replica_state)"
+			bench_sync "$sc" commit-running
+			after="$(stop_signal_replica_state)"
+			state="$(stop_signal_hold_alive)"
+			if [ "$RUN_RC" = 75 ] && grep_q 'standing down and leaving the replica as it is' "$RUN_LOG" && [ "$after" = "$before" ] && [ "$state" = yes ]; then ok=0; else ok=1; fi
+			fo_check "$sc" "commit-running: a sync stands down while a disk that record names is still being written" "$ok" \
+				"exit=$RUN_RC, want 75, and $RUN_LOG has to say 'standing down and leaving the replica as it is'. The replica's record, its recorded times and its files were '$before' and are '$after', want them unchanged, and the qemu-nbd that holds $ahead open is there after the run: '${state:-the target could not be asked}', want 'yes'. A sync that starts beside a commit that still writes replaces the delta that commit is reading. $(log_reason "$RUN_LOG")"
+		else
+			ungraded_row "$sc" "commit-running: a sync stands down while a disk that record names is still being written" SKIP "no qemu-nbd could be started on $TARGET_HOST to hold $ahead open for writing"
+		fi
+		stop_signal_hold_end
+	else
+		ungraded_row "$sc" "commit-running: a sync stands down while a disk that record names is still being written" N/A "the replica has no record of a commit for a sync to stand down for"
+	fi
+
+	# The next sync finishes that commit before it copies anything: it commits
+	# the delta files the killed run left, again, and only then goes on as the
+	# incremental it is.
+	bench_sync "$sc" after-commit-killed
+	record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
+	left="$(stop_signal_delta_files)"
+	if bench_sync_ok && grep_q 'left unfinished is finished' "$RUN_LOG" && grep_q 'starting incremental pull backup' "$RUN_LOG" && [ -z "$record" ] && [ -z "$left" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "commit-killed: the next sync finishes that commit from its delta files and takes the record away" "$ok" \
+		"exit=$RUN_RC, the replica's replica_committing is '$record' after it, want none, the delta files beside its disks are '$left', want none, and $RUN_LOG has to say that the commit a previous run 'left unfinished is finished' and 'starting incremental pull backup'. A run killed in its commit must cost the pair the time to commit again and nothing else, and the replica must be whole before that sync copies anything. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	bench_sync "$sc" verified-commit-killed -verify=full
+	if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "commit-killed: the replica compares equal to its source after it" "$ok" \
+		"exit=$RUN_RC with -verify=full, which reads every block of both sides, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. A commit that stopped part-way leaves a disk that is neither its old self nor its new one, and only a comparison of the whole disk shows that the sync after it put that right. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+
+	# --- 33h: the delta file of such a commit is gone -------------------------
+	stop_signal_killed_in_commit "$sc" delta-gone-killed
+	ahead="$STOP_SIGNAL_AHEAD"
+	record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
+	if [ -z "$ahead" ] || ! stop_signal_record_names "$record" "$ahead"; then
+		ungraded_row "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" N/A "in three tries no second run was killed in its commit with the record of it left on the replica"
+		ungraded_row "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" N/A "no second run was killed in its commit"
+		ungraded_row "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" N/A "no second run was killed in its commit"
+		# Whatever those tries left, an ordinary sync puts right, and it is what
+		# says below whether the pair still syncs.
+		bench_sync "$sc" after-delta-gone-killed
+	else
+		stop_signal_remove_delta_files
+		before="$(stop_signal_replica_state)"
+		bench_sync "$sc" delta-gone
+		after="$(stop_signal_replica_state)"
+		if [ "$RUN_RC" != 0 ] && [ "$RUN_RC" != 75 ] && grep_q 'the delta file that would finish it is gone' "$RUN_LOG" && grep_q 'rebuild this replica with -reinit' "$RUN_LOG" && [ "$after" = "$before" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it" "$ok" \
+			"exit=$RUN_RC, want a failure that is not 75, and $RUN_LOG has to say 'the delta file that would finish it is gone' and 'rebuild this replica with -reinit'. The replica's record, its recorded times and its files were '$before' and are '$after', want them unchanged. The delta files of $record were removed from $TARGET_HOST before that sync. A sync that copied into that replica all the same would leave a delta file of its own beside a record that is still there, and the sync after it would commit that one as if it finished the commit. $(log_reason "$RUN_LOG")"
+		# A file named like a delta file, beside the disk that commit was
+		# writing: the rebuild has to take it away with the disk.
+		stop_signal_plant_delta_file "$(disk_source_path "$TARGET_URI" "$TARGET_DOMAIN" "$ahead")"
+		bench_sync "$sc" rebuilt-delta-gone -reinit
+		record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
+		left="$(stop_signal_delta_files)"
+		if bench_sync_ok && grep_q 'reinit: removed the delta files' "$RUN_LOG" && [ -z "$record" ] && [ -z "$left" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" "$ok" \
+			"exit=$RUN_RC with -reinit, the replica's replica_committing is '$record' after it, want none, the delta files beside its disks are '$left', want none, and $RUN_LOG has to say 'reinit: removed the delta files'. A file named like a delta file was left beside the disk of $ahead before the rebuild. One that stays there is one no later sync names again, and a promotion refuses over it. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+		bench_sync "$sc" verified-delta-gone -verify=full
+		if bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+		fo_check "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" "$ok" \
+			"exit=$RUN_RC with -verify=full, which reads every block of both sides, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	fi
+	# A pair that still does not sync would have every stage after this one
+	# stand down at its baseline, for a reason that is this stage's.
+	if ! bench_sync_ok; then
+		warn "stage 33: the pair does not sync after a run was killed in its commit; rebuilding the replica, so that what runs after this stage starts from a pair that does"
+		bench_sync "$sc" rebuilt-after-commit-killed -reinit
+	fi
 }
 
 stage_pattern() {
@@ -16803,7 +17121,7 @@ generate_report() {
                         echo "|---|---|---|---|---|---|"
                         awk -F, "$REPORT_AWK"'NR>1 && $1=="stop-signal" { ph = $2; gsub(/_/, " ", ph); printf "| %s | %s | %s | %s | %s | %s |\n", verdict($9), ph, $3, $4, detail($9), runlog($1,$2,$4) }' "$CSV"
                 else
-                        section_no_rows_note stop-signal "opt in with \`--stages stop-signal\`; it sends a run two stop signals with its backup job open and with its guest frozen, to see that the run still ends through its cleanup, then five to see that the fifth ends it at once, and one right when the last disk is complete, to see that a checkpoint the cleanup removed is not recorded on the replica."
+                        section_no_rows_note stop-signal "opt in with \`--stages stop-signal\`; it sends a run two stop signals with its backup job open and with its guest frozen, to see that the run still ends through its cleanup, then five to see that the fifth ends it at once, and one right when the last disk is complete, to see that a checkpoint the cleanup removed is not recorded on the replica. Then it kills a run while it commits, to see that the next sync finishes that commit from the delta files the run left, and that a sync started while such a commit still writes stands down. It kills a second one and removes its delta files, to see that the next sync refuses and that a rebuild repairs the replica."
                 fi
                 echo
                 echo "Full machine-readable data: \`results.csv\`. Per-run logs: \`logs/\`. Raw prometheus textfiles: \`prom/\`."

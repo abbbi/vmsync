@@ -130,6 +130,22 @@ type TargetState struct {
 	// presence of the field is the finding, and the parse decides only how
 	// the refusal is worded.
 	ReplicaIncomplete string
+	// ReplicaCommitting is the raw libvirtsync.MetadataFieldReplicaCommitting
+	// value: the disks an incremental sync started committing its copy into,
+	// with no record that the commit ended. Empty on every replica that is not
+	// in that state.
+	//
+	// The incremental counterpart of ReplicaIncomplete, and needed for the
+	// same reason: a commit that stopped part-way leaves a base holding a mix
+	// of two points in time under metadata that still describes the older
+	// one, so every other check here reads clean. The delta files such a
+	// commit leaves are what OverlayPresent sees, but only as files beside
+	// the disks. This record is what says that the disks themselves may be
+	// mixed, and it is still there when somebody has removed those files.
+	//
+	// Raw for the reason ReplicaIncomplete is: the presence of the field is
+	// the finding.
+	ReplicaCommitting string
 	// SourceStoppedAtSync records that the SOURCE domain was already shut
 	// off when the checkpoint behind this replica was taken.
 	//
@@ -479,6 +495,11 @@ func evidenceProblems(st TargetState) []string {
 	if st.ReplicaIncomplete != "" {
 		problems = append(problems, replicaIncompleteProblem(st.ReplicaIncomplete))
 	}
+	// Next to it for the same reason: the checks below describe the replica
+	// as it was before this commit started.
+	if st.ReplicaCommitting != "" {
+		problems = append(problems, replicaCommittingProblem(st.ReplicaCommitting))
+	}
 	if !st.DisksPresent {
 		problems = append(problems, "one or more disk files are missing from the target host")
 	}
@@ -570,6 +591,19 @@ func replicaIncompleteProblem(raw string) string {
 			ReplicaReplacedSuffix)
 	}
 	return b.String()
+}
+
+// replicaCommittingProblem words the refusal for a replica an incremental sync
+// started committing into, with no record that the commit ended.
+//
+// It says what the disks may hold and which metadata still describes the
+// older state, because every other check on such a domain reads healthy and
+// the refusal would otherwise look spurious. It names both ways out: the next
+// sync, which finishes that commit and needs the source to run at all, and
+// the runbook entry for when the source is gone.
+func replicaCommittingProblem(raw string) string {
+	return fmt.Sprintf("a commit into this replica's disks was STARTED and never recorded as ended (%s=%q) -- so those disk files may hold a mix of two points in time, while last_checkpoint and last_sync_timestamp on this domain still describe the replica as it was before that commit. With the source there, the next sync finishes that commit by itself, from the delta files beside the disks, before it copies anything. If the source is gone, read \"A commit that was interrupted\" in docs/RUNBOOK.md before overriding this: those files complete the disks by hand",
+		FieldReplicaCommitting, raw)
 }
 
 // computeDataLoss measures the window from the point the replica's contents
@@ -681,6 +715,9 @@ const (
 	FieldReplicaWrittenAt = "replica_written_at"
 	// Mirrors libvirtsync.MetadataFieldPendingCheckpoint; same pinning.
 	FieldPendingCheckpoint = "pending_checkpoint"
+	// Mirrors libvirtsync.MetadataFieldReplicaCommitting; same pinning. The
+	// disks a commit was started into and never recorded as ended.
+	FieldReplicaCommitting = "replica_committing"
 	// Mirrors libvirtsync.MetadataFieldReplicaIncomplete; same pinning. This
 	// is the field a full copy arms before it starts destroying the replica
 	// that is there, and the only one that contradicts the rest of the
@@ -813,6 +850,7 @@ func AssessInvert(st PairState) (InvertPlan, error) {
 			FieldLastSync,
 			FieldReplicaWrittenAt,
 			FieldPendingCheckpoint,
+			FieldReplicaCommitting,
 			// A copy interrupted while this domain was the SOURCE has
 			// nothing to say about it as a target, and left standing it
 			// would refuse the promotion of a replica that is about to be
@@ -865,6 +903,7 @@ func AssessInvert(st PairState) (InvertPlan, error) {
 			FieldLastSync,
 			FieldReplicaWrittenAt,
 			FieldPendingCheckpoint,
+			FieldReplicaCommitting,
 			// This domain is the primary now. A record of a copy that was
 			// being written INTO it, back when it was somebody's replica,
 			// would be inherited onto its own future targets by

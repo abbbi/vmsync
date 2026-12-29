@@ -177,6 +177,55 @@ func RemotePathExists(ctx context.Context, runner interface {
 	}
 }
 
+// RemoteImageHeldForWriting reports whether another process on the remote
+// host has the qcow2 image at p open for writing: a `qemu-img commit` into
+// it, a running guest, a writable export.
+//
+// qemu says so itself, through the lock it takes on every image it opens:
+// `qemu-img info` refuses an image somebody else is writing, and
+// `qemu-img info -U` reads it regardless. An image that only opens with -U is
+// therefore held by a writer. Nothing else is inferred, and in particular not
+// from qemu's message, which this never reads: the two exit codes decide.
+//
+// An image that opens neither way is reported as NOT held. It is missing or
+// unreadable, which is a different finding, and the caller's own look at the
+// file is what names it.
+//
+// The command exits 0 whichever branch it took, like RemotePathExists and
+// for the same reason: an error from Run then only ever means the check
+// could not be made, and that must never read as "nobody is writing".
+//
+// What it cannot see: storage that accepts qemu's locks without enforcing
+// them between processes. A writer there looks like no writer.
+//
+// ASK ONLY WHERE NOTHING ELSE CAN BE OPENING THE IMAGE. The first look holds
+// qemu's lock for as long as it lasts, as any reader does, and a writer that
+// opens the image in that moment is refused. A sync asks under the run lock
+// of the target, which no other sync or promotion of that replica can hold
+// at the same time.
+func RemoteImageHeldForWriting(ctx context.Context, runner interface {
+	Run(context.Context, string) (string, error)
+}, p string) (bool, error) {
+	const freeMarker = "VMSYNC_IMAGE_FREE"
+	const heldMarker = "VMSYNC_IMAGE_HELD"
+	const unreadableMarker = "VMSYNC_IMAGE_UNREADABLE"
+	q := ShQuote(p)
+	cmd := fmt.Sprintf("if qemu-img info %s >/dev/null 2>&1; then echo %s; elif qemu-img info -U %s >/dev/null 2>&1; then echo %s; else echo %s; fi",
+		q, freeMarker, q, heldMarker, unreadableMarker)
+	out, err := runner.Run(ctx, cmd)
+	if err != nil {
+		return false, fmt.Errorf("check whether %s is open for writing: %w", p, err)
+	}
+	switch strings.TrimSpace(out) {
+	case heldMarker:
+		return true, nil
+	case freeMarker, unreadableMarker:
+		return false, nil
+	default:
+		return false, fmt.Errorf("check whether %s is open for writing: unexpected output %q", p, out)
+	}
+}
+
 func SetTargetPath(targetDiskPath string, diskPath string) string {
 	var targetPath string
 	if targetDiskPath != "" {

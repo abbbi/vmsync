@@ -189,6 +189,8 @@ const (
 	FieldReplicaWrittenAt = "replica_written_at"
 	// Mirrors libvirtsync.MetadataFieldPendingCheckpoint; same pinning.
 	FieldPendingCheckpoint = "pending_checkpoint"
+	// Mirrors libvirtsync.MetadataFieldReplicaCommitting; same pinning.
+	FieldReplicaCommitting = "replica_committing"
 	// Mirrors libvirtsync.MetadataFieldReplicaIncomplete; same pinning. A
 	// restore is one of the operations that arms it: between staging and
 	// swapping, this replica's disks are being replaced wholesale.
@@ -432,6 +434,11 @@ func MetadataPlan(s Status, r Provenance) (updates map[string]string, removals [
 	// orphaned checkpoint to delete -- and the checkpoint it names may be
 	// perfectly valid.
 	removals = append(removals, FieldPendingCheckpoint)
+	// A restore replaces every disk with the restore point's own copy, so a
+	// commit that was started into the disks it replaced has nothing left to
+	// describe. Left in place it would refuse the promotion of the replica
+	// that was just restored.
+	removals = append(removals, FieldReplicaCommitting)
 	// A restore replaces the replica's contents wholesale, so a verify
 	// failure recorded against the contents it just discarded no longer
 	// describes this replica. Left in place it would refuse every later sync

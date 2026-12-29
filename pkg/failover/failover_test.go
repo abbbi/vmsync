@@ -885,6 +885,101 @@ func TestInversionStripsAnInterruptedCopyFromBothEnds(t *testing.T) {
 	}
 }
 
+// The gate for a commit that was started and never recorded as ended.
+//
+// The fixture is the healthy target with nothing else spoiled, and no delta
+// file beside its disks. That is what such a replica looks like once a later
+// sync has failed and removed the file: every other check reads clean while a
+// base holds a mix of two points in time. Remove the branch and the first
+// promotion below succeeds.
+func TestACommitNeverRecordedAsEndedRefusesPromotion(t *testing.T) {
+	st := healthyTarget()
+	st.ReplicaCommitting = "vda,vdb"
+
+	// The control: without the field the same target is promoted, so the
+	// refusal below can only have come from the field.
+	if _, err := AssessPromote(healthyTarget(), PromoteOptions{Mode: ModeForced, NowUnix: nowUnix}); err != nil {
+		t.Fatalf("the healthy control was refused: %v", err)
+	}
+
+	_, err := AssessPromote(st, PromoteOptions{Mode: ModeForced, NowUnix: nowUnix})
+	if err == nil {
+		t.Fatal("a replica whose commit was never recorded as ended was promoted with no override")
+	}
+	// What an operator needs from it: which record, which disks, what the
+	// disks may hold, that the next sync puts it right by itself, and where
+	// the way out without the source is written.
+	for _, want := range []string{FieldReplicaCommitting, `"vda,vdb"`, "mix of two points in time", "the next sync finishes that commit", "docs/RUNBOOK.md"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal = %q, want it to contain %q", err, want)
+		}
+	}
+
+	// An evidence problem like the others: the override goes through, says
+	// what it overrode, and reports no window, since last_checkpoint describes
+	// the replica as it was before that commit.
+	plan, err := AssessPromote(st, PromoteOptions{Mode: ModeForced, Force: true, NowUnix: nowUnix})
+	if err != nil {
+		t.Fatalf("force was refused: %v -- with the source gone an operator may knowingly boot this copy rather than nothing", err)
+	}
+	if plan.DataLoss.Known {
+		t.Errorf("a forced promotion past an unaccounted commit reported a data-loss window of %s", plan.DataLoss)
+	}
+	if !strings.Contains(strings.Join(plan.Notes, "; "), "never recorded as ended") {
+		t.Errorf("notes = %v, want the commit named among what was overridden", plan.Notes)
+	}
+}
+
+// The two records that say "these disks are not what the metadata describes"
+// come first and together, ahead of the checks whose answers they put in
+// doubt.
+func TestTheDiskRecordsLeadTheEvidenceProblems(t *testing.T) {
+	st := healthyTarget()
+	st.ReplicaIncomplete = "verb=reinit,at=1758441600,action=9f3c,host=hv-a,aside=1758441600"
+	st.ReplicaCommitting = "vda"
+	st.FailureCount = 2
+	st.OverlayPresent = true
+
+	problems := evidenceProblems(st)
+	if len(problems) != 4 {
+		t.Fatalf("evidenceProblems() found %d problems, want 4: %v", len(problems), problems)
+	}
+	if !strings.Contains(problems[0], "full copy") {
+		t.Errorf("first problem = %q, want the interrupted full copy", problems[0])
+	}
+	if !strings.Contains(problems[1], "a commit into this replica's disks") {
+		t.Errorf("second problem = %q, want the commit never recorded as ended", problems[1])
+	}
+}
+
+// An inversion must not carry the record onto either end, for the reasons
+// given above for an interrupted full copy.
+func TestInversionStripsTheCommitRecordFromBothEnds(t *testing.T) {
+	plan, err := AssessInvert(PairState{
+		OldSource: DomainEnd{Host: "prod01", Domain: "web01", Role: RoleSource,
+			ReplicaTargets: []string{"dr01:web01"}},
+		Promoted: DomainEnd{Host: "dr01", Domain: "web01", Role: RolePromoted,
+			ReplicaSource: "prod01:web01"},
+	})
+	if err != nil {
+		t.Fatalf("AssessInvert: %v", err)
+	}
+	for name, list := range map[string][]string{
+		"NewTargetRemovals": plan.NewTargetRemovals,
+		"NewSourceRemovals": plan.NewSourceRemovals,
+	} {
+		found := false
+		for _, f := range list {
+			if f == FieldReplicaCommitting {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s does not strip %s", name, FieldReplicaCommitting)
+		}
+	}
+}
+
 // TestAssessInvertAfterATidyShutdown is the lockout this whole trace exists to
 // prevent, and it is worth stating as a scenario rather than a table row.
 //

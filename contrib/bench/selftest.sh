@@ -4206,6 +4206,19 @@ eval "$(extract "$BENCH" stop_signal_run_pid)"
 eval "$(extract "$BENCH" stop_signal_send)"
 eval "$(extract "$BENCH" stop_signal_after_copy)"
 eval "$(extract "$BENCH" stop_signal_ended_clean)"
+eval "$(extract "$BENCH" stop_signal_kill_at_commit)"
+eval "$(extract "$BENCH" stop_signal_commit_over)"
+eval "$(extract "$BENCH" stop_signal_disk_ahead)"
+eval "$(extract "$BENCH" stop_signal_record_names)"
+eval "$(extract "$BENCH" stop_signal_replica_state)"
+eval "$(extract "$BENCH" stop_signal_killed_in_commit)"
+eval "$(extract "$BENCH" stop_signal_delta_patterns)"
+eval "$(extract "$BENCH" stop_signal_delta_files)"
+eval "$(extract "$BENCH" stop_signal_remove_delta_files)"
+eval "$(extract "$BENCH" stop_signal_plant_delta_file)"
+eval "$(extract "$BENCH" stop_signal_hold_begin)"
+eval "$(extract "$BENCH" stop_signal_hold_alive)"
+eval "$(extract "$BENCH" stop_signal_hold_end)"
 eval "$(extract "$BENCH" frozen_start_left_clean)"
 eval "$(extract "$BENCH" frozen_start_guest_state)"
 eval "$(extract "$BENCH" stage_stop_signal)"
@@ -4393,9 +4406,395 @@ check "it looks a hundred times a second: what it waits for lasts a moment" 1 \
 check "the watcher gives up on a run that never completes" 1 \
 	"$(printf '%s\n' "$s33_copy_code" | grep -c 'while \[ \$i -lt 60000 \]; do$')"
 unset s33_copy_code
+
+# THE KILL OF 33f: SIGKILL, once, when the run says that it commits.
+s33_commits='2026/12/28 10:00:03 INFO Committing changes to base image=/r/vda.qcow2 disk=vda'
+# s33_killer PROM -- that watcher, under the shell options bench.sh runs with
+s33_killer() {
+	(
+		set -euo pipefail
+		stop_signal_kill_at_commit "$s33_log" "$1"
+	) &
+}
+# s33_kill PROM LINE... -- how the watcher ended and what it asked to be sent,
+# a moment after it asked for something, or half a second after it was started
+# on a log of those lines. It ends by itself (0) once its work is done, and is
+# ended here (143) while it still waits.
+s33_kill() {
+	local prom="$1" pid n=0 rc
+	shift
+	: >"$s33_killed"
+	printf '%s\n' "$@" >"$s33_log"
+	s33_killer "$prom"
+	pid=$!
+	until [ -s "$s33_killed" ] || [ "$n" -ge 25 ]; do
+		sleep 0.02
+		n=$((n + 1))
+	done
+	# A moment more: a watcher that went on after its kill would send another.
+	sleep 0.1
+	builtin kill "$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	rc=$?
+	printf '%s|%s' "$rc" "$(tr '\n' ';' <"$s33_killed")"
+}
+check "a run that says it commits is killed once, with the signal no cleanup answers, and the watcher is done" "0|-KILL $s33_run;" \
+	"$(s33_kill "$s33_mine" "${s33_reads}vda" "${s33_complete}vda" "$s33_commits")"
+check "a run that commits two disks is killed at the first" "0|-KILL $s33_run;" \
+	"$(s33_kill "$s33_mine" "$s33_commits" "${s33_commits//vda/vdb}")"
+check "one that has not said it commits is not killed, and is still watched" "143|" \
+	"$(s33_kill "$s33_mine" "${s33_reads}vda" "${s33_complete}vda")"
+check "nor is one that says it is NOT committing" "143|" \
+	"$(s33_kill "$s33_mine" '2026/12/28 10:00:03 WARNING not committing: some disks did not produce a verified delta')"
+check "no run that names the metrics file: nothing is killed, and the watcher is done" "0|" \
+	"$(s33_kill "$s33_prom/stop-signal.absent.prom" "$s33_commits")"
+check "a kill that could not be sent ends the watcher in order, under the bench's own shell options" "0|-KILL $s33_run;" \
+	"$(S33_KILL=gone s33_kill "$s33_mine" "$s33_commits")"
+: >"$s33_killed"
+rm -f "$s33_log"
+s33_killer "$s33_mine"
+s33_watch=$!
+sleep 0.3
+check "a run that has no log yet is waited for" "" "$(cat "$s33_killed")"
+echo "$s33_commits" >"$s33_log"
+s33_ended "$s33_watch"
+check "and killed once its log says it commits" "-KILL $s33_run;" "$(tr '\n' ';' <"$s33_killed")"
+s33_kill_code="$(extract "$BENCH" stop_signal_kill_at_commit | grep -v '^[[:space:]]*#')"
+check "it looks a hundred times a second: a commit can be over in less" 1 \
+	"$(printf '%s\n' "$s33_kill_code" | grep -c '^		sleep 0.01$')"
+check "the watcher gives up on a run that never commits" 1 \
+	"$(printf '%s\n' "$s33_kill_code" | grep -c 'while \[ \$i -lt 60000 \]; do$')"
+unset s33_kill_code s33_commits
+unset -f s33_kill s33_killer
 unset -f s33_copy s33_copier s33_ended kill
 s33_end "$s33_run" "$s33_second" "$s33_near" "$s33_not"
 unset s33_run s33_second s33_near s33_not s33_mine s33_watch s33_killed s33_out s33_says s33_reads s33_complete
+
+# WHICH DISKS A COMMIT RECORD NAMES.
+# s33_names RECORD DEV -- what stop_signal_record_names answers
+s33_names() {
+	local rc=0
+	stop_signal_record_names "$1" "$2" || rc=$?
+	echo "$rc"
+}
+check "a record names the disk it lists" 0 "$(s33_names vda vda)"
+check "and each of several" "0 0 0" "$(s33_names vda,vdb,vdc vda) $(s33_names vda,vdb,vdc vdb) $(s33_names vda,vdb,vdc vdc)"
+check "it does not name a disk whose name only begins or ends like one it lists" "1 1 1" \
+	"$(s33_names vdaa,vdb vda) $(s33_names xvda vda) $(s33_names vda vd)"
+check "an empty record names no disk" 1 "$(s33_names "" vda)"
+unset -f s33_names
+
+# IS A DISK OF THE REPLICA NEWER THAN THE TIME ON RECORD FOR IT. Played: the
+# replica records S33_STAMPS, the source has the disks S33_DEVS, each at
+# /r/<dev>.qcow2 on the target, and the target says each file's time out of
+# $s33_times, with the carriage return a remote shell can end a line with.
+# Anything else it is asked is noted in $s33_odd, and whatever the function
+# says beside its answer in $s33_noise.
+TARGET_URI=qemu+ssh://root@target/system
+TARGET_DOMAIN=s33-tgt
+TARGET_HOST=target
+s33_times="$WORK/s33-times"
+s33_odd="$WORK/s33-odd"
+s33_noise="$WORK/s33-noise"
+: >"$s33_noise"
+vmsync_meta_field() { [ "$1 $2 $3" != "$TARGET_URI $TARGET_DOMAIN replica_written_at" ] || printf '%s' "${S33_STAMPS-vda=100,vdb=200}"; }
+source_qcow_devs() { printf '%s\n' ${S33_DEVS-vda vdb}; }
+disk_source_path() {
+	[ "${S33_NOPATH:-no}" = no ] || return 1
+	[ "$1 $2" != "$TARGET_URI $TARGET_DOMAIN" ] || printf '/r/%s.qcow2' "$3"
+}
+ssh_host_cmd() {
+	if [ "$#" != 5 ] || [ "$1 $2 $3 $4" != "$TARGET_HOST stat -c %Y" ]; then
+		echo "asked: $*" >>"$s33_odd"
+		return 1
+	fi
+	[ "${S33_UNREACHABLE:-no}" = no ] || return 255
+	sed -n "s|^$5 \(.*\)\$|\1\r|p" "$s33_times"
+}
+# s33_ahead FILE-AND-TIME... -- what stop_signal_disk_ahead says, and how it
+# ends, for a target with those files, under the bench's own shell options
+s33_ahead() {
+	printf '%s\n' "$@" >"$s33_times"
+	(
+		set -euo pipefail
+		stop_signal_disk_ahead
+	) 2>>"$s33_noise"
+	echo "|$?"
+}
+check "no disk is ahead of the time on record for it" "|0" "$(s33_ahead "/r/vda.qcow2 100" "/r/vdb.qcow2 200")"
+check "a disk whose file is newer is" "vdb|0" "$(s33_ahead "/r/vda.qcow2 100" "/r/vdb.qcow2 201")"
+check "of two, the first is said" "vda|0" "$(s33_ahead "/r/vda.qcow2 101" "/r/vdb.qcow2 201")"
+check "an older file is not ahead" "|0" "$(s33_ahead "/r/vda.qcow2 99" "/r/vdb.qcow2 199")"
+check "each disk is held against its own time: a file newer than another disk's time is not ahead" "|0" \
+	"$(s33_ahead "/r/vda.qcow2 100" "/r/vdb.qcow2 150")"
+check "a disk the replica records no time for is not judged" "|0" \
+	"$(S33_STAMPS="vda=100" s33_ahead "/r/vda.qcow2 100" "/r/vdb.qcow2 999")"
+check "nor one whose recorded time is not a number" "|0" \
+	"$(S33_STAMPS="vda=soon,vdb=200" s33_ahead "/r/vda.qcow2 999" "/r/vdb.qcow2 200")"
+check "a disk is not given the time of one whose name only begins like its own" "|0" \
+	"$(S33_DEVS="vd" S33_STAMPS="vda=100" s33_ahead "/r/vd.qcow2 999")"
+check "a file whose time the target does not say is not ahead" "|0" "$(s33_ahead "/r/vdb.qcow2 200")"
+check "a replica that records no time at all: nothing is ahead" "|0" \
+	"$(S33_STAMPS="" s33_ahead "/r/vda.qcow2 999" "/r/vdb.qcow2 999")"
+check "a source whose disks cannot be listed: nothing is ahead, and the stage goes on" "|0" \
+	"$(S33_DEVS="" s33_ahead "/r/vda.qcow2 999")"
+check "a disk whose file on the target cannot be found out: nothing is ahead, and the stage goes on" "|0" \
+	"$(S33_NOPATH=yes s33_ahead "/r/vda.qcow2 999" "/r/vdb.qcow2 999")"
+check "a target that cannot be asked: nothing is ahead, and the stage goes on" "|0" \
+	"$(S33_UNREACHABLE=yes s33_ahead "/r/vda.qcow2 999" "/r/vdb.qcow2 999")"
+check "the target is asked for the time of a disk file, and for nothing else" "" "$(cat "$s33_odd" 2>/dev/null)"
+check "and whatever was missing, the function said nothing beside its answer" "" "$(cat "$s33_noise")"
+unset -f s33_ahead source_qcow_devs
+unset s33_times s33_odd
+
+# HAS THE COMMIT A KILLED RUN LEFT ENDED. Played: the target lists a qemu-img
+# that commits into S33_COMMITS_INTO the first S33_COMMITS_FOR times it is
+# asked, and none after that. Every question is noted, and every wait.
+s33_asked="$WORK/s33-asked"
+s33_slept="$WORK/s33-slept"
+target_disk_paths() { printf '%s\n' ${S33_PATHS-/r/vda.qcow2 /r/vdb.qcow2}; }
+ssh_host_cmd() {
+	echo "$*" >>"$s33_asked"
+	[ "$(wc -l <"$s33_asked")" -gt "${S33_COMMITS_FOR:-0}" ] ||
+		printf '4242 qemu-img commit -b %s %s_vmsync-cpt-1\n' "${S33_COMMITS_INTO:-/r/vdb.qcow2}" "${S33_COMMITS_INTO:-/r/vdb.qcow2}"
+}
+sleep() { echo "$1" >>"$s33_slept"; }
+# s33_over -- how stop_signal_commit_over ended, how often it asked the target
+# and how often it waited, under the bench's own shell options
+s33_over() {
+	: >"$s33_asked"
+	: >"$s33_slept"
+	(
+		set -euo pipefail
+		stop_signal_commit_over
+	)
+	printf '%s|asked %s|waited %s' "$?" "$(wc -l <"$s33_asked" | tr -d ' ')" "$(wc -l <"$s33_slept" | tr -d ' ')"
+}
+check "no qemu-img on the target: it does not wait" "0|asked 1|waited 0" "$(s33_over)"
+check "one that commits into a disk of the replica is waited for until it is gone" "0|asked 4|waited 3" "$(S33_COMMITS_FOR=3 s33_over)"
+check "a second at a time" "1 1 1" "$(S33_COMMITS_FOR=3 s33_over >/dev/null; tr '\n' ' ' <"$s33_slept" | sed 's/ $//')"
+check "one that commits into the disk of another replica is not waited for" "0|asked 1|waited 0" \
+	"$(S33_COMMITS_FOR=3 S33_COMMITS_INTO=/r/other.qcow2 s33_over)"
+check "a commit that never ends is given up on after two minutes, and the stage goes on" "0|asked 120|waited 120" \
+	"$(S33_COMMITS_FOR=1000 s33_over)"
+check "a replica whose disks cannot be listed is not waited for" "0|asked 1|waited 0" \
+	"$(S33_PATHS="" S33_COMMITS_FOR=3 s33_over)"
+check "the target is asked for its qemu-img processes by name, with their command lines" \
+	"$TARGET_HOST pgrep -a -x qemu-img || true" "$(s33_over >/dev/null; cat "$s33_asked")"
+unset -f s33_over sleep
+
+# WHAT A SYNC THAT STANDS DOWN HAS TO LEAVE AS IT FOUND IT. Played: the
+# replica's two records, and a target that answers with three files.
+vmsync_meta_field() {
+	case "$1 $2 $3" in
+	"$TARGET_URI $TARGET_DOMAIN replica_committing") printf '%s' "${S33_RECORD-vdb}" ;;
+	"$TARGET_URI $TARGET_DOMAIN replica_written_at") printf '%s' "${S33_STAMPS-vda=100,vdb=200}" ;;
+	esac
+}
+ssh_host_cmd() {
+	echo "$*" >"$s33_asked"
+	printf '%s\n' "/r/vda.qcow2 4096 100" "/r/vdb.qcow2 8192 207" "/r/vdb.qcow2_vmsync-cpt-1 512 205"
+}
+check "it is the record of the commit, the recorded times, and each disk file and delta with its size and its time" \
+	"vdb|vda=100,vdb=200|/r/vda.qcow2 4096 100;/r/vdb.qcow2 8192 207;/r/vdb.qcow2_vmsync-cpt-1 512 205;" \
+	"$(set -euo pipefail; stop_signal_replica_state)"
+check "the target is asked about every disk file, and about whatever is named like a delta beside it" \
+	"$TARGET_HOST stat -c '%n %s %Y'  '/r/vda.qcow2' '/r/vda.qcow2'_* '/r/vdb.qcow2' '/r/vdb.qcow2'_*" \
+	"$(stop_signal_replica_state >/dev/null; cat "$s33_asked")"
+check "a replica whose disks cannot be listed: the two records, and the target is not asked" "vdb|vda=100,vdb=200||not asked" \
+	"$(rm -f "$s33_asked"; S33_PATHS="" stop_signal_replica_state; [ -e "$s33_asked" ] || echo "|not asked")"
+# And what a target makes of that question, asked of this machine: a disk
+# file, a delta beside it, and a file beside it that is neither.
+s33_r="$WORK/s33-r"
+mkdir -p "$s33_r"
+printf 'base' >"$s33_r/vda.qcow2"
+printf 'delta!' >"$s33_r/vda.qcow2_vmsync-cpt-1"
+printf 'aside' >"$s33_r/vda.qcow2.vmsync-replaced-1"
+touch -d @1700000000 "$s33_r/vda.qcow2"
+touch -d @1700000007 "$s33_r/vda.qcow2_vmsync-cpt-1"
+ssh_host_cmd() {
+	shift
+	sh -c "$*"
+}
+check "a disk file and its delta are listed with their sizes and times, and a file beside them that is neither is not" \
+	"vdb|vda=100,vdb=200|$s33_r/vda.qcow2 4 1700000000;$s33_r/vda.qcow2_vmsync-cpt-1 6 1700000007;" \
+	"$(S33_PATHS="$s33_r/vda.qcow2" stop_signal_replica_state)"
+rm -f "$s33_r/vda.qcow2_vmsync-cpt-1"
+: >"$s33_noise"
+check "a disk file with no delta beside it is listed alone: the function ends in order under the bench's own shell options, and says nothing else" \
+	"vdb|vda=100,vdb=200|$s33_r/vda.qcow2 4 1700000000;|0|" \
+	"$( (set -euo pipefail; S33_PATHS="$s33_r/vda.qcow2" stop_signal_replica_state) 2>"$s33_noise"; echo "|$?|$(cat "$s33_noise")")"
+
+# THE DELTA FILES BESIDE THE REPLICA'S DISKS: found, removed and planted on
+# this machine. One disk has none, a second has two, of two chains of
+# checkpoints, and a third is not there at all.
+printf 'base' >"$s33_r/vdb.qcow2"
+printf 'delta!' >"$s33_r/vdb.qcow2_vmsync-cpt-2612281445-2fac-000007"
+printf 'older' >"$s33_r/vdb.qcow2_vmsync-cpt-2501010000-9abc-000001"
+printf 'other' >"$s33_r/vdb.qcow2_other"
+s33_three="$s33_r/vda.qcow2 $s33_r/vdb.qcow2 $s33_r/vdc.qcow2"
+check "one pattern for each disk of the replica: the disk's own name, quoted, and after it what the name of a delta file goes on with" \
+	" '/r/vda.qcow2'_vmsync-cpt-* '/r/vdb.qcow2'_vmsync-cpt-*" "$(stop_signal_delta_patterns)"
+check "a replica whose disks cannot be listed has no pattern" "" "$(S33_PATHS="" stop_signal_delta_patterns)"
+check "the delta files beside the disks are listed on one line: not a disk file, not a disk that was set aside, not a file that is named otherwise" \
+	"$s33_r/vdb.qcow2_vmsync-cpt-2501010000-9abc-000001 $s33_r/vdb.qcow2_vmsync-cpt-2612281445-2fac-000007" \
+	"$(S33_PATHS="$s33_three" stop_signal_delta_files)"
+: >"$s33_noise"
+check "a replica with no delta file: nothing, the function ends in order under the bench's own shell options, and says nothing else" "|0|" \
+	"$( (set -euo pipefail; S33_PATHS="$s33_r/vda.qcow2 $s33_r/vdc.qcow2" stop_signal_delta_files) 2>"$s33_noise"; echo "|$?|$(cat "$s33_noise")")"
+check "a replica whose disks cannot be listed: nothing, and the target is not asked" "not asked" \
+	"$(rm -f "$s33_asked"; ssh_host_cmd() { echo "$*" >"$s33_asked"; }; S33_PATHS="" stop_signal_delta_files; [ -e "$s33_asked" ] || echo "not asked")"
+check "the target is asked for them by the patterns, and by nothing wider" "$TARGET_HOST ls -d  '/r/vda.qcow2'_vmsync-cpt-* '/r/vdb.qcow2'_vmsync-cpt-*" \
+	"$(ssh_host_cmd() { echo "$*" >"$s33_asked"; }; stop_signal_delta_files >/dev/null; cat "$s33_asked")"
+check "removing them takes away the delta files of every disk, and nothing else" \
+	"vda.qcow2 vda.qcow2.vmsync-replaced-1 vdb.qcow2 vdb.qcow2_other" \
+	"$(S33_PATHS="$s33_three" stop_signal_remove_delta_files; cd "$s33_r" && echo *)"
+: >"$s33_noise"
+check "with none left it still ends in order, and says nothing" "|0|" \
+	"$( (set -euo pipefail; S33_PATHS="$s33_three" stop_signal_remove_delta_files) 2>"$s33_noise"; echo "|$?|$(cat "$s33_noise")")"
+check "a replica whose disks cannot be listed: the target is not asked to remove anything" "not asked" \
+	"$(rm -f "$s33_asked"; ssh_host_cmd() { echo "$*" >"$s33_asked"; }; S33_PATHS="" stop_signal_remove_delta_files; [ -e "$s33_asked" ] || echo "not asked")"
+check "the target is asked to remove what the patterns match, and nothing wider" "$TARGET_HOST rm -f  '/r/vda.qcow2'_vmsync-cpt-* '/r/vdb.qcow2'_vmsync-cpt-*" \
+	"$(ssh_host_cmd() { echo "$*" >"$s33_asked"; }; stop_signal_remove_delta_files; cat "$s33_asked")"
+check "a planted file is empty, sits beside the disk it is given, and is named as a delta file is" \
+	"0 $s33_r/vda.qcow2_vmsync-cpt-bench-planted" \
+	"$(stop_signal_plant_delta_file "$s33_r/vda.qcow2"; stat -c '%s %n' "$s33_r"/vda.qcow2_* 2>/dev/null)"
+check "so it is one of the delta files the stage finds, and the only one now" "$s33_r/vda.qcow2_vmsync-cpt-bench-planted" \
+	"$(S33_PATHS="$s33_three" stop_signal_delta_files)"
+check "planting says nothing" "" "$(stop_signal_plant_delta_file "$s33_r/vda.qcow2" 2>&1)"
+check "what a target says while it removes or plants is not passed on" "" \
+	"$(ssh_host_cmd() { echo said; echo warned >&2; }; stop_signal_remove_delta_files 2>&1; stop_signal_plant_delta_file /r/vda.qcow2 2>&1)"
+check "nor is what it warns of while it lists" "/r/vdb.qcow2_vmsync-cpt-1" \
+	"$(ssh_host_cmd() { echo /r/vdb.qcow2_vmsync-cpt-1; echo warned >&2; }; stop_signal_delta_files 2>&1)"
+check "a target that answers none of the three does not end the stage" "went on" \
+	"$( (set -euo pipefail; ssh_host_cmd() { return 1; }; stop_signal_plant_delta_file /nowhere/x; stop_signal_remove_delta_files; stop_signal_delta_files; echo "went on") 2>&1)"
+unset s33_r s33_noise s33_three
+unset -f target_disk_paths
+
+# THE WRITER OF 33g, with qemu-nbd played by a process that does nothing and
+# names the socket in its command line, as qemu-nbd does. Everything else is
+# what the target would run, on this machine, and what it says ends with the
+# carriage return a remote shell's lines can end with.
+#
+# Each start and each end of the writer is made in a shell of its own, so that
+# a version of these functions which bash refuses to go on with fails a check
+# here and does not end the self-test.
+#
+# kill is noted there as it goes, and SENT ONLY TO THE PLAYED qemu-nbd, whose
+# pid is in $s33_holder. A version of these functions that has lost one of its
+# checks asks for other processes to be signalled: for the one a stale pid
+# file names, or for all of them, which is what `kill -9 -1` means. The note
+# is what shows that, and nothing is hurt by it.
+eval "$(grep '^STOP_SIGNAL_HOLD_\(SOCK\|PID\)=' "$BENCH")"
+check "the qemu-nbd of 33g has a socket and a pid file of its own on the target" \
+	"/tmp/vmsync-bench-stop-signal-hold.sock /tmp/vmsync-bench-stop-signal-hold.pid" \
+	"${STOP_SIGNAL_HOLD_SOCK:-} ${STOP_SIGNAL_HOLD_PID:-}"
+STOP_SIGNAL_HOLD_SOCK="$WORK/s33-hold.sock"
+STOP_SIGNAL_HOLD_PID="$WORK/s33-hold.pid"
+s33_holdbin="$WORK/s33-holdbin"
+s33_holdargs="$WORK/s33-holdargs"
+s33_holdkills="$WORK/s33-holdkills"
+mkdir -p "$s33_holdbin"
+cat >"$s33_holdbin/qemu-nbd" <<EOF
+#!/bin/bash
+# qemu-nbd, played: it notes what it was started with, and leaves a process
+# whose command line names the socket and whose pid is in the pid file. That
+# process ends by itself once the directory of its socket is gone, which is
+# the self-test's own: whatever becomes of the function that should end it,
+# it does not outlive the self-test.
+printf '%s\n' "\$*" >"$s33_holdargs"
+[ "\${S33_NBD:-starts}" = starts ] || exit 1
+while [ \$# -gt 0 ]; do
+	case "\$1" in
+	-k) sock="\$2" ;;
+	--pid-file) pidfile="\$2" ;;
+	esac
+	shift
+done
+if [ "\${S33_NBD:-starts}\${S33_NBD_STUBBORN:-}" = startsyes ]; then
+	bash -c 'trap "" TERM; while [ -d "\${1%/*}" ]; do sleep 0.2; done' s33-played-qemu-nbd "\$sock" >/dev/null 2>&1 &
+else
+	bash -c 'while [ -d "\${1%/*}" ]; do sleep 0.2; done' s33-played-qemu-nbd "\$sock" >/dev/null 2>&1 &
+fi
+echo \$! >"\$pidfile"
+EOF
+chmod +x "$s33_holdbin/qemu-nbd"
+s33_holder=""
+ssh_host_cmd() {
+	shift
+	PATH="$s33_holdbin:$PATH" S33_MAY_KILL="$s33_holder" sh -c "kill() { echo \"kill \$*\" >>'$s33_holdkills'; for s33_a in \"\$@\"; do [ -z \"\$S33_MAY_KILL\" ] || [ \"\$s33_a\" != \"\$S33_MAY_KILL\" ] || command kill \"\$@\"; done; }; ${S33_HOLD_SLEEP:-}$*" | sed 's/$/\r/'
+}
+# s33_gone PID -- whether that process is gone, a moment after it was ended
+s33_gone() {
+	local n=0
+	while builtin kill -0 "$1" 2>/dev/null && [ "$n" -lt 20 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	builtin kill -0 "$1" 2>/dev/null && echo there || echo gone
+}
+# s33_left -- which of the writer's two files are there
+s33_left() { ls "$STOP_SIGNAL_HOLD_SOCK" "$STOP_SIGNAL_HOLD_PID" 2>/dev/null | sed 's|.*/s33-hold\.||' | tr '\n' ' ' | sed 's/ $//'; }
+# s33_started -- the pid of the qemu-nbd that was just played, which is from
+# now on the one process the target's kill is sent to
+s33_started() { s33_holder="$(cat "$STOP_SIGNAL_HOLD_PID" 2>/dev/null)"; }
+check "before it is started the writer is not there" "no" "$(stop_signal_hold_alive)"
+(stop_signal_hold_begin /r/vdb.qcow2)
+s33_started
+: >"$STOP_SIGNAL_HOLD_SOCK"
+check "it is started detached, on the image as qcow2 and for writing, with its socket and its pid file" \
+	"--fork -f qcow2 -k $STOP_SIGNAL_HOLD_SOCK --pid-file $STOP_SIGNAL_HOLD_PID /r/vdb.qcow2" "$(cat "$s33_holdargs")"
+check "once started it is there" "yes" "$(stop_signal_hold_alive)"
+: >"$s33_holdkills"
+(stop_signal_hold_end)
+check "ending it asks it to stop first, and makes sure of it last" "kill $s33_holder|kill -9 $s33_holder" \
+	"$(sed -n -e 1p -e '$p' "$s33_holdkills" | tr '\n' '|' | sed 's/|$//')"
+check "then it is gone, and so are its socket and its pid file" "gone|no|" "$(s33_gone "$s33_holder")|$(stop_signal_hold_alive)|$(s33_left)"
+
+# A writer an earlier run of the stage left behind is not this run's: its pid
+# file must not be read as that of one that failed to start, and its socket
+# must not be in the way of one that does.
+(stop_signal_hold_begin /r/vda.qcow2)
+s33_started
+: >"$STOP_SIGNAL_HOLD_SOCK"
+(S33_NBD=fails stop_signal_hold_begin /r/vdb.qcow2)
+check "a writer that could not be started is not there, whatever an earlier one left: its files are removed first" "no|" \
+	"$(stop_signal_hold_alive)|$(s33_left)"
+builtin kill -KILL "$s33_holder" 2>/dev/null
+
+# A pid file holds a number, and the number may be anybody's by now: here it
+# is that of a process which has nothing to do with the stage. From here on
+# the target's kill is sent to nobody.
+s33_holder=""
+sleep 300 &
+s33_bystander=$!
+echo "$s33_bystander" >"$STOP_SIGNAL_HOLD_PID"
+: >"$s33_holdkills"
+check "a pid file that names another process: the writer is not there" "no" "$(stop_signal_hold_alive)"
+(stop_signal_hold_end)
+check "ending it signals nothing, and removes the file" "|" "$(cat "$s33_holdkills")|$(s33_left)"
+builtin kill -KILL "$s33_bystander" 2>/dev/null
+wait "$s33_bystander" 2>/dev/null
+for s33_bad in "" "-1" "self"; do
+	printf '%s\n' "$s33_bad" >"$STOP_SIGNAL_HOLD_PID"
+	: >"$s33_holdkills"
+	s33_was="$(stop_signal_hold_alive)"
+	(stop_signal_hold_end)
+	check "a pid file that holds '$s33_bad': no writer is there, and nothing is signalled" "no|" "$s33_was|$(cat "$s33_holdkills")"
+done
+
+# A writer that does not end when asked is waited for, then ended for good.
+# sleep is played on the target, so that the wait takes no time here.
+(S33_NBD_STUBBORN=yes stop_signal_hold_begin /r/vdb.qcow2)
+s33_started
+: >"$s33_holdkills"
+: >"$s33_slept"
+(S33_HOLD_SLEEP="sleep() { echo \"\$1\" >>'$s33_slept'; }; " stop_signal_hold_end)
+check "one that does not end when asked is waited for five times, a second each, and then killed" \
+	"1 1 1 1 1|kill -9 $s33_holder|gone" \
+	"$(tr '\n' ' ' <"$s33_slept" | sed 's/ $//')|$(tail -1 "$s33_holdkills")|$(s33_gone "$s33_holder")"
+unset -f s33_gone s33_left s33_started
+unset s33_holdbin s33_holdargs s33_holdkills s33_holder s33_bystander s33_bad s33_was s33_asked s33_slept STOP_SIGNAL_HOLD_SOCK STOP_SIGNAL_HOLD_PID
 
 # WHAT THE STAGE READS OUT OF A LOG.
 s33_two='2026/12/28 10:00:01 WARNING received stop signal number 2 while the cleanup is running: the cleanup goes on, and the run ends by itself when it is done. Stop signal number 5 forces an immediate exit that skips the rest of the cleanup signal=terminated'
@@ -4490,6 +4889,38 @@ unset s33_log s33_three s33_starts s33_told s33_exports s33_relays
 #                  stopped once its job is there, or never reached at all
 #   S33_START_SILENT_AT  the try in which the watcher writes nothing
 #   S33_AFTERSTART incr | full | fail   the sync after it
+#   S33_KILLED     recorded | other | norecord  what a run killed in its commit
+#                  has left on the replica, beside a disk that is newer than the
+#                  time on record for it: a record that names that disk, one
+#                  that names another, or none
+#   S33_KILLED_AT  1 | 2 | 3 | never    the try in which the kill leaves a disk
+#                  that is newer; in the others no disk is
+#   S33_DIRTY, S33_EXEC  yes | no       may the guest be asked to write, and
+#                  does its agent run commands
+#   S33_HOLD       yes | no | gone      the qemu-nbd of 33g: it starts and stays,
+#                  it cannot be started, or it is gone when the sync has ended
+#   S33_DURING     "RC SAID STATE"      the sync started while it holds the
+#                  disk: its exit, what it says (down | quiet), and what the
+#                  replica is after it (same | changed)
+#   S33_REPAIR     incr | full | fail | silent | kept | left  the sync after
+#                  that: fail does all that incr does and ends in failure,
+#                  silent does not say that it finished that commit, kept
+#                  leaves the record where it was, and left leaves a delta file
+#   S33_VERIFY     incr | full | fail   the sync that compares every block
+#   S33_GONE_KILLED, S33_GONE_AT        as S33_KILLED and S33_KILLED_AT, for
+#                  the second run that is killed in its commit, the one of 33h
+#   S33_GONE       "RC SAID STATE"      the sync after the delta files of that
+#                  run were removed: its exit, what it says (refused | nogone:
+#                  not that the file is gone | noadvice: not that a rebuild
+#                  repairs it | quiet), and what the replica is after it (same
+#                  | changed)
+#   S33_REBUILD    ok | fail | silent | kept | left  the rebuild after it: fail
+#                  does all that ok does and ends in failure, silent does not
+#                  say that it removed delta files, kept leaves the record,
+#                  and left leaves the file the stage planted
+#   S33_GONE_VERIFY  incr | full | fail the sync that compares every block
+#                  after that rebuild
+#   S33_AFTER_GONE incr | fail          the sync made when 33h was not staged
 #   S33_AFTER      incr | full | fail   the sync after 33a and 33b
 #   S33_KNOWN      yes | no             does this vmsync know the fault
 #   S33_STATE, S33_TARGET, S33_BUSY, S33_BASELINE  what the stage finds
@@ -4499,8 +4930,15 @@ s33_stage() {
 	rm -rf "$RUN_DIR"
 	mkdir -p "$RUN_DIR/logs"
 	local jobf="$RUN_DIR/job" cpsf="$RUN_DIR/cps" guestf="$RUN_DIR/guest" lastf="$RUN_DIR/last" watchf="$RUN_DIR/watchers" n=1 five=0 copy=0 starts=0 started=0
+	local recf="$RUN_DIR/record" aheadf="$RUN_DIR/ahead" statef="$RUN_DIR/state" holdf="$RUN_DIR/hold" didf="$RUN_DIR/did" commits=0
+	local deltaf="$RUN_DIR/deltas" gones=0
 	: >"$jobf"
 	: >"$watchf"
+	: >"$recf"
+	: >"$aheadf"
+	: >"$didf"
+	: >"$deltaf"
+	echo "vdb|vda=1,vdb=2|/r/vdb.qcow2 9 9;" >"$statef"
 	echo "vmsync-cpt-1" >"$cpsf"
 	echo thawed >"$guestf"
 	if [ "${S33_LAST:-known}" = known ]; then echo "vmsync-cpt-1" >"$lastf"; else : >"$lastf"; fi
@@ -4521,8 +4959,49 @@ s33_stage() {
 	}
 	source_job_export() { cat "$jobf"; }
 	source_own_checkpoints() { cat "$cpsf"; }
-	# The replica's record is the target domain's, and no other's.
-	vmsync_meta_field() { [ "$1 $2 $3" != "$TARGET_URI $TARGET_DOMAIN last_checkpoint" ] || cat "$lastf"; }
+	# The replica's records are the target domain's, and no other's.
+	vmsync_meta_field() {
+		case "$1 $2 $3" in
+		"$TARGET_URI $TARGET_DOMAIN last_checkpoint") cat "$lastf" ;;
+		"$TARGET_URI $TARGET_DOMAIN replica_committing") cat "$recf" ;;
+		esac
+	}
+	# What 33f and 33g ask of the guest and of the target, played. Each notes
+	# that it was asked, in order, in $didf.
+	GUEST_DIRTY="${S33_DIRTY:-yes}"
+	guest_exec_available() { [ "${S33_EXEC:-yes}" = yes ]; }
+	guest_dirty() { echo dirty >>"$didf"; }
+	stop_signal_commit_over() { echo over >>"$didf"; }
+	stop_signal_disk_ahead() {
+		echo ahead >>"$didf"
+		cat "$aheadf"
+	}
+	disk_source_path() { [ "$1 $2" != "$TARGET_URI $TARGET_DOMAIN" ] || printf '/r/%s.qcow2' "$3"; }
+	stop_signal_hold_begin() {
+		echo "begin $1" >>"$didf"
+		[ "${S33_HOLD:-yes}" = no ] || echo yes >"$holdf"
+	}
+	stop_signal_hold_alive() { cat "$holdf" 2>/dev/null || echo no; }
+	stop_signal_hold_end() {
+		echo end >>"$didf"
+		rm -f "$holdf"
+	}
+	# The state of the replica holds its delta files, as the real one lists
+	# them: a state read before they are removed is not the one read after.
+	stop_signal_replica_state() {
+		cat "$statef"
+		cat "$deltaf"
+	}
+	# The delta files beside the replica's disks, as $deltaf has them.
+	stop_signal_delta_files() { cat "$deltaf"; }
+	stop_signal_remove_delta_files() {
+		echo removed >>"$didf"
+		: >"$deltaf"
+	}
+	stop_signal_plant_delta_file() {
+		echo "plant $1" >>"$didf"
+		printf '%s_vmsync-cpt-bench-planted' "$1" >"$deltaf"
+	}
 	bench_sync_ok() { [ "$RUN_RC" = 0 ]; }
 	bench_sync_hint() { :; }
 	log_reason() { :; }
@@ -4553,6 +5032,10 @@ s33_stage() {
 	stop_signal_after_copy() {
 		printf 'watch after-copy: %s | %s | %s\n' "${1#"$RUN_DIR"/}" "${2#"$RUN_DIR"/}" "${3#"$RUN_DIR"/}" >>"$watchf"
 		printf 'sent=1\n' >"$3"
+	}
+	stop_signal_kill_at_commit() {
+		local phase="${1##*/stop-signal.}"
+		printf 'watch %s: %s | %s\n' "${phase%.log}" "${1#"$RUN_DIR"/}" "${2#"$RUN_DIR"/}" >>"$watchf"
 	}
 	# watched -- a played run that is watched lasts until its watcher has
 	# noted what it was started with: the stage ends the watcher the moment
@@ -4624,7 +5107,7 @@ s33_stage() {
 		: >"$RUN_LOG"
 		RUN_RC=0
 		case "$phase" in
-		two-signals | frozen | five-signals | after-copy | start) watched ;;
+		two-signals | frozen | five-signals | after-copy | start | commit-killed | delta-gone-killed) watched ;;
 		esac
 		case "$phase" in
 		baseline)
@@ -4740,6 +5223,130 @@ s33_stage() {
 			sed -i '/^vmsync-cpt-9$/d' "$cpsf"
 			next "${S33_AFTERSTART:-incr}"
 			;;
+		commit-killed)
+			commits=$((commits + 1))
+			echo ran >>"$didf"
+			said "INFO Committing changes to base image=/r/vdb.qcow2 disk=vdb"
+			RUN_RC=137
+			if [ "${S33_KILLED_AT:-1}" = "$commits" ]; then
+				# Killed while its commit wrote: that disk is ahead of the time
+				# on record for it, and its delta file is beside it.
+				echo vdb >"$aheadf"
+				printf '/r/vdb.qcow2_vmsync-cpt-1' >"$deltaf"
+				case "${S33_KILLED:-recorded}" in
+				recorded) echo vda,vdb >"$recf" ;;
+				other) echo vda >"$recf" ;;
+				esac
+			fi
+			;;
+		commit-running)
+			read -r rc how state <<<"${S33_DURING:-75 down same}"
+			[ "$how" != down ] || said "WARNING standing down and leaving the replica as it is: a previous run's commit is still writing it vm=s33-tgt"
+			[ "$state" != changed ] || echo "vdb|vda=1,vdb=3|/r/vdb.qcow2 9 9;" >"$statef"
+			[ "${S33_HOLD:-yes}" != gone ] || echo no >"$holdf"
+			RUN_RC="$rc"
+			;;
+		after-commit-killed)
+			# The disk that was ahead is one the finish stamps, and the kill of
+			# 33h has to put a disk ahead by itself.
+			: >"$aheadf"
+			case "${S33_REPAIR:-incr}" in
+			fail)
+				# It says and does all a sync that finishes does, and fails
+				# after that.
+				said "INFO the commit that a previous run left unfinished is finished: these disks are whole again, at that run's point in time disks=vda,vdb"
+				next fail
+				: >"$recf"
+				: >"$deltaf"
+				;;
+			silent)
+				next incr
+				: >"$recf"
+				: >"$deltaf"
+				;;
+			kept)
+				said "INFO the commit that a previous run left unfinished is finished: these disks are whole again, at that run's point in time disks=vda,vdb"
+				next incr
+				: >"$deltaf"
+				;;
+			left)
+				said "INFO the commit that a previous run left unfinished is finished: these disks are whole again, at that run's point in time disks=vda,vdb"
+				next incr
+				: >"$recf"
+				;;
+			*)
+				said "INFO the commit that a previous run left unfinished is finished: these disks are whole again, at that run's point in time disks=vda,vdb"
+				next "${S33_REPAIR:-incr}"
+				: >"$recf"
+				: >"$deltaf"
+				;;
+			esac
+			;;
+		verified-commit-killed) next "${S33_VERIFY:-incr}" ;;
+		delta-gone-killed)
+			gones=$((gones + 1))
+			echo ran >>"$didf"
+			said "INFO Committing changes to base image=/r/vdb.qcow2 disk=vdb"
+			RUN_RC=137
+			if [ "${S33_GONE_AT:-1}" = "$gones" ]; then
+				echo vdb >"$aheadf"
+				printf '/r/vdb.qcow2_vmsync-cpt-2' >"$deltaf"
+				case "${S33_GONE_KILLED:-recorded}" in
+				recorded) echo vda,vdb >"$recf" ;;
+				other) echo vda >"$recf" ;;
+				esac
+			fi
+			;;
+		delta-gone)
+			echo "sync $phase" >>"$didf"
+			read -r rc how state <<<"${S33_GONE:-1 refused same}"
+			case "$how" in
+			refused) said "ERROR sync failed error=a previous run started committing into vdb (/r/vdb.qcow2) and did not record that the commit ended, and the delta file that would finish it is gone (/r/vdb.qcow2_vmsync-cpt-2). The disks that record names may hold a mix of two points in time, and nothing on the target can complete them: rebuild this replica with -reinit (-reinit-after-failures does that on its own if it is set)" ;;
+			nogone) said "ERROR sync failed error=a previous run started committing into vdb. Nothing on the target can complete them: rebuild this replica with -reinit" ;;
+			noadvice) said "ERROR sync failed error=a previous run started committing into vdb (/r/vdb.qcow2), and the delta file that would finish it is gone (/r/vdb.qcow2_vmsync-cpt-2)." ;;
+			esac
+			[ "$state" != changed ] || echo "vdb|vda=1,vdb=3|/r/vdb.qcow2 9 9;" >"$statef"
+			RUN_RC="$rc"
+			;;
+		rebuilt-delta-gone)
+			echo "sync $phase" >>"$didf"
+			case "${S33_REBUILD:-ok}" in
+			fail)
+				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
+				: >"$recf"
+				: >"$deltaf"
+				RUN_RC=1
+				;;
+			silent)
+				next full
+				: >"$recf"
+				: >"$deltaf"
+				;;
+			kept)
+				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
+				next full
+				: >"$deltaf"
+				;;
+			left)
+				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
+				next full
+				: >"$recf"
+				;;
+			*)
+				said "INFO reinit: removed the delta files an earlier run left beside this target disk path=/r/vdb.qcow2"
+				next full
+				: >"$recf"
+				: >"$deltaf"
+				;;
+			esac
+			;;
+		verified-delta-gone) next "${S33_GONE_VERIFY:-incr}" ;;
+		after-delta-gone-killed)
+			next "${S33_AFTER_GONE:-incr}"
+			: >"$recf"
+			: >"$deltaf"
+			;;
+		rebuilt-after-commit-killed) next full ;;
 		after-*)
 			: >"$jobf"
 			sed -i '/^vmsync-cpt-9$/d' "$cpsf"
@@ -4750,11 +5357,12 @@ s33_stage() {
 	stage_stop_signal
 	awk -F, 'NR>1 && ($2 == "precondition" || $2 == "dryrun") { print $2 "=" $9 }' "$CSV"
 	sed 's/^/started /' "$watchf"
+	sed 's/^/did /' "$didf"
 }
 # s33_said LABEL -- what one check of the stage was given: 0, 1, or N/A.
 s33_said() { s33_stage | sed -n "s/^$1=//p"; }
 # s33_rows -- every check of the stage, in order
-s33_rows() { s33_stage | grep -v -e '^ran ' -e '^started ' -e '^stale ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//'; }
+s33_rows() { s33_stage | grep -v -e '^ran ' -e '^started ' -e '^stale ' -e '^did ' | sed 's/^.*=//' | tr '\n' ' ' | sed 's/ $//'; }
 # s33_runs -- the syncs the stage made, in order
 s33_runs() { s33_stage | grep '^ran ' | tr '\n' '|' | sed 's/|$//'; }
 TAMPER_DISK_DEV=vda
@@ -4762,19 +5370,26 @@ SOURCE_URI=qemu:///system
 TARGET_URI=qemu+ssh://root@target/system
 SOURCE_DOMAIN=s33
 TARGET_DOMAIN=s33-tgt
+TARGET_HOST=target
 CONF=/etc/bench.conf
 
-check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
-check "with one run under each hold and two that are not held, each followed by an ordinary sync" \
-	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast|ran start: |ran after-start: -verify=fast" \
+# The run that is killed in its commit is tried a counted number of times. A
+# loop that did not count would never end where no try lands, and every check
+# below that plays such a stage would wait for it: so the count is read here,
+# before any of them runs.
+check "each try at a run killed in its commit is counted, and there are three at the most" "1 1" \
+	"$(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^		try=\$((try + 1))$') $(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^	while \[ "\$try" -lt 3 \]; do$')"
+check "a correct vmsync on a guest that freezes passes every check" "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" "$(s33_rows)"
+check "with one run under each hold and three that are not held, each followed by an ordinary sync, and the last by one that compares every block" \
+	"ran baseline: |ran two-signals: -test=stall-after-backup-start|ran after-two-signals: -verify=fast|ran frozen: -test=slow-backup-start|ran after-frozen: -verify=fast|ran five-signals: -test=stall-after-backup-start|ran after-five-signals: -verify=fast|ran after-copy: |ran after-after-copy: -verify=fast|ran start: |ran after-start: -verify=fast|ran commit-killed: |ran commit-running: |ran after-commit-killed: |ran verified-commit-killed: -verify=full|ran delta-gone-killed: |ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full" \
 	"$(s33_runs)"
 check "each watcher reads the log and names the metrics file of the run it is for" \
-	"started watch two-signals: logs/stop-signal.two-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.two-signals.prom | 2 | stop-signal.sent|started watch frozen: logs/stop-signal.frozen.log | TEST FAULT slow-backup-start | prom/stop-signal.frozen.prom | 2 | stop-signal.sent|started watch five-signals: logs/stop-signal.five-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.five-signals.prom | 5 | stop-signal.sent|started watch after-copy: logs/stop-signal.after-copy.log | prom/stop-signal.after-copy.prom | stop-signal.sent|started watch start: logs/stop-signal.start.log | starting [a-z]* pull backup | prom/stop-signal.start.prom | 2 | stop-signal.sent" \
+	"started watch two-signals: logs/stop-signal.two-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.two-signals.prom | 2 | stop-signal.sent|started watch frozen: logs/stop-signal.frozen.log | TEST FAULT slow-backup-start | prom/stop-signal.frozen.prom | 2 | stop-signal.sent|started watch five-signals: logs/stop-signal.five-signals.log | TEST FAULT stall-after-backup-start | prom/stop-signal.five-signals.prom | 5 | stop-signal.sent|started watch after-copy: logs/stop-signal.after-copy.log | prom/stop-signal.after-copy.prom | stop-signal.sent|started watch start: logs/stop-signal.start.log | starting [a-z]* pull backup | prom/stop-signal.start.prom | 2 | stop-signal.sent|started watch commit-killed: logs/stop-signal.commit-killed.log | prom/stop-signal.commit-killed.prom|started watch delta-gone-killed: logs/stop-signal.delta-gone-killed.log | prom/stop-signal.delta-gone-killed.prom" \
 	"$(s33_stage | grep '^started ' | tr '\n' '|' | sed 's/|$//')"
 check "those are the names a run of the bench gives its log and its metrics file" 2 \
 	"$(extract "$BENCH" run_vmsync | grep -c -e '^        local prom_file="\$RUN_DIR/prom/\${scenario}.\${phase}.prom"$' -e '^        local log_file="\$RUN_DIR/logs/\${scenario}.\${phase}.log"$')"
 check "a guest with no agent: the frozen run is not graded and nothing is synced after it, the rest passes" \
-	"0 0 0 0 N/A 0 0 0 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
+	"0 0 0 0 N/A 0 0 0 0 0 0 0 0 0 0 0 0 0 0|ran frozen: -test=slow-backup-start|ran five-signals: -test=stall-after-backup-start" \
 	"$(S33_AGENT=no s33_rows)|$(S33_AGENT=no s33_stage | grep '^ran ' | sed -n '/^ran frozen/,/^ran five-signals/p' | tr '\n' '|' | sed 's/|$//')"
 
 s33_ends="two-signals: a run told twice to stop ends through its cleanup"
@@ -4870,8 +5485,8 @@ s33_stopped="start: a run told to stop while its backup job is being started end
 s33_starting() {
 	printf '%s|%s' "$(s33_said "$s33_stopped")" "$([ -e "$WORK/s33/given-back" ] && echo thawed-by-the-stage)"
 }
-# s33_last3 -- the three checks of 33e, which are the stage's last
-s33_last3() { s33_rows | awk '{ print $(NF-2), $(NF-1), $NF }'; }
+# s33_last3 -- the three checks of 33e, which the seven of 33f, 33g and 33h follow
+s33_last3() { s33_rows | awk '{ print $(NF-9), $(NF-8), $(NF-7) }'; }
 check "33e: the line the watcher signals on is what a run says when it starts its backup, incremental or full, and nothing else it says" "1 1 0 0" \
 	"$(for line in 'INFO starting incremental pull backup parent_checkpoint=a' 'INFO starting full pull backup (no incremental bitmap)' 'ERROR sync failed error=start pull backup (tcp 127.0.0.1:10809): refused' 'INFO creating incremental checkpoint=a parent=b'; do echo "$line" | grep -c 'starting [a-z]* pull backup' || true; done | tr '\n' ' ' | sed 's/ $//')"
 check "33e: a run that leaves nothing passes, and the stage does not thaw its guest" "0|" "$(s33_starting)"
@@ -4901,8 +5516,127 @@ check "33e: a try whose run completed is not held against the next: the checkpoi
 	"$(S33_START_AT=2 S33_START_MISS=completed s33_last3)"
 check "33e: a watcher that wrote nothing is not taken for one that sent both: what the try before wrote is gone" "1|" \
 	"$(S33_START_AT=2 S33_START_SILENT_AT=2 s33_starting)"
-unset -f s33_tries s33_starting s33_last3
+unset -f s33_starting s33_last3
 unset s33_stopped
+
+s33_rec="commit-killed: a run killed while it commits has left the record of that commit on the replica"
+s33_down="commit-running: a sync stands down while a disk that record names is still being written"
+s33_again="commit-killed: the next sync finishes that commit from its delta files and takes the record away"
+s33_equal="commit-killed: the replica compares equal to its source after it"
+s33_refused="delta-gone: a sync refuses a commit whose delta file is gone, and says that a rebuild repairs it"
+s33_rebuilt="delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks"
+s33_synced="delta-gone: the rebuilt replica syncs incrementally and compares equal to its source"
+# s33_last4 -- the four checks of 33f and 33g, which the three of 33h follow
+s33_last4() { s33_rows | awk '{ print $(NF-6), $(NF-5), $(NF-4), $(NF-3) }'; }
+# s33_gone3 -- the three checks of 33h, which are the stage's last
+s33_gone3() { s33_rows | awk '{ print $(NF-2), $(NF-1), $NF }'; }
+# s33_did -- what the stage asked of the guest and of the target around the
+# runs it kills, and the two syncs of 33h among them, in order
+s33_did() { s33_stage | sed -n 's/^did //p' | tr '\n' ' ' | sed 's/ $//'; }
+# s33_why LABEL -- why that check was not graded, in the stage's last run
+s33_why() { awk -F'\t' -v label="$1" '$1 == label { print $2 }' "$WORK/s33/reasons" | cut -d' ' -f1-6; }
+# What 33f and 33g ask, and what 33h asks after them, when each is staged at
+# its first try.
+s33_fg="dirty ran over ahead begin /r/vdb.qcow2 end"
+s33_h="dirty ran over ahead removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone"
+check "33f: a run killed in its commit that left its record, and a next sync that finishes that commit: all four checks pass" "0 0 0 0" "$(s33_last4)"
+check "33f: the guest is asked to write, the run is made, its commit is waited for, and only then is the replica looked at; 33g holds the disk that is ahead, and lets go of it" \
+	"$s33_fg $s33_h" "$(s33_did)"
+check "33f: a guest that is not to be written to is not asked" "${s33_fg#dirty } ${s33_h#dirty }" "$(S33_DIRTY=no s33_did)"
+check "33f: nor is one whose agent runs no command" "${s33_fg#dirty } ${s33_h#dirty }" "$(S33_EXEC=no s33_did)"
+check "33f: a guest that could not write does not end the stage" 1 \
+	"$(extract "$BENCH" stop_signal_killed_in_commit | grep -c '^		if \[ "\$GUEST_DIRTY" = yes \] && guest_exec_available; then guest_dirty || true; fi$')"
+check "33f: a record that names another disk than the one that is ahead fails that check, and there is nothing for a sync to stand down for" \
+	"1 N/A 0 0" "$(S33_KILLED=other s33_last4)"
+check "33f: a vmsync that leaves no record fails it too, and the stage holds no disk" "1 N/A 0 0|dirty ran over ahead $s33_h" \
+	"$(S33_KILLED=norecord s33_last4)|$(S33_KILLED=norecord s33_did)"
+check "33f: and why 33g is not graded then is said" "the replica has no record of" \
+	"$(S33_KILLED=norecord s33_stage >/dev/null; s33_why "$s33_down")"
+check "33f: a kill that leaves a disk ahead at once: one try" 1 "$(s33_tries commit-killed)"
+check "33f: only in the second try: two, and it is graded" "2|0 0 0 0" \
+	"$(S33_KILLED_AT=2 s33_tries commit-killed)|$(S33_KILLED_AT=2 s33_last4)"
+check "33f: in the third: three, and it is graded" "3|0 0 0 0" \
+	"$(S33_KILLED_AT=3 s33_tries commit-killed)|$(S33_KILLED_AT=3 s33_last4)"
+check "33f: each try asks the guest to write anew, and looks at the replica once that run's commit is over" \
+	"dirty ran over ahead dirty ran over ahead $s33_fg $s33_h" "$(S33_KILLED_AT=3 s33_did)"
+check "33f: never: three tries, none of the seven checks that follow is graded, nothing is held, removed or planted, and nothing is synced after" \
+	"3|N/A N/A N/A N/A|N/A N/A N/A|dirty ran over ahead dirty ran over ahead dirty ran over ahead|ran commit-killed: " \
+	"$(S33_KILLED_AT=never s33_tries commit-killed)|$(S33_KILLED_AT=never s33_last4)|$(S33_KILLED_AT=never s33_gone3)|$(S33_KILLED_AT=never s33_did)|$(S33_KILLED_AT=never s33_stage | grep '^ran ' | tail -1)"
+check "33f: and why is said for each of them" "in three tries no run was|it is staged on what a|no run was killed in its|no run was killed in its|it is staged on a run|no run was killed in its|no run was killed in its" \
+	"$(S33_KILLED_AT=never s33_stage >/dev/null; printf '%s|%s|%s|%s|%s|%s|%s' "$(s33_why "$s33_rec")" "$(s33_why "$s33_down")" "$(s33_why "$s33_again")" "$(s33_why "$s33_equal")" "$(s33_why "$s33_refused")" "$(s33_why "$s33_rebuilt")" "$(s33_why "$s33_synced")")"
+check "33f: no try finds the log the try before it left" "" \
+	"$(S33_KILLED_AT=never s33_stage | grep '^stale ' | tr '\n' '|')"
+check "33f: a next sync that fails fails that check, and the comparison after it is still made" "0 0 1 0" "$(S33_REPAIR=fail s33_last4)"
+check "33f: a next sync that copies in full fails" "0 0 1 0" "$(S33_REPAIR=full s33_last4)"
+check "33f: one that does not say it finished that commit fails" "0 0 1 0" "$(S33_REPAIR=silent s33_last4)"
+check "33f: one after which the record is still on the replica fails" "0 0 1 0" "$(S33_REPAIR=kept s33_last4)"
+check "33f: one after which a delta file is still beside a disk fails" "0 0 1 0" "$(S33_REPAIR=left s33_last4)"
+check "33f: a comparison of every block that fails fails" "0 0 0 1" "$(S33_VERIFY=fail s33_last4)"
+check "33f: one made by a full copy proves nothing about the sync before it, and fails" "0 0 0 1" "$(S33_VERIFY=full s33_last4)"
+check "33g: the sync stands down with the exit of a run that found a lock held, says so, and leaves the replica as it was" 0 "$(s33_said "$s33_down")"
+check "33g: one that ends in failure fails" "0 1 0 0" "$(S33_DURING="1 down same" s33_last4)"
+check "33g: one that ends as if it had synced fails" 1 "$(S33_DURING="0 down same" s33_said "$s33_down")"
+check "33g: one that does not say it stands down fails" 1 "$(S33_DURING="75 quiet same" s33_said "$s33_down")"
+check "33g: one after which the replica's records or its files are not what they were fails" 1 \
+	"$(S33_DURING="75 down changed" s33_said "$s33_down")"
+check "33g: a writer that is gone when the sync has ended proves nothing, and fails" 1 "$(S33_HOLD=gone s33_said "$s33_down")"
+check "33g: the writer is ended whatever the sync did" "$s33_fg $s33_h" \
+	"$(S33_DURING="1 quiet changed" s33_did)"
+check "33g: a target on which no writer could be started: not graded, no sync is made beside nothing, what was left is still removed, and the rest is graded" \
+	"0 SKIP 0 0|$s33_fg $s33_h|0" \
+	"$(S33_HOLD=no s33_last4)|$(S33_HOLD=no s33_did)|$(S33_HOLD=no s33_tries commit-running)"
+check "33g: and why is said" "no qemu-nbd could be started on" "$(S33_HOLD=no s33_stage >/dev/null; s33_why "$s33_down")"
+
+check "33h: a second run killed in its commit, its delta files removed, a sync that refuses and a rebuild that repairs: all three checks pass" "0 0 0" "$(s33_gone3)"
+check "33h: the delta files are removed before the sync that has to refuse, and the file is planted after it, beside the disk that kill left ahead, before the rebuild" \
+	"removed sync delta-gone plant /r/vdb.qcow2 sync rebuilt-delta-gone" "$(s33_did | sed 's/^.* ahead //')"
+check "33h: a kill that leaves a disk ahead at once: one try" 1 "$(s33_tries delta-gone-killed)"
+check "33h: only in the second try: two, and it is graded" "2|0 0 0" \
+	"$(S33_GONE_AT=2 s33_tries delta-gone-killed)|$(S33_GONE_AT=2 s33_gone3)"
+check "33h: in the third: three, and it is graded" "3|0 0 0" \
+	"$(S33_GONE_AT=3 s33_tries delta-gone-killed)|$(S33_GONE_AT=3 s33_gone3)"
+check "33h: never: three tries, none of its three checks is graded, nothing is removed or planted, and one ordinary sync says whether the pair still syncs" \
+	"3|N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead|ran after-delta-gone-killed: " \
+	"$(S33_GONE_AT=never s33_tries delta-gone-killed)|$(S33_GONE_AT=never s33_gone3)|$(S33_GONE_AT=never s33_did)|$(S33_GONE_AT=never s33_stage | grep '^ran ' | tail -1)"
+check "33h: and why is said for each of them" "in three tries no second run|no second run was killed in|no second run was killed in" \
+	"$(S33_GONE_AT=never s33_stage >/dev/null; printf '%s|%s|%s' "$(s33_why "$s33_refused")" "$(s33_why "$s33_rebuilt")" "$(s33_why "$s33_synced")")"
+check "33h: no try finds the log the try before it left" "" \
+	"$(S33_GONE_AT=never s33_stage | grep '^stale ' | tr '\n' '|')"
+check "33h: the four checks before it are graded all the same" "0 0 0 0" "$(S33_GONE_AT=never s33_last4)"
+check "33h: a kill that left a disk ahead and no record of its commit: not graded, and nothing is removed or planted" \
+	"N/A N/A N/A|$s33_fg dirty ran over ahead|ran after-delta-gone-killed: " \
+	"$(S33_GONE_KILLED=norecord s33_gone3)|$(S33_GONE_KILLED=norecord s33_did)|$(S33_GONE_KILLED=norecord s33_stage | grep '^ran ' | tail -1)"
+check "33h: a record that an earlier sync left on the replica does not stand for a kill that left no disk ahead" \
+	"N/A N/A N/A|$s33_fg dirty ran over ahead dirty ran over ahead dirty ran over ahead" \
+	"$(S33_REPAIR=kept S33_GONE_AT=never s33_gone3)|$(S33_REPAIR=kept S33_GONE_AT=never s33_did)"
+check "33h: nor is one whose record names another disk than the one that is ahead" "N/A N/A N/A|$s33_fg dirty ran over ahead" \
+	"$(S33_GONE_KILLED=other s33_gone3)|$(S33_GONE_KILLED=other s33_did)"
+check "33h: a sync that ends well fails: it copied into a replica whose commit nothing can finish" "1 0 0" "$(S33_GONE="0 refused same" s33_gone3)"
+check "33h: one that stands down fails: no commit is at work for it to wait for" "1 0 0" "$(S33_GONE="75 refused same" s33_gone3)"
+check "33h: one that fails and does not say that the delta file is gone fails" 1 "$(S33_GONE="1 nogone same" s33_said "$s33_refused")"
+check "33h: one that does not say that a rebuild repairs the replica fails" 1 "$(S33_GONE="1 noadvice same" s33_said "$s33_refused")"
+check "33h: one that says nothing of either fails" 1 "$(S33_GONE="1 quiet same" s33_said "$s33_refused")"
+check "33h: one after which the replica's records or its files are not what they were fails" 1 \
+	"$(S33_GONE="1 refused changed" s33_said "$s33_refused")"
+check "33h: the rebuild is made, and the comparison after it, whatever that sync did" \
+	"$s33_fg $s33_h|ran delta-gone: |ran rebuilt-delta-gone: -reinit|ran verified-delta-gone: -verify=full" \
+	"$(S33_GONE="0 quiet changed" s33_did)|$(S33_GONE="0 quiet changed" s33_stage | grep '^ran ' | tail -3 | tr '\n' '|' | sed 's/|$//')"
+check "33h: a rebuild that fails fails that check, and the comparison after it is still made" "0 1 0" "$(S33_REBUILD=fail s33_gone3)"
+check "33h: one that does not say it removed delta files fails" "0 1 0" "$(S33_REBUILD=silent s33_gone3)"
+check "33h: one after which the record is still on the replica fails" "0 1 0" "$(S33_REBUILD=kept s33_gone3)"
+check "33h: one that leaves the planted file beside the disk fails" "0 1 0" "$(S33_REBUILD=left s33_gone3)"
+check "33h: a comparison of every block that fails fails" "0 0 1" "$(S33_GONE_VERIFY=fail s33_gone3)"
+check "33h: one made by a full copy proves nothing about the pair, and fails" "0 0 1" "$(S33_GONE_VERIFY=full s33_gone3)"
+check "a pair that syncs at the end of the stage is not rebuilt once more" "0 0 0" \
+	"$(s33_tries rebuilt-after-commit-killed) $(S33_GONE_VERIFY=full s33_tries rebuilt-after-commit-killed) $(S33_GONE_AT=never s33_tries rebuilt-after-commit-killed)"
+check "one that does not is, so that what runs after this stage has a pair that syncs" \
+	"ran verified-delta-gone: -verify=full|ran rebuilt-after-commit-killed: -reinit" \
+	"$(S33_GONE_VERIFY=fail s33_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
+check "and so is one that does not sync after tries of 33h that staged nothing" \
+	"ran after-delta-gone-killed: |ran rebuilt-after-commit-killed: -reinit" \
+	"$(S33_GONE_AT=never S33_AFTER_GONE=fail s33_stage | grep '^ran ' | tail -2 | tr '\n' '|' | sed 's/|$//')"
+unset -f s33_tries s33_last4 s33_gone3 s33_did s33_why
+unset s33_rec s33_down s33_again s33_equal s33_refused s33_rebuilt s33_synced s33_fg s33_h
 
 # WHAT THE STAGE STANDS DOWN FOR, before it runs anything.
 check "no TAMPER_DISK_DEV: stood down, nothing synced" \
@@ -4919,13 +5653,29 @@ check "a baseline sync that fails: stood down after it" \
 # AND ITS SHAPE: every watcher is started on a log the stage has just removed,
 # before the run it watches, and ended after it, whatever that run did.
 s33_code() { extract "$BENCH" stage_stop_signal | grep -v '^[[:space:]]*#'; }
-check "each of the five runs is watched: watcher started, run, watcher ended, and what an earlier phase or try left is removed first" \
+check "each of the five runs the stage watches itself: watcher started, run, watcher ended, and what an earlier phase or try left is removed first" \
 	'send|sync two-signals|kill|wait|rm sent|send|sync frozen|kill|wait|rm five-signals|send|sync five-signals|kill|wait|rm after-copy|copy|sync after-copy|kill|wait|rm start|rm sent|send|sync start|kill|wait' \
 	"$(s33_code | sed -n -e 's/^[[:space:]]*rm -f "\$RUN_DIR\/logs\/\$sc\.\([a-z-]*\)\.log"$/rm \1/p' -e 's/^[[:space:]]*rm -f "\$out"$/rm sent/p' \
-		-e 's/^[[:space:]]*stop_signal_send .* &$/send/p' -e 's/^[[:space:]]*stop_signal_after_copy .* &$/copy/p' \
-		-e 's/^[[:space:]]*bench_sync "\$sc" \(two-signals\|frozen\|five-signals\|after-copy\|start\)\( .*\)\{0,1\}$/sync \1/p' \
+		-e 's/^[[:space:]]*stop_signal_send .* &$/send/p' -e 's/^[[:space:]]*stop_signal_after_copy .* &$/copy/p' -e 's/^[[:space:]]*stop_signal_kill_at_commit .* &$/killer/p' \
+		-e 's/^[[:space:]]*bench_sync "\$sc" \(two-signals\|frozen\|five-signals\|after-copy\|start\|commit-killed\)\( .*\)\{0,1\}$/sync \1/p' \
 		-e 's/^[[:space:]]*kill "\$watch" 2>\/dev\/null || true$/kill/p' -e 's/^[[:space:]]*wait "\$watch" 2>\/dev\/null || true$/wait/p' | tr '\n' '|' | sed 's/|$//')"
 check "the watcher's process is the one the stage ends" 5 "$(s33_code | grep -c '^[[:space:]]*watch=\$!$')"
+# The run that is killed in its commit is watched the same way, by the function
+# the stage makes it with, for whichever phase that is.
+s33_killed_code() { extract "$BENCH" stop_signal_killed_in_commit | grep -v '^[[:space:]]*#'; }
+check "the run that is killed in its commit: the log of the try before is removed, the watcher started, the run made, the watcher ended, and only then is its commit waited for and the replica looked at" \
+	'rm|killer|watch|sync|kill|wait|over|ahead' \
+	"$(s33_killed_code | sed -n -e 's/^[[:space:]]*rm -f "\$RUN_DIR\/logs\/\$sc\.\$phase\.log"$/rm/p' \
+		-e 's/^[[:space:]]*stop_signal_kill_at_commit "\$RUN_DIR\/logs\/\$sc\.\$phase\.log" "\$RUN_DIR\/prom\/\$sc\.\$phase\.prom" &$/killer/p' \
+		-e 's/^[[:space:]]*watch=\$!$/watch/p' -e 's/^[[:space:]]*bench_sync "\$sc" "\$phase"$/sync/p' \
+		-e 's/^[[:space:]]*kill "\$watch" 2>\/dev\/null || true$/kill/p' -e 's/^[[:space:]]*wait "\$watch" 2>\/dev\/null || true$/wait/p' \
+		-e 's/^[[:space:]]*stop_signal_commit_over$/over/p' -e 's/^[[:space:]]*STOP_SIGNAL_AHEAD="\$(stop_signal_disk_ahead)"$/ahead/p' | tr '\n' '|' | sed 's/|$//')"
+check "it tries three times at the most, and stops at the first try that left a disk ahead" "1 1" \
+	"$(s33_killed_code | grep -c '^	while \[ "\$try" -lt 3 \]; do$') $(s33_killed_code | grep -c '^		\[ -z "\$STOP_SIGNAL_AHEAD" \] || break$')"
+check "the stage makes that run once for 33f and once for 33h, and reads what it left right after each" \
+	'killed commit-killed|ahead|killed delta-gone-killed|ahead' \
+	"$(s33_code | sed -n -e 's/^	stop_signal_killed_in_commit "\$sc" \([a-z-]*\)$/killed \1/p' -e 's/^	ahead="\$STOP_SIGNAL_AHEAD"$/ahead/p' | tr '\n' '|' | sed 's/|$//')"
+unset -f s33_killed_code
 # WHERE A STAGE HAS TO BE LISTED to be run at all: the list behind `--stages
 # all`, the dispatcher, and --help.
 check "the stage is in the list of all stages, after stage 32" 1 \
@@ -4939,9 +5689,13 @@ check "its rows are kept out of the matrix's verdict" 1 "$(grep -c "^NON_MATRIX_
 check "the report has its section, with its own rows and its own note when it has none" "1 1 1 1" \
 	"$(grep -c '^                echo "## Stage 33: a stop signal ends a run through its cleanup"$' "$BENCH") $(grep -c "^                if awk -F, 'NR>1 && \$1==\"stop-signal\" { found=1 } END { exit !found }' \"\$CSV\"; then\$" "$BENCH") $(grep -c 'NR>1 && \$1=="stop-signal" { ph = \$2; gsub(/_/, " ", ph); printf ' "$BENCH") $(grep -c '^                        section_no_rows_note stop-signal "opt in with ' "$BENCH")"
 unset -f s33_stage s33_said s33_rows s33_runs s33_code s33_process s33_end stage_stop_signal stop_signal_run_pid stop_signal_send stop_signal_after_copy stop_signal_ended_clean stop_signal_before_start
+unset -f stop_signal_kill_at_commit stop_signal_commit_over stop_signal_disk_ahead stop_signal_record_names stop_signal_replica_state stop_signal_hold_begin stop_signal_hold_alive stop_signal_hold_end
+unset -f stop_signal_killed_in_commit stop_signal_delta_patterns stop_signal_delta_files stop_signal_remove_delta_files stop_signal_plant_delta_file
+unset STOP_SIGNAL_AHEAD
 unset -f frozen_start_left_clean frozen_start_guest_state dom_state stage_needs_target_shutoff virsh_uri source_job_export source_own_checkpoints vmsync_meta_field
 unset -f bench_sync bench_sync_ok bench_sync_hint log_reason said fault again cleaned forced told leaves next watched
-unset TAMPER_DISK_DEV SOURCE_URI TARGET_URI SOURCE_DOMAIN TARGET_DOMAIN CONF RUN_DIR RUN_LOG RUN_RC VMSYNC_BIN DRY_RUN s33_bin s33_prom s33_two s33_cleaned s33_forced
+unset -f guest_exec_available guest_dirty disk_source_path ssh_host_cmd
+unset TAMPER_DISK_DEV SOURCE_URI TARGET_URI SOURCE_DOMAIN TARGET_DOMAIN TARGET_HOST GUEST_DIRTY CONF RUN_DIR RUN_LOG RUN_RC VMSYNC_BIN DRY_RUN s33_bin s33_prom s33_two s33_cleaned s33_forced
 eval "$(extract "$BENCH" fo_check)"
 eval "$(extract "$BENCH" ungraded_row)"
 echo

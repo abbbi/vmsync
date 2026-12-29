@@ -89,6 +89,11 @@ type FailoverState struct {
 	// are all still true about the replica that copy REPLACED, which is why
 	// every other check reads clean.
 	ReplicaIncomplete string
+	// ReplicaCommitting is the record an incremental sync wrote before it
+	// started committing its copy into the replica's disks, RAW. Empty unless
+	// such a commit was never recorded as ended; see
+	// MetadataFieldReplicaCommitting. Raw for the reason ReplicaIncomplete is.
+	ReplicaCommitting string
 	// Fence is the shutdown a promotion armed against its displaced source.
 	// Zero on every domain that was never promoted, and on every promotion
 	// that did not ask for one -- a drill, for instance.
@@ -223,6 +228,9 @@ func failoverStateFromXML(domXML string) FailoverState {
 	// one signal that an interrupted full copy ever happened into silence,
 	// which is the direction that promotes a half-written image.
 	st.ReplicaIncomplete, _ = ParseMetadata(domXML, MetadataFieldReplicaIncomplete)
+	// Raw as well: any value at all means a commit was started here and not
+	// accounted for, whatever this build makes of the list.
+	st.ReplicaCommitting, _ = ParseMetadata(domXML, MetadataFieldReplicaCommitting)
 
 	// Raw and unconditioned, like ReplicaIncomplete above and for the same
 	// reason: presence is the finding. A value written by a newer vmsync, or

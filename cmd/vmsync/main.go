@@ -1460,6 +1460,14 @@ func main() {
 			trace.Warning("standing down without touching anything: the source is busy", "vm", cfg.SourceDomain, "error", err)
 			os.Exit(util.ExitBusy)
 		}
+		// A previous run's commit that is still writing the replica, for the
+		// same reasons, and at WARNING for the same one: nothing guarantees
+		// that commit ever ends, and one wedged on the replica's storage holds
+		// replication up until someone looks.
+		if errors.Is(err, errReplicaCommitRunning) {
+			trace.Warning("standing down and leaving the replica as it is: a previous run's commit is still writing it", "vm", cfg.TargetDomain, "error", err)
+			os.Exit(util.ExitBusy)
+		}
 		// A role refusal is exempt for the same reason run-lock contention is
 		// (see the lock's own comment above): it is not a broken sync. The
 		// role gate is an administrative state, it says nothing about whether
@@ -1689,11 +1697,14 @@ func callWithTimeout(name string, timeout time.Duration, fn func() error) error 
 }
 
 // stoodDown reports whether a run ended without doing anything because somebody
-// else is at work: another vmsync holding a run lock, or another tool running a
-// job on the source. Neither is a failure and neither is a success, so such a
-// run leaves the metrics alone and exits with util.ExitBusy.
+// else is at work: another vmsync holding a run lock, another tool running a
+// job on the source, or the commit of a previous run still writing the replica.
+// None of them is a failure and none is a success, so such a run leaves the
+// metrics alone and exits with util.ExitBusy.
 func stoodDown(err error) bool {
-	return errors.Is(err, util.ErrLockHeld) || errors.Is(err, libvirtsync.ErrSourceJobRunning)
+	return errors.Is(err, util.ErrLockHeld) ||
+		errors.Is(err, libvirtsync.ErrSourceJobRunning) ||
+		errors.Is(err, errReplicaCommitRunning)
 }
 
 // verificationRan reports whether this run's metrics should include the
@@ -5683,6 +5694,25 @@ func run(cfg syncConfig) (runErr error) {
 		for _, d := range qcowDisks {
 			reinitTargetPath := replicaPath(cfg, d)
 
+			// The delta files beside this disk go with it, whichever
+			// checkpoint they were copied against. A copy that was killed
+			// leaves one, and so does a commit that did not end. They hold
+			// changes to the disk being replaced, and their names carry a
+			// checkpoint of the chain this rebuild drops: no later run would
+			// reuse or remove them, and a promotion refuses over any file
+			// named like one. See removeDeltaFilesCommand.
+			//
+			// Before the look at the disk itself, because a delta file can
+			// outlive the disk it was made for.
+			removed, err := targetSSHClient.Run(ctx, removeDeltaFilesCommand(reinitTargetPath))
+			if err != nil {
+				return fmt.Errorf("reinit: remove the delta files beside target disk %s: %w: %s", reinitTargetPath, err, removed)
+			}
+			if removed = strings.TrimSpace(removed); removed != "" {
+				trace.Info("reinit: removed the delta files an earlier run left beside this target disk",
+					"path", reinitTargetPath, "removed", strings.ReplaceAll(removed, "\n", ", "))
+			}
+
 			// Nothing to replace is an ordinary state, not a failure, and it
 			// has to be checked rather than shrugged off by the command:
 			// `rm -f` tolerates a missing file but `mv -n` does not, and
@@ -5852,6 +5882,88 @@ func run(cfg syncConfig) (runErr error) {
 		}
 	}
 
+	// runTargetCommand only ever touches ctx/targetSSHClient, both already
+	// fixed for the rest of run() by this point -- shared as-is by
+	// copyAndStage and runVerify instead of being redefined in each.
+	//
+	// Defined ahead of the look at the target domain, because the first use
+	// comes there: a commit that a previous run left unfinished is run again
+	// before anything else is done to the replica.
+	//
+	// runTargetCommandWithin runs one command on the target.
+	//
+	// maxRuntime is how long it may take before the helper signals it, and ZERO
+	// MEANS UNBOUNDED -- which is what most of these get, deliberately. See
+	// targetCommandMaxRuntime for which commands are safe to abandon and why so
+	// few of them are.
+	//
+	// Supervised when the target has a usable helper, which is decided once
+	// per run (see superviseTargetCommands). The helper runs the command in
+	// its own process group, reports every minute while it runs, and can
+	// signal it -- none of which is possible from this side, because a
+	// cancelled context here only stops this process LISTENING: the command
+	// would keep running, and a qemu-nbd that unwedged an hour later would
+	// bind a port this run has long since released.
+	//
+	// Unsupervised, the old path: no bound, no progress, and a wedged
+	// target's storage parks the run. The capability line above says which
+	// of the two happened, every run.
+	runTargetCommandBounded := func(b targetCommandBounds, command, action string) error {
+		trace.Debug(command)
+		if !superviseTargetCommands {
+			out, err := targetSSHClient.Run(ctx, command)
+			if err != nil {
+				return fmt.Errorf("%s: %w: %s", action, err, out)
+			}
+			return nil
+		}
+		out, err := runSupervisedTargetCommand(ctx, targetSSHClient, cfg.BridgeHelperPath, b, command, action)
+		if err != nil {
+			return fmt.Errorf("%s: %w: %s", action, err, out)
+		}
+		return nil
+	}
+
+	// runTargetCommandWithin keeps the wall-clock form for the commands that
+	// cannot legitimately be slow: making a directory, probing for a binary.
+	// A clock is the right bound there and the simplest one.
+	runTargetCommandWithin := func(maxRuntime time.Duration, command, action string) error {
+		return runTargetCommandBounded(targetCommandBounds{MaxRuntime: maxRuntime}, command, action)
+	}
+
+	// runTargetCommandUntilStalled is the bound for everything whose runtime
+	// legitimately scales with the storage. It never asks how long the
+	// command should take -- only whether it is still doing anything at all.
+	//
+	// watchArgv names a process that daemonises out of the helper's process
+	// group and must be measured and signalled anyway; "" when none does.
+	runTargetCommandUntilStalled := func(watchArgv, command, action string) error {
+		return runTargetCommandBounded(targetCommandBounds{
+			StallAfter: targetCommandStallAfter,
+			WatchArgv:  watchArgv,
+		}, command, action)
+	}
+
+	// runTargetCommandWarnOnStall measures a command exactly as the bound
+	// above does and never signals it, for the ones that must run to
+	// completion whatever happens. Being unkillable is not a reason to
+	// watch a command less closely -- it is a reason to watch it and say
+	// so, because the only remedy left is a person's.
+	runTargetCommandWarnOnStall := func(command, action string) error {
+		return runTargetCommandBounded(targetCommandBounds{
+			StallAfter:    targetCommandStallAfter,
+			StallWarnOnly: true,
+		}, command, action)
+	}
+
+	// runTargetCommand is the default: supervised when it can be, and never
+	// signalled. Everything that cannot prove it is safe to abandon uses
+	// this, so the gain is the per-minute liveness line and the diagnosis it
+	// carries, with no new way to leave a half-finished command behind.
+	runTargetCommand := func(command, action string) error {
+		return runTargetCommandWithin(0, command, action)
+	}
+
 	tgtDom, err := tgtMgr.LookupDomain(cfg.TargetDomain)
 	var metadataEntryCheckpoint string
 	var metadataEntryTimestamp string
@@ -5916,6 +6028,61 @@ func run(cfg syncConfig) (runErr error) {
 			// target-side libvirt handle open for the rest of this
 			// (potentially long-running) sync.
 			tgtDom.Free()
+
+			// A COMMIT THAT A PREVIOUS RUN LEFT UNFINISHED IS FINISHED FIRST,
+			// before anything below reads what the replica says about itself.
+			// See MetadataFieldReplicaCommitting and finishInterruptedCommit.
+			//
+			// Here, because every step that follows assumes disks that are
+			// settled: the file times are compared with the times on record,
+			// the pending checkpoint is taken off the source, and the copy
+			// writes its delta files under the names that commit's own files
+			// carry. While the record is set, none of that may happen.
+			//
+			// A value that cannot be read counts as no record, which leaves the
+			// file-time check below to refuse a disk such a commit moved.
+			//
+			// The disks come from the REPLICA'S OWN DEFINITION, not from the
+			// source's disks of today: a disk the record names is finished
+			// even when this run no longer copies it.
+			replicaCommitting, _ := libvirtsync.ParseMetadata(tgtXML, libvirtsync.MetadataFieldReplicaCommitting)
+			if committing := commitRecordDisks(replicaCommitting); len(committing) > 0 {
+				replicaDisks, err := disk.ParseQcowDisks(tgtXML)
+				if err != nil {
+					return fmt.Errorf("a previous run started committing into %s (%s) and did not record that the commit ended, and the disks of that replica could not be read from its definition: %w", cfg.TargetDomain, replicaCommitting, err)
+				}
+				bases := make(map[string]string, len(replicaDisks))
+				for _, d := range replicaDisks {
+					bases[d.TargetDev] = d.Source
+				}
+				lastCheckpoint, _ := libvirtsync.ParseMetadata(tgtXML, libvirtsync.MetadataFieldLastCheckpoint)
+				writtenAt, _ := libvirtsync.ParseMetadata(tgtXML, libvirtsync.MetadataFieldReplicaWrittenAt)
+				if err := finishInterruptedCommit(ctx, commitFinisher{
+					runner: targetSSHClient,
+					commit: func(c unfinishedCommit) error {
+						return runTargetCommandWarnOnStall(commitCommand(c.base, c.delta), fmt.Sprintf("committing changes for %s", c.delta))
+					},
+					close: func(stamp string) error {
+						return closeCommitRecord(tgtMgr, cfg.TargetDomain, stamp)
+					},
+				}, committing, bases, lastCheckpoint, writtenAt); err != nil {
+					return err
+				}
+
+				// The finish took the record away and recorded when it wrote
+				// those disks. Everything below goes by what the target says
+				// NOW, so its definition is read again, through a fresh
+				// lookup: the finish may have reconnected.
+				finishedDom, err := tgtMgr.LookupDomain(cfg.TargetDomain)
+				if err != nil {
+					return fmt.Errorf("look up target domain %s again after finishing its interrupted commit: %w", cfg.TargetDomain, err)
+				}
+				tgtXML, err = finishedDom.GetXMLDesc(libvirt.DOMAIN_XML_INACTIVE)
+				finishedDom.Free()
+				if err != nil {
+					return fmt.Errorf("read target domain xml again after finishing its interrupted commit: %w", err)
+				}
+			}
 
 			// Two separate error variables -- not the shared err used
 			// elsewhere in this function -- specifically because sharing one
@@ -6608,83 +6775,6 @@ func run(cfg syncConfig) (runErr error) {
 		cancel()
 		errCh <- err
 	}
-	// runTargetCommand only ever touches ctx/targetSSHClient, both already
-	// fixed for the rest of run() by this point -- shared as-is by
-	// copyAndStage and runVerify instead of being redefined in each.
-	// runTargetCommandWithin runs one command on the target.
-	//
-	// maxRuntime is how long it may take before the helper signals it, and ZERO
-	// MEANS UNBOUNDED -- which is what most of these get, deliberately. See
-	// targetCommandMaxRuntime for which commands are safe to abandon and why so
-	// few of them are.
-	//
-	// Supervised when the target has a usable helper, which is decided once
-	// per run (see superviseTargetCommands). The helper runs the command in
-	// its own process group, reports every minute while it runs, and can
-	// signal it -- none of which is possible from this side, because a
-	// cancelled context here only stops this process LISTENING: the command
-	// would keep running, and a qemu-nbd that unwedged an hour later would
-	// bind a port this run has long since released.
-	//
-	// Unsupervised, the old path: no bound, no progress, and a wedged
-	// target's storage parks the run. The capability line above says which
-	// of the two happened, every run.
-	runTargetCommandBounded := func(b targetCommandBounds, command, action string) error {
-		trace.Debug(command)
-		if !superviseTargetCommands {
-			out, err := targetSSHClient.Run(ctx, command)
-			if err != nil {
-				return fmt.Errorf("%s: %w: %s", action, err, out)
-			}
-			return nil
-		}
-		out, err := runSupervisedTargetCommand(ctx, targetSSHClient, cfg.BridgeHelperPath, b, command, action)
-		if err != nil {
-			return fmt.Errorf("%s: %w: %s", action, err, out)
-		}
-		return nil
-	}
-
-	// runTargetCommandWithin keeps the wall-clock form for the commands that
-	// cannot legitimately be slow: making a directory, probing for a binary.
-	// A clock is the right bound there and the simplest one.
-	runTargetCommandWithin := func(maxRuntime time.Duration, command, action string) error {
-		return runTargetCommandBounded(targetCommandBounds{MaxRuntime: maxRuntime}, command, action)
-	}
-
-	// runTargetCommandUntilStalled is the bound for everything whose runtime
-	// legitimately scales with the storage. It never asks how long the
-	// command should take -- only whether it is still doing anything at all.
-	//
-	// watchArgv names a process that daemonises out of the helper's process
-	// group and must be measured and signalled anyway; "" when none does.
-	runTargetCommandUntilStalled := func(watchArgv, command, action string) error {
-		return runTargetCommandBounded(targetCommandBounds{
-			StallAfter: targetCommandStallAfter,
-			WatchArgv:  watchArgv,
-		}, command, action)
-	}
-
-	// runTargetCommandWarnOnStall measures a command exactly as the bound
-	// above does and never signals it, for the ones that must run to
-	// completion whatever happens. Being unkillable is not a reason to
-	// watch a command less closely -- it is a reason to watch it and say
-	// so, because the only remedy left is a person's.
-	runTargetCommandWarnOnStall := func(command, action string) error {
-		return runTargetCommandBounded(targetCommandBounds{
-			StallAfter:    targetCommandStallAfter,
-			StallWarnOnly: true,
-		}, command, action)
-	}
-
-	// runTargetCommand is the default: supervised when it can be, and never
-	// signalled. Everything that cannot prove it is safe to abandon uses
-	// this, so the gain is the per-minute liveness line and the diagnosis it
-	// carries, with no new way to leave a half-finished command behind.
-	runTargetCommand := func(command, action string) error {
-		return runTargetCommandWithin(0, command, action)
-	}
-
 	// Created once, here, because every export below puts its socket or its
 	// pidfile in it and none of them should each be doing this.
 	//
@@ -7425,7 +7515,7 @@ func run(cfg syncConfig) (runErr error) {
 		createCmd := "qemu-img create -f qcow2 " + util.ShQuote(targetPath) + " -o cluster_size=" + fmt.Sprintf("%d", d.ClusterSize) + " " + fmt.Sprintf("%d", d.VirtualSize)
 		var targetPathInc string
 		if incrementalMode {
-			targetPathInc = targetPath + "_" + bitmapForRead
+			targetPathInc = deltaFile(targetPath, bitmapForRead)
 			trace.Info("Create temporary image", "disk", targetPathInc)
 			createCmd = "qemu-img create -f qcow2 -F qcow2  -o cluster_size=" + fmt.Sprintf("%d", d.ClusterSize) + " " + util.ShQuote(targetPathInc) + " -b " + util.ShQuote(targetPath) + " " + fmt.Sprintf("%d", d.VirtualSize)
 		}
@@ -7525,7 +7615,7 @@ func run(cfg syncConfig) (runErr error) {
 		// than only by port; see targetExportName.
 		exportName := targetExportName(cfg.TargetDomain, d.TargetDev)
 		if incrementalMode {
-			targetPathInc = targetPath + "_" + bitmapForRead
+			targetPathInc = deltaFile(targetPath, bitmapForRead)
 		}
 		exportImage := targetPath
 		if incrementalMode {
@@ -8606,6 +8696,13 @@ func run(cfg syncConfig) (runErr error) {
 	// are mixed exactly as before. What changes is the size of that window:
 	// from the whole transfer, which can be hours on a large delta, down to
 	// the commits themselves, which are a cluster-map merge apiece.
+	//
+	// What that window leaves is on record, and repaired from the target
+	// alone: the record goes on before the first commit, and the next sync
+	// finishes a commit that did not end by committing the same deltas again.
+	// That is why no delta is removed before the record is taken away. The
+	// whole of it is in commitrecord.go.
+	//
 	// discardOverlays removes deltas whose bases are still untouched, which
 	// makes them worth nothing: every byte in them is also still readable
 	// from the source.
@@ -8641,10 +8738,34 @@ func run(cfg syncConfig) (runErr error) {
 			staged = nil
 			return nil
 		}
+		if len(staged) == 0 {
+			// An incremental that found nothing to copy: no delta, so no
+			// commit and no record of one.
+			return nil
+		}
 
-		for i, s := range staged {
+		// The record goes onto the target BEFORE the first commit, and that
+		// order is the mechanism (see MetadataFieldReplicaCommitting). From
+		// the first commit on, the bases are written by a process that
+		// outlives this run, and the record is the only thing that tells the
+		// next run so.
+		//
+		// If it cannot be written, nothing is committed. Every base is still
+		// untouched here, so the deltas are discarded like those of a copy
+		// that failed, and the replica stays wholly at its previous
+		// checkpoint.
+		devs := make([]string, 0, len(staged))
+		for _, s := range staged {
+			devs = append(devs, s.dev)
+		}
+		if err := writeCommitRecord(tgtMgr, cfg.TargetDomain, devs); err != nil {
+			discardOverlays(staged)
+			staged = nil
+			return fmt.Errorf("could not record on the target that this run is about to commit, so nothing was committed and the replica stays wholly at its previous checkpoint: %w", err)
+		}
+
+		for _, s := range staged {
 			trace.Info("Committing changes to base", "image", s.base, "disk", s.dev)
-			commitCmd := "qemu-img commit -b " + util.ShQuote(s.base) + " " + util.ShQuote(s.overlay)
 			// WATCHED, NEVER SIGNALLED. The commit is the one command that
 			// must not be abandoned -- interrupted part-way, the base is
 			// neither its old self nor its new one and no later run can
@@ -8654,28 +8775,40 @@ func run(cfg syncConfig) (runErr error) {
 			// beats" instead of repeating "still alive" for an hour, and
 			// the decision to intervene is a person's, made with the fact
 			// in hand.
-			if err := runTargetCommandWarnOnStall(commitCmd, fmt.Sprintf("committing changes for %s", s.overlay)); err != nil {
-				// THIS disk's base is no longer known-untouched, so its
-				// overlay stops being disposable scratch and becomes the only
-				// record of the delta. Kept.
+			if err := runTargetCommandWarnOnStall(commitCommand(s.base, s.overlay), fmt.Sprintf("committing changes for %s", s.overlay)); err != nil {
+				// EVERY delta of this run stays where it is, and the record
+				// with them.
 				//
-				// The disks AFTER it in the list were never attempted, so
-				// their bases are untouched and their overlays are worth
-				// exactly nothing -- the same state the discard path above
-				// deals with. Removing them here is not tidiness: the overlay
-				// name carries the parent checkpoint, so the next run against
-				// a different parent writes a different filename and orphans
-				// these permanently. Leaving them is how a target accumulates
-				// a delta-sized qcow2 per failure, which is the accretion the
-				// per-disk cleanup was written to stop and which moving the
-				// commit out of the workers quietly reintroduced.
-				if rest := staged[i+1:]; len(rest) > 0 {
-					trace.Info("discarding the deltas of disks whose commit was never attempted; their bases are untouched",
-						"disks", len(rest))
-					discardOverlays(rest)
-				}
-				return fmt.Errorf("%w -- the temporary image %s has been LEFT IN PLACE deliberately: the base may be partly committed, so that overlay is the only remaining record of this run's delta. Inspect both before removing it", err, s.overlay)
+				// THIS disk's base is no longer known-untouched, so its delta
+				// is what completes it. The disks before it are committed and
+				// the disks after it were never attempted, and their deltas
+				// stay all the same: the next sync finishes this commit by
+				// committing every one of them again
+				// (finishInterruptedCommit), which is what brings all the
+				// disks to ONE point in time. With a delta missing it could
+				// only refuse, and the replica would need a rebuild.
+				//
+				// They do not pile up. The overlay name carries the parent
+				// checkpoint, and the parent only moves on when a sync ends
+				// well, which is after that sync has committed and removed
+				// them. The other thing that changes the parent is a rebuild,
+				// and a rebuild removes them with the disks it replaces.
+				return fmt.Errorf("%w -- every temporary image of this run has been LEFT IN PLACE deliberately: %s may be partly committed, and those files hold the whole of this run's delta. The next sync finishes this commit from them; leave them there until then", err, s.base)
 			}
+		}
+
+		// Every commit has ended well. That goes on record BEFORE any delta
+		// is removed: until the record is gone the deltas are what a later
+		// run finishes this commit from, and a run that died between the two
+		// would otherwise leave a record with nothing to finish it from.
+		//
+		// A failure here fails the run and loses nothing. The bases are
+		// complete, and the next sync commits the same deltas again and
+		// records it.
+		if err := closeCommitRecord(tgtMgr, cfg.TargetDomain, measureReplicaWrittenAt("post-commit")); err != nil {
+			return fmt.Errorf("every commit ended well, and that could not be recorded on the target: %w -- the temporary images stay beside the disks, and the next sync commits them again and records it", err)
+		}
+		for _, s := range staged {
 			trace.Info("Removing temporary", "image", s.overlay)
 			if err := runTargetCommand("rm -f "+util.ShQuote(s.overlay), fmt.Sprintf("removing target image %s", s.overlay)); err != nil {
 				return err
@@ -8778,6 +8911,13 @@ func run(cfg syncConfig) (runErr error) {
 	// Unconditional, like the one below: a commit that failed partway, or one
 	// refused because this run lost the target lock, is exactly when the next
 	// run most needs to know a disk was touched.
+	//
+	// It never takes away the record commitStaged left before its first
+	// commit. commitStaged does that itself, and only where every commit ended
+	// well, with this same time: this write then finds nothing to change. A
+	// commit that failed keeps its record, and so does one this run stopped
+	// waiting for, since a stop signal cancels the wait and not the commit,
+	// which goes on writing after this stamp. The next sync finishes it.
 	recordReplicaWrittenAt("post-commit", tgtMgr, measureReplicaWrittenAt("post-commit"))
 
 	// -test=relay-gap: the wait a large disk puts between its copy and its

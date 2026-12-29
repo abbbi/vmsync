@@ -258,6 +258,20 @@ func TestMetadataPlanKeepsTheReplicaPromotable(t *testing.T) {
 	}
 }
 
+func TestMetadataPlanRemovesTheRecordOfAnInterruptedCommit(t *testing.T) {
+	// A restore puts the restore point's own copy in place of every disk, so a
+	// commit that was started into the disks it replaced describes nothing any
+	// more. pkg/failover refuses a promotion on that record, and promoting the
+	// restored replica is why anyone restores.
+	updates, removals := MetadataPlan(fullStatus(), testProvenance())
+	if !contains(removals, FieldReplicaCommitting) {
+		t.Errorf("%s is not removed: the restored replica is refused by -promote", FieldReplicaCommitting)
+	}
+	if _, set := updates[FieldReplicaCommitting]; set {
+		t.Errorf("%s is set by a restore", FieldReplicaCommitting)
+	}
+}
+
 func TestMetadataPlanPausesReplication(t *testing.T) {
 	// The field that makes the rest safe. Without it the next scheduled sync
 	// overwrites the restored data with exactly what the operator rolled away

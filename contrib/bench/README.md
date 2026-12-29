@@ -2159,7 +2159,11 @@ out gives the exact `virsh detach-disk` that removes it.
 The claim: **a sync that is told to stop gives the source back before it ends,
 however often it is told. A run stopped at the very end of its copy leaves a
 pair the next sync can use, and one stopped while libvirt is starting its
-backup job leaves no job behind.**
+backup job leaves no job behind. A run that is ended with no cleanup at all
+while it commits has written on the replica what it was about to do, and has
+left its delta files beside the disks. The next sync finishes that commit from
+them before it copies anything; without them it refuses, and a rebuild repairs
+the replica.**
 
 The first stop signal starts the cleanup: the guest is thawed, a source
 suspended for `-verify` resumed, the backup job stopped, the exports torn
@@ -2175,6 +2179,9 @@ and the agent signals each vmsync it started on top of that.
 | 33c | five SIGTERMs in the hold of 33a | the run logs the fourth and says that the fifth ends it. The sync after it removes what that left on the source, is incremental and verifies |
 | 33d | one SIGTERM when its last disk is complete | the cleanup removes that run's checkpoint from the source while the run is on its last steps, so the run fails and the replica keeps the checkpoint it had. The next sync is incremental and verifies |
 | 33e | two SIGTERMs when the run says it is starting its backup, a moment before it asks libvirt for the job | the run ends through its cleanup, and no backup job and no checkpoint of that run stay on the source. The next sync is incremental and verifies |
+| 33f | SIGKILL when the run says that it commits | the replica records which disks that commit was started into (`replica_committing`). The next sync is an ordinary one: it says that it has finished the commit a previous run left, is incremental, and leaves neither the record nor a delta file beside the replica's disks. A sync with `-verify=full` after it finds the replica equal to its source |
+| 33g | nothing: a sync is started while a disk that record names is held open for writing on the target | it stands down with exit 75, says so, and leaves the record, the recorded times and the files on the target as they were |
+| 33h | SIGKILL when a second run says that it commits, and its delta files are then removed from the target by hand | the next sync fails, with an exit that is not 75, says that the delta file is gone and that a rebuild repairs the replica, and leaves the record, the recorded times and the files as they were. A rebuild (`-reinit`) then ends well, says that it removed the delta files, and leaves no record and no delta file, not even one the stage plants beside a disk. A sync with `-verify=full` after it is incremental and finds the replica equal to its source |
 
 **How the signals are sent.** A watcher waits for a line of the run's log and
 signals the run, which it finds as the vmsync whose command line names that
@@ -2183,11 +2190,14 @@ signals are three hundredths of a second apart.
 The log of a phase that is tried more than once is removed before each try, so
 that a line left by the try before cannot stand for the run being watched.
 
-**33c, 33d and 33e depend on when a signal lands**, and are tried up to three
-times. 33c is graded when the fifth signal reached the run before it had
-ended, 33d when the cleanup did remove the checkpoint, and 33e when the run
-was told to stop before the start of its backup job had answered. Otherwise
-the check is recorded as `N/A`. The syncs after them are graded either way.
+**33c, 33d, 33e, 33f and 33h depend on when a signal lands**, and are tried up
+to three times. 33c is graded when the fifth signal reached the run before it
+had ended, 33d when the cleanup did remove the checkpoint, 33e when the run was
+told to stop before the start of its backup job had answered, and 33f and 33h
+when the kill left a disk of the replica newer than the time on record for it.
+Otherwise the check is recorded as `N/A`. The syncs after 33c, 33d and 33e are
+graded either way; those of 33f, 33g and 33h are made only when 33f was graded,
+and those of 33h only when its own kill landed as well.
 
 **33d is the window this stage exists for.** Once its last disk is complete, a
 run still stops its exports and stamps the replica before it keeps its
@@ -2208,12 +2218,48 @@ the signal before it says which port its backup job exports the disks on, or it
 never says the latter. A run stopped later than that is what 33a covers; what
 it left is checked all the same. It needs no agent in the guest.
 
+**33f is the kill that no cleanup answers.** `qemu-img commit` is a process on
+the target, and it goes on when the vmsync that started it is gone. The disk it
+writes ends up newer than the time the replica records for it, and a sync
+takes such a file for one somebody else wrote: with nothing else on record it
+refuses the replica, and so does every sync after it. So a run records which
+disks it is about to commit into, before its first commit, and keeps its delta
+files until it has recorded that every commit ended. The next sync finishes the
+commit from those files: it commits them again, which completes each disk
+however far the first attempt got, and only then copies. The stage looks at the
+replica only once no `qemu-img` on the target names one of its disks any more.
+It asks the guest to write first where `GUEST_DIRTY=yes` and the agent runs
+commands, since a run with nothing to commit never says that it commits and is
+not killed. A vmsync without the record fails 33f's first check, and the stage
+rebuilds the replica at the end so that whatever runs after it has a pair that
+syncs.
+
+**33h is what is left when those files are gone.** The stage kills a second
+run in its commit and removes its delta files from the target, as somebody who
+tidies a datastore would. Nothing on the target can complete those disks any
+more. The sync that follows must refuse and must not copy: a delta file of its
+own beside a record that is still there is one the sync after it would commit
+as if it finished that commit, and a replica that is not whole would then be on
+record as one that is. A rebuild is the repair. Before it, the stage leaves an
+empty file beside a disk under the name of a delta file, because a rebuild
+starts a new chain of checkpoints and no later sync would name such a file
+again: the rebuild has to remove it, or a promotion refuses over it for good.
+
+**33g needs a writer, and a real commit ends too soon to be one.** The stage
+starts a `qemu-nbd` on the target that exports the disk read-write and serves
+nobody: it holds the image with the same lock a commit holds it with, and
+writes nothing. It is found again by its pid file *and* by its socket in its
+command line, and ended whatever the sync did. Where no `qemu-nbd` can be
+started, 33g is recorded as `SKIP`.
+
 **A guest without an agent cannot be frozen.** 33b is recorded as `N/A` there
 and makes no sync after it; everything else still runs.
 
 It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
 running), a running source and a shut-off target, and it stands down when a
-backup job is already running on the source. About a minute on a small guest.
+backup job is already running on the source. About a minute on a small guest,
+and longer by two full comparisons of the replica (33f, 33h) and one rebuild of
+it (33h).
 
 ```bash
 ./bench.sh --stages stop-signal

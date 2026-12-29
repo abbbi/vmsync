@@ -154,6 +154,12 @@ func promoteTargetState(st libvirtsync.FailoverState, disksPresent, overlayPrese
 		// defect CI-02 named, in which -promote accepts a half-written disk
 		// and reports a normal data-loss window.
 		ReplicaIncomplete: st.ReplicaIncomplete,
+		// The record an incremental sync left when it started committing into
+		// these disks and nothing recorded that the commit ended. Without
+		// this line a base that holds a mix of two points in time is promoted
+		// as soon as the delta files beside it are gone, which are the only
+		// other trace such a commit leaves.
+		ReplicaCommitting: st.ReplicaCommitting,
 		// Changes nothing about whether this promotion is allowed; it changes
 		// what the plan SAYS about the window, which on a rolled-back replica
 		// is the age of a copy somebody chose rather than replication lag.

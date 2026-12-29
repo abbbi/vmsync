@@ -576,12 +576,13 @@ const (
 	// exists the comparison is therefore exact rather than cross-clock,
 	// which is what -timestamp-tolerance-sec exists to paper over.
 	//
-	// WHAT IT DOES NOT COVER: a run KILLED mid-flight. The signal handler
-	// stamps what it can, but it deliberately does not wait for the disk
-	// goroutines, so a disk still inside `qemu-img commit` when the signal
-	// lands is not recorded. That under-records, never over-records -- the
-	// next run may still refuse, exactly as it does today, and never
-	// wrongly accepts.
+	// WHAT IT DOES NOT COVER: a commit that goes on after the run that
+	// started it. `qemu-img commit` is a process on the target, and a run
+	// that is killed, or stopped by a signal while it waits for one, leaves
+	// it writing. Whatever stamp that run managed to take is older than what
+	// the commit writes next. MetadataFieldReplicaCommitting is the record
+	// for that case: the next sync finishes that commit, and records a time
+	// of its own for those disks, before it compares any file time.
 	//
 	// A promoted domain keeps its last stamp deliberately: the role gate
 	// refuses a sync into it long before the timestamp check runs, so
@@ -636,6 +637,62 @@ const (
 	// that was once somebody's replica must not carry a stale value onto a
 	// target. See the strip lists named in that field's comment.
 	MetadataFieldPendingCheckpoint = "pending_checkpoint"
+
+	// MetadataFieldReplicaCommitting names the replica disks a run is about
+	// to commit its copy into: "vda,vdb", by target dev. Written on the
+	// TARGET right before the first `qemu-img commit`, and taken away by the
+	// write that records when the disks were written
+	// (MetadataFieldReplicaWrittenAt), once every commit has been seen to
+	// end well.
+	//
+	// It exists because the commit outlives the run that started it. The
+	// commit is a process on the target: a vmsync that is killed, or stopped
+	// by a signal while it waits, leaves it running, and nothing that run
+	// recorded describes what the commit goes on to write. The base's file
+	// time then moves past everything on record. Without this field the next
+	// run cannot tell that from somebody else writing to the replica, so it
+	// refuses, and so does every run after it.
+	//
+	// While it is set, the delta file beside each named disk is what
+	// completes that disk, and everything here rests on those files staying
+	// as they are. The run that wrote the record removes none of them before
+	// it has taken the record away, and nothing else writes one while it is
+	// set. Three things read the record:
+	//
+	//   - the next sync stands down for as long as a named base is still open
+	//     for writing, which is that commit still at work;
+	//   - otherwise the next sync FINISHES the commit before it does anything
+	//     else to the replica. It commits the delta file of every named disk
+	//     again, which completes the disk however far the first attempt got,
+	//     takes the record away and removes the files. The replica is then
+	//     whole at the interrupted run's point in time, without the source.
+	//     The sync goes on as an ordinary incremental from last_checkpoint,
+	//     which the target still names because the interrupted run never
+	//     recorded its own (see MetadataFieldPendingCheckpoint for why the
+	//     older baseline is the right one). With a delta file gone it refuses
+	//     instead: nothing on the target can complete that disk, and only a
+	//     rebuild repairs the replica;
+	//   - a promotion refuses, because a base whose commit stopped part-way
+	//     is a mix of two points in time and nothing else on the domain says
+	//     so.
+	//
+	// A disk it does not name is not touched by any of this: a newer file
+	// there is still somebody else's write.
+	//
+	// WHAT IT COSTS: a write by somebody else to a NAMED disk, made while the
+	// record is set, goes unnoticed. The finish records the time the disk
+	// has once it is done.
+	//
+	// Not MetadataFieldReplicaIncomplete. That one says a FULL copy was
+	// writing the bases directly, so there is nothing beside them to finish
+	// from. This one says an incremental had a complete delta beside each
+	// base and was merging it in, which is why its commit can be finished.
+	// With the source gone, that is one command by hand (docs/RUNBOOK.md).
+	//
+	// Stripped wherever MetadataFieldPendingCheckpoint is, for the same
+	// reasons. A rebuild does not finish anything: it replaces the disks, and
+	// removes the delta files beside them.
+	MetadataFieldReplicaCommitting = "replica_committing"
 
 	// MetadataFieldReplicaIncomplete is written on the TARGET before a full
 	// copy starts destroying the replica that is there, and cleared by the
@@ -1110,6 +1167,7 @@ var metadataFieldOrder = []string{
 	MetadataFieldReplicationRole,
 	MetadataFieldLastCheckpoint,
 	MetadataFieldPendingCheckpoint,
+	MetadataFieldReplicaCommitting,
 	MetadataFieldReplicaIncomplete,
 	// Beside replica_incomplete: the three answer "are these disks the whole
 	// replica?", so a reader of `virsh dumpxml` sees them together.
@@ -2304,6 +2362,11 @@ var syncRedefineStrips = []string{
 	MetadataFieldVerifyState,
 	MetadataFieldVerifyFailedAt,
 	MetadataFieldPendingCheckpoint,
+	// A sync that got this far committed every disk it copies and saw each
+	// commit end, so no commit is waiting to be accounted for. This is also
+	// what keeps a source that was once somebody's replica from handing a
+	// record of its own to a target.
+	MetadataFieldReplicaCommitting,
 	// Cleared HERE and nowhere else on the success path, for exactly the
 	// reason pending_checkpoint is: reaching this function means the copy
 	// finished and is about to be recorded, so accepting the new replica
@@ -2729,6 +2792,7 @@ var recordReplicaTargetStrips = []string{
 	MetadataFieldFailureCount,
 	MetadataFieldReplicaWrittenAt,
 	MetadataFieldPendingCheckpoint,
+	MetadataFieldReplicaCommitting,
 	MetadataFieldVerifyState,
 	MetadataFieldVerifyFailedAt,
 	// A copy interrupted while this domain was somebody's replica says

@@ -174,6 +174,7 @@ func TestPromoteTargetStateMapsEveryField(t *testing.T) {
 		VerifyState:         libvirtsync.VerifyStateFailed,
 		VerifyFailedAt:      promoteTestNowUnix - 3600,
 		ReplicaIncomplete:   "verb=reinit,at=1700000100,action=9f3c1a2b4d5e6f70,host=prod01,aside=1700000100",
+		ReplicaCommitting:   "vda,vdb",
 	}
 
 	got := promoteTargetState(st, true, true)
@@ -192,6 +193,7 @@ func TestPromoteTargetStateMapsEveryField(t *testing.T) {
 		VerifyState:         libvirtsync.VerifyStateFailed,
 		VerifyFailedAt:      promoteTestNowUnix - 3600,
 		ReplicaIncomplete:   "verb=reinit,at=1700000100,action=9f3c1a2b4d5e6f70,host=prod01,aside=1700000100",
+		ReplicaCommitting:   "vda,vdb",
 		// SyncInFlight stays false whatever was observed: the promotion
 		// path holds this target's run lock, which a sync could not have
 		// let it take.
@@ -289,6 +291,46 @@ func TestPromoteCarriesAnInterruptedFullCopyIntoTheDecision(t *testing.T) {
 			t.Errorf("a forced promotion reported a data-loss window of %s; the metadata that figure is measured from describes the replica the interrupted copy replaced", plan.DataLoss)
 		}
 	})
+}
+
+// The same wiring for the record a commit leaves before it starts.
+//
+// The state under test has no delta file beside the disks: it is what remains
+// after a commit stopped part-way and a later sync failed, since that sync
+// replaces the file with its own and then removes it. Every other piece of
+// evidence reads clean, and the record is the only thing that still says a
+// base holds a mix of two points in time.
+func TestPromoteCarriesAnInterruptedCommitIntoTheDecision(t *testing.T) {
+	const named = "vda,vdb"
+
+	opts := func(force bool) failover.PromoteOptions {
+		return failover.PromoteOptions{
+			Mode:    failover.ModePlanned,
+			Start:   true,
+			Force:   force,
+			NowUnix: promoteTestNowUnix,
+		}
+	}
+
+	st := promotableState()
+	if _, err := failover.AssessPromote(promoteTargetState(st, true, false), opts(false)); err != nil {
+		t.Fatalf("the control was refused: %v", err)
+	}
+	st.ReplicaCommitting = named
+
+	if got := promoteTargetState(st, true, false).ReplicaCommitting; got != named {
+		t.Fatalf("replica_committing = %q, want %q -- the promotion path is not passing the record to the gate that refuses it", got, named)
+	}
+	_, err := failover.AssessPromote(promoteTargetState(st, true, false), opts(false))
+	if err == nil {
+		t.Fatal("a replica whose commit was never recorded as ended was promoted with no override, and with no delta file left to give it away")
+	}
+	if !strings.Contains(err.Error(), libvirtsync.MetadataFieldReplicaCommitting) || !strings.Contains(err.Error(), named) {
+		t.Errorf("refusal = %q, want it to name the record and the disks", err)
+	}
+	if _, err := failover.AssessPromote(promoteTargetState(st, true, false), opts(true)); err != nil {
+		t.Errorf("the override was refused: %v", err)
+	}
 }
 
 // The aside suffix is spelled in three packages that cannot import each other
