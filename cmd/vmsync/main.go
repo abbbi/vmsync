@@ -2853,6 +2853,11 @@ func run(cfg syncConfig) (runErr error) {
 	// cleanups that remove what it makes: abortBackup the job, and
 	// cleanupOrphanedCheckpoint the checkpoint. See backupStart.
 	var bkStart backupStart
+	// displacing follows the stretch of a rebuild from the record that says the
+	// replica is being replaced to its disks being set aside, for the signal
+	// handler: a rebuild that was told to stop first does not begin it, and one
+	// that has begun it is waited for. See replicaDisplacement.
+	var displacing replicaDisplacement
 	// backupMark names this run's own backup job, so that cleanup aborts that
 	// one and no other. Guarded by backupMu, and set before the start is
 	// asked for.
@@ -4232,6 +4237,14 @@ func run(cfg syncConfig) (runErr error) {
 			interruptedMu.Lock()
 			interrupted = true
 			interruptedMu.Unlock()
+			// A rebuild that has not come to its record yet does not write it
+			// any more: run() goes on beside this goroutine, and the record
+			// would be the next thing it does to the replica. Said before the
+			// cleanups below and not with the wait that follows them, so that
+			// a rebuild still at work on the source ends there. One that has
+			// asked already goes on, and is waited for below. See
+			// replicaDisplacement.
+			displacing.stop()
 			// The stop signals that follow this one are counted and logged
 			// while the cleanup below runs, and only number forceExitSignal
 			// ends the process: see that constant for why a second one must
@@ -4254,6 +4267,22 @@ func run(cfg syncConfig) (runErr error) {
 			go func() { defer cleanupWg.Done(); thawSource(sig.String()) }()
 			go func() { defer cleanupWg.Done(); cleanupOrphanedCheckpoint(sig.String()) }()
 			cleanupWg.Wait()
+
+			// A REBUILD THAT HAS BEGUN TO REPLACE THE REPLICA GETS TO SET ITS
+			// DISKS ASIDE, and this wait stands before cancel() for that reason.
+			// cancel()
+			// fails every command run() still has to send to the target, the
+			// renames among them: a rebuild cut off there leaves the disks of
+			// the last sync in place, whole, under a record that calls them
+			// half-written and names files set aside that do not exist.
+			//
+			// After the cleanups, which have given the source back by now and
+			// did not have to wait for this. A rebuild that never began the
+			// stretch is not waited for at all. See replicaDisplacement.
+			if began, ended := displacing.settle(displacementWait); began && !ended {
+				trace.Error("a rebuild has begun to replace the replica and has not set its disks aside in the time this cleanup waits for that; leaving all the same. It may have written its record on the replica (replica_incomplete) by now. A disk of this replica that is still under its own name on the target was not touched by this rebuild: it is what was there before it, whatever that record and a refused promotion say of it. docs/RUNBOOK.md says how to tell for each disk",
+					"signal", sig.String(), "vm", cfg.TargetDomain, "waited", displacementWait)
+			}
 			cancel()
 
 			// Give DefineDomain's own undefine-then-redefine window (see
@@ -5327,6 +5356,14 @@ func run(cfg syncConfig) (runErr error) {
 	// per-disk goroutine starts, and only read afterwards -- so no lock.
 	replacedDiskOwners := map[string]util.DiskOwner{}
 
+	// -test=stall-after-chain-drop and -test=stall-after-record hold a
+	// rebuild, at places no other sync comes to. A sync that is none would run
+	// to its end without the fault ever taking effect, and whoever asked for it
+	// would read a run that was never held as one that was.
+	if holdsARebuild(cfg.TestFault) && !cfg.Reinit {
+		return fmt.Errorf("-test=%s needs a rebuild, and this run is none: the fault holds a rebuild still at a place no other sync comes to. Pass -reinit or -force-clean", cfg.TestFault)
+	}
+
 	if cfg.Reinit {
 		trace.Warning("reinit requested: discarding checkpoint chain and existing target state", "domain", cfg.SourceDomain)
 
@@ -5411,8 +5448,9 @@ func run(cfg syncConfig) (runErr error) {
 			return err
 		}
 		// Asked again, because this is the last moment a job that started since
-		// the first check costs nothing. After this the replica is displaced,
-		// and a backup job libvirt refuses leaves it incomplete.
+		// the first check costs nothing. After this the source's chain is
+		// dropped and the replica is displaced, and a backup job libvirt
+		// refuses leaves it incomplete.
 		if err := libvirtsync.EnsureSourceIdle(srcDom, cfg.SourceDomain, markHost, qcowDisks); err != nil {
 			return err
 		}
@@ -5475,55 +5513,19 @@ func run(cfg syncConfig) (runErr error) {
 			}
 		}
 
-		// THEN arm, before anything below has displaced or deleted a single
-		// thing: before -force-clean removes the target definition, before the
-		// checkpoint chain is dropped, before the restore-point sweep, and
-		// before any `mv`.
+		// THE SOURCE FIRST, AND THE TARGET ONLY ONCE THE SOURCE IS DONE WITH.
 		//
-		// From the first of those onwards the target no longer holds what its
-		// own metadata claims, and until UpdateSyncMetadata records success
-		// nothing else on that domain says so -- last_checkpoint,
-		// last_sync_timestamp, replica_source and failure_count all still
-		// describe the replica this run is replacing. A run killed in that
-		// window (SIGTERM, whose handler calls os.Exit so nothing here gets
-		// to run; a dropped link; a lost power feed) therefore leaves a
-		// half-written image that -promote accepts, reporting a normal
-		// data-loss window, while the complete copy sits unused in the
-		// renamed-aside files.
+		// Dropping the chain and clearing the bitmaps it leaves behind are the
+		// two steps of a rebuild that can refuse, fail or be stopped for
+		// reasons of the SOURCE: a libvirt that does not answer, a bitmap that
+		// cannot be cleared. Nothing on the target is touched before both have
+		// ended. A rebuild that ends here has cost the pair its chain, which is
+		// what a rebuild costs anyway, and has left the replica as it was: its
+		// disks in place, its definition there also under -force-clean, and no
+		// record on it that says otherwise. A record written before these two
+		// steps would stay on a replica nothing has touched, call its disks
+		// half-written, and refuse its promotion.
 		//
-		// RETURNING here destroys nothing, which is exactly the point: the
-		// order makes an unarmed run impossible rather than merely unlikely.
-		// With -force-clean the value is written onto a domain that is about
-		// to be undefined, so it does not survive -- and that is fine, since
-		// a target with no domain at all is already refused by -promote with
-		// "there is nothing here to promote".
-		if err := armReplicaIncomplete(tgtMgr, cfg, reinitVerb(cfg), reinitAsideStamp); err != nil {
-			return fmt.Errorf("reinit: %w -- refusing to start, so NOTHING has been deleted, renamed or undefined on the target and this replica is exactly as it was. Without this record an interrupted reinit leaves a half-written replica that -promote accepts as healthy", err)
-		}
-
-		// -force-clean removes the target DEFINITION as well, before anything
-		// else touches it.
-		//
-		// A plain -reinit deliberately leaves it alone and lets DefineDomain
-		// replace it at the end, so a failed sync still has the old definition
-		// to fall back on. That is the right default and the wrong one for a
-		// domain whose definition is itself the obstacle: a half-applied
-		// redefine, a UUID collision, checkpoint metadata libvirt will not
-		// undefine around, an NVRAM file confusing the plain Undefine path.
-		// This is the flag for when the target is wedged, so the definition
-		// goes too -- and if the sync then fails there is no target domain
-		// left, which is the trade being asked for by name.
-		if cfg.ForceClean {
-			if err := forceCleanTargetDomain(tgtMgr, cfg); err != nil {
-				return fmt.Errorf("force-clean: %w", err)
-			}
-			// The removed definition is the only record of these files, so
-			// they are named now or never.
-			if left := formerReplicaFiles(cfg, qcowDisks, definedOnTarget); len(left) > 0 {
-				trace.Warning("-force-clean: the removed definition named disk files that are not where this replica's disks go, so this run does not replace them and they stay on the target. An external snapshot of the replica leaves its overlay this way",
-					"vm", cfg.TargetDomain, "files", strings.Join(left, ", "))
-			}
-		}
 		// Via dropCheckpointChain rather than DeleteAllManagedCheckpoints
 		// directly, so this works on a SHUT-DOWN source too. Deleting a
 		// checkpoint has qemu remove its bitmap, which only a running
@@ -5701,6 +5703,98 @@ func run(cfg syncConfig) (runErr error) {
 			}
 		}
 
+		// -test=stall-after-chain-drop: the rebuild stands still here, done with
+		// the source and with nothing of the replica touched, until the run is
+		// sent a stop signal. See TestFaultStallAfterChainDrop.
+		//
+		// Until the signal has arrived, and not until the run's commands are
+		// cancelled: the cleanup of a stop signal cancels them last, with the
+		// process about to leave, and a rebuild held until then would never
+		// come to the question below. Let go when the signal arrives, it goes
+		// on beside that cleanup, as a rebuild at work on the source does.
+		if cfg.TestFault == libvirtsync.TestFaultStallAfterChainDrop {
+			trace.Warning("TEST FAULT stall-after-chain-drop: the source's checkpoint chain is dropped and nothing of the replica has been touched. Holding the rebuild still until this run is sent a stop signal",
+				"waiting_seconds", int(testStallAfterChainDrop.Seconds()))
+			holdUntil(testStallAfterChainDrop, testStallSlice, func() bool {
+				interruptedMu.Lock()
+				defer interruptedMu.Unlock()
+				return interrupted
+			})
+		}
+
+		// FROM HERE UNTIL THE DISKS ARE SET ASIDE, THE CLEANUP OF A STOP SIGNAL
+		// WAITS FOR THIS RUN, and a signal that came before does not let it
+		// begin: see replicaDisplacement, also for where that wait ends. Asked
+		// right before the record below, which is the first thing this block
+		// does to the replica.
+		if !displacing.begin() {
+			return fmt.Errorf("%w: this rebuild was told to stop before it marked the replica, so nothing on the target has been deleted, renamed or undefined and the replica is exactly as it was. The source's checkpoint chain is dropped by now, so this pair still needs its rebuild: until -reinit is run again, or -reinit-after-failures reaches its count, an ordinary sync fails over the replica's disks that are in place", errStoppedBeforeRecording)
+		}
+		// For every way out of this block that is not its end: a rebuild that
+		// fails in here sets nothing more aside, and a cleanup that waits for
+		// it has to go on.
+		defer displacing.end()
+
+		// THEN arm, before anything below has displaced or deleted a single
+		// thing on the target: before -force-clean removes the target
+		// definition, before the restore-point sweep, and before any `mv`.
+		//
+		// From the first of those onwards the target no longer holds what its
+		// own metadata claims, and until UpdateSyncMetadata records success
+		// nothing else on that domain says so -- last_checkpoint,
+		// last_sync_timestamp, replica_source and failure_count all still
+		// describe the replica this run is replacing. A run that ends in that
+		// window with no cleanup at all (a kill, a dropped link, a lost power
+		// feed) therefore leaves a half-written image that -promote would
+		// accept, reporting a normal data-loss window, while the complete copy
+		// sits unused in the renamed-aside files.
+		//
+		// RETURNING here destroys nothing on the target, which is exactly the
+		// point: the order makes an unarmed run impossible rather than merely
+		// unlikely. The source's chain is dropped by now, so the pair needs a
+		// rebuild either way, and a rebuild is what this run was asked for.
+		// With -force-clean the value is written onto a domain that is about
+		// to be undefined, so it does not survive -- and that is fine, since
+		// a target with no domain at all is already refused by -promote with
+		// "there is nothing here to promote".
+		if err := armReplicaIncomplete(tgtMgr, cfg, reinitVerb(cfg), reinitAsideStamp); err != nil {
+			return fmt.Errorf("reinit: %w -- refusing to go on, so NOTHING has been deleted, renamed or undefined on the target and this replica is exactly as it was. The source's checkpoint chain is already dropped, so this pair still needs its rebuild: until -reinit is run again, or -reinit-after-failures reaches its count, an ordinary sync fails over the replica's disks that are in place. Without this record an interrupted reinit leaves a half-written replica that -promote accepts as healthy", err)
+		}
+
+		// -test=stall-after-record: the rebuild stands still here, past its
+		// record and with no disk moved, for longer than the cleanup of a stop
+		// signal takes. A cleanup that does not wait for this rebuild cancels
+		// during the hold. See TestFaultStallAfterRecord.
+		if cfg.TestFault == libvirtsync.TestFaultStallAfterRecord {
+			trace.Warning("TEST FAULT stall-after-record: this rebuild is past its record on the replica and has moved no disk. Holding it still",
+				"waiting_seconds", int(testStallAfterRecord.Seconds()))
+			holdUntil(testStallAfterRecord, testStallSlice, func() bool { return ctx.Err() != nil })
+		}
+
+		// -force-clean removes the target DEFINITION as well, before anything
+		// else touches the target.
+		//
+		// A plain -reinit deliberately leaves it alone and lets DefineDomain
+		// replace it at the end, so a failed sync still has the old definition
+		// to fall back on. That is the right default and the wrong one for a
+		// domain whose definition is itself the obstacle: a half-applied
+		// redefine, a UUID collision, checkpoint metadata libvirt will not
+		// undefine around, an NVRAM file confusing the plain Undefine path.
+		// This is the flag for when the target is wedged, so the definition
+		// goes too -- and if the sync then fails there is no target domain
+		// left, which is the trade being asked for by name.
+		if cfg.ForceClean {
+			if err := forceCleanTargetDomain(tgtMgr, cfg); err != nil {
+				return fmt.Errorf("force-clean: %w", err)
+			}
+			// The removed definition is the only record of these files, so
+			// they are named now or never.
+			if left := formerReplicaFiles(cfg, qcowDisks, definedOnTarget); len(left) > 0 {
+				trace.Warning("-force-clean: the removed definition named disk files that are not where this replica's disks go, so this run does not replace them and they stay on the target. An external snapshot of the replica leaves its overlay this way",
+					"vm", cfg.TargetDomain, "files", strings.Join(left, ", "))
+			}
+		}
+
 		// Deliberately NOT undefining the target domain anywhere in this block.
 		// A tgtDom.Undefine() right after the running check would leave the
 		// target undefined for the entire disk-copy duration below -- often
@@ -5734,8 +5828,8 @@ func run(cfg syncConfig) (runErr error) {
 		// mistakes are not symmetric. Defaulting to delete costs an
 		// unrecoverable loss the one time it is wrong; defaulting to rename
 		// costs disk space and a stale file to clean up, and says so loudly
-		// in the log every time. Nothing reaps the aside files -- they are
-		// deliberately somebody's decision, not a background job's.
+		// in the log every time. Nothing reaps the aside files unless
+		// -reclaim-leftovers-after says so: a decision, not a background job.
 		if len(qcowDisks) > 0 {
 			if err := sweepRestorePointsForReinit(ctx, cfg, targetSSHClient,
 				replicaPath(cfg, qcowDisks[0])); err != nil {
@@ -5816,6 +5910,10 @@ func run(cfg syncConfig) (runErr error) {
 				return fmt.Errorf("reinit: %s target disk %s: %w: %s", cfg.ReplacedDiskAction, reinitTargetPath, err, out)
 			}
 		}
+		// Every disk of the replica is out of the way, set aside or removed:
+		// what the record says of the target is true from here on, and a
+		// cleanup that waited for this goes on.
+		displacing.end()
 		trace.Info("reinit complete, proceeding with full sync")
 	}
 
@@ -5863,7 +5961,7 @@ func run(cfg syncConfig) (runErr error) {
 	// half-written base under a description of the replica that preceded it,
 	// and -promote reads that description and accepts.
 	//
-	// Not for a -reinit run, which armed the field at the top of its own
+	// Not for a -reinit run, which armed the field in its own
 	// block with verb=reinit AND the aside stamp. Overwriting it here would
 	// replace the one record that names the .vmsync-replaced-<stamp> files
 	// with one that names nothing -- turning a recoverable interruption into
@@ -5890,7 +5988,7 @@ func run(cfg syncConfig) (runErr error) {
 				return fmt.Errorf("check target disk existence for %s: %w", targetPath, err)
 			}
 			if exists {
-				return fmt.Errorf("full sync requested but target disk already exists on target host: %s", targetPath)
+				return fmt.Errorf("full sync requested but target disk already exists on target host: %s -- the source has no vmsync checkpoint to continue from, so this run would copy in full, and a full copy does not write over a disk that is there. That disk can be a whole replica: a rebuild that ended once it had dropped the source's checkpoints and before it replaced the replica leaves exactly this, and so do checkpoints removed on the source. Do not remove it by hand. Check -target-domain and -target-disk-path, then run -reinit, which sets that disk aside and copies in full; -reinit-after-failures does that by itself once its count is reached", targetPath)
 			}
 		}
 	}
@@ -5902,7 +6000,7 @@ func run(cfg syncConfig) (runErr error) {
 	// half-written base under a description of the replica that preceded it,
 	// and -promote reads that description and accepts.
 	//
-	// Not for a -reinit run, which armed the field at the top of its own
+	// Not for a -reinit run, which armed the field in its own
 	// block with verb=reinit AND the aside stamp. Overwriting it here would
 	// replace the one record that names the .vmsync-replaced-<stamp> files
 	// with one that names nothing -- turning a recoverable interruption into

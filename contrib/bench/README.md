@@ -2175,7 +2175,11 @@ while it commits has written on the replica what it was about to do, and has
 left its delta files beside the disks. The next sync finishes that commit from
 them before it copies anything; without them it refuses, and a rebuild repairs
 the replica. A rebuild finishes nothing: the delta files beside a disk go the
-way that disk goes, removed with it or set aside under its name.**
+way that disk goes, removed with it or set aside under its name. And a rebuild
+that is told to stop is not cut off between the record it writes on the
+replica and the disks it sets aside: told before it comes to the record, it
+writes none; told after, it sets the disks aside first, and the cleanup of
+the stop waits for that.**
 
 The first stop signal starts the cleanup: the guest is thawed, a source
 suspended for `-verify` resumed, the backup job stopped, the exports torn
@@ -2195,6 +2199,8 @@ and the agent signals each vmsync it started on top of that.
 | 33g | nothing: a sync is started while a disk that record names is held open for writing on the target | it stands down with exit 75, says so, and leaves the record, the recorded times and the files on the target as they were |
 | 33h | SIGKILL when a second run says that it commits, and its delta files are then removed from the target by hand | the next sync fails, with an exit that is not 75, says that the delta file is gone and that a rebuild repairs the replica, and leaves the record, the recorded times and the files as they were. A rebuild (`-reinit`) that is made to delete what it replaces then ends well, says that it removed the delta files, and leaves no record and no delta file, not even one the stage plants beside a disk. A sync with `-verify=full` after it is incremental and finds the replica equal to its source |
 | 33i | nothing: a rebuild that is made to set aside what it replaces, with a file named like a delta file planted beside the first disk of the replica | it ends well and says that it set the delta files aside. No delta file is left beside the replica's disks, and what is set aside for that disk on the target is exactly the disk as `<disk>.vmsync-replaced-<stamp>` and the planted file as `<disk>.vmsync-replaced-<stamp>_vmsync-cpt-bench-planted`, one stamp for both. The sync after it is incremental and verifies |
+| 33j | one SIGTERM while `-test=stall-after-chain-drop` holds a rebuild still, done with the source and with nothing of the replica touched | the hold lets the rebuild go when the signal arrives, and the rebuild writes no record of an unfinished copy on the replica (`replica_incomplete`). That record, the checkpoint and the time the replica records, and every disk with what is set aside for it read the same after the rebuild as before it. vmsync's checkpoints on the source are gone by then: the rebuild had finished with the source before it was held |
+| 33k | one SIGTERM while `-test=stall-after-record` holds a rebuild still for three seconds, its record written and no disk moved | the run does not end before it has set every disk of the replica aside, under the stamp that record names (`aside=`). A rebuild after it ends well and takes the record away, and the sync after that is incremental and verifies |
 
 **How the signals are sent.** A watcher waits for a line of the run's log and
 signals the run, which it finds as the vmsync whose command line names that
@@ -2211,7 +2217,7 @@ when the kill left a disk of the replica newer than the time on record for it.
 Otherwise the check is recorded as `N/A`. The syncs after 33c, 33d and 33e are
 graded either way; those of 33f, 33g and 33h are made only when 33f was graded,
 and those of 33h only when its own kill landed as well. 33i kills nothing and
-is made whether or not those kills landed.
+is made whether or not those kills landed, and so are 33j and 33k after it.
 
 **33d is the window this stage exists for.** Once its last disk is complete, a
 run still stops its exports and stamps the replica before it keeps its
@@ -2275,6 +2281,42 @@ name the leftover sweep knows a displaced disk by, so
 `-reclaim-leftovers-after` removes it with the disk (stage 19 checks that).
 What the rebuild set aside is removed again before the stage goes on.
 
+**33j and 33k are the two sides of one moment.** A rebuild records on the
+replica that a full copy of it has started, and sets the disks aside about a
+quarter of a second later. A run that ends between the two leaves the disks of
+the last sync in place, whole, under a record that calls them half-written and
+names files that are not there, and a promotion is refused over a replica that
+is intact. The cleanup of a stop signal would be one way to get there: it
+cancels the commands the run still has to send to the target, the renames
+among them. So a rebuild finishes with the source first, asks right before
+its record whether it has been told to stop, and is waited for by that cleanup
+once it has asked.
+
+Neither side can be met by a signal sent from outside, so each phase holds
+the rebuild at its place with a fault. 33j: between the source and the record
+a real run spends milliseconds. `-test=stall-after-chain-drop` holds the
+rebuild there and lets it go when the signal arrives. It then comes to its
+record while the cleanup runs, which is what a rebuild at work on the source
+does, and must write none: the target has to read as it did before. A vmsync
+that marks the replica all the same fails here, and so does one whose signal
+handler does not tell the rebuild to stop before it starts its cleanups. The
+phase also shows the order on a real pair, since vmsync's checkpoints on the
+source are gone when the rebuild is held. Only vmsync's own are read: a
+rebuild leaves another tool's where they are. 33k: the cleanup takes a fifth
+of a second before it cancels, about as long as the rebuild needs from its
+record to its renames, so whether a cleanup that does not wait cuts the
+rebuild off depends on the host. `-test=stall-after-record` holds the rebuild
+for three seconds right after the record. Every disk must then be set aside
+under the stamp the record names, which only a cleanup that waits allows.
+
+Both rebuilds are made with `-replaced-disk-action=rename`, whatever
+`REPLACED_DISK_ACTION` says, because a rebuild that deletes leaves nothing to
+look for; the rebuild that repairs the replica after them does what the bench
+is set to. A vmsync that does not know a fault fails the first check of the
+phase that needs it. What 33j and 33k cannot stage is a run that is killed, or
+a target that fails the rename, between the record and the last rename: the
+record then stays on disks that were never moved.
+
 **33g needs a writer, and a real commit ends too soon to be one.** The stage
 starts a `qemu-nbd` on the target that exports the disk read-write and serves
 nobody: it holds the image with the same lock a commit holds it with, and
@@ -2289,7 +2331,7 @@ It needs `TAMPER_DISK_DEV` (the disk whose export tells whose backup job is
 running), a running source and a shut-off target, and it stands down when a
 backup job is already running on the source. About a minute and a half on a
 small guest, and longer by two full comparisons of the replica (33f, 33h) and
-two rebuilds of it (33h, 33i).
+three rebuilds of it (33h, 33i, and the one after 33k).
 
 ```bash
 ./bench.sh --stages stop-signal

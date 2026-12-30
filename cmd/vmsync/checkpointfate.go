@@ -23,17 +23,23 @@ import (
 	"time"
 )
 
-// errStoppedBeforeRecording ends a run at the two moments where it and the
+// errStoppedBeforeRecording ends a run at the three moments where it and the
 // cleanup of a stop signal have to agree, when the cleanup was first:
 //
+//   - before a rebuild marks the replica: marked and then cut off before its
+//     disks are set aside, the replica would stay whole under a record that
+//     calls it half-written, so it is not marked (see replicaDisplacement);
 //   - before the start of its backup job: the cleanup has been and gone, so a
 //     job started now would be stopped by nobody, and none is started (see
 //     backupStart);
 //   - at the end of its copy: the cleanup took the run's checkpoint, to remove
 //     it from the source, before run() could keep it (see checkpointFate).
 //
-// Either way nothing is recorded on the target, which goes on naming the
-// checkpoint before it, so the next sync copies from there again.
+// Each time nothing is recorded on the target. After the last two it goes on
+// naming the checkpoint before this run's, so the next sync copies from there
+// again. A rebuild stopped at the first has dropped the source's chain by
+// then, so the pair still needs its rebuild: an ordinary sync finds no chain
+// on the source and the replica's disks in place, and fails.
 //
 // main() does not count it toward -reinit-after-failures: it says that the run
 // was stopped, and nothing about the replica.

@@ -15710,7 +15710,9 @@ stage_frozen_start() {
 # that commit from them before it copies anything. Without them it refuses,
 # and a rebuild repairs the replica. A rebuild finishes nothing: the delta
 # files beside a disk go the way that disk goes, removed with it or set aside
-# under its name.
+# under its name. And a rebuild that is told to stop does not end between the
+# record it writes on the replica and the disks it sets aside: told before the
+# record, it writes none; told after it, it sets the disks aside first.
 #
 # TWO SIGNALS ARE WHAT A SUPERVISOR SENDS. systemd signals every process of
 # vmsync-agent's unit, and the agent signals each vmsync it started on top of
@@ -15777,6 +15779,25 @@ stage_frozen_start() {
 #        promotion takes it for a delta file of the new disk. The sync after
 #        it is incremental. This phase kills nothing, and is made whether or
 #        not the kills of 33f and 33h landed.
+#   33j  one SIGTERM while -test=stall-after-chain-drop holds a rebuild still,
+#        done with the source and with nothing of the replica touched. The
+#        hold lets the rebuild go when the signal arrives, so it comes to its
+#        record while the cleanup of that signal runs, and has to write none:
+#        the record, the disks and what is set aside for them read the same
+#        after it as before. The source's own checkpoints are gone by then,
+#        which shows that a rebuild finishes with the source before it comes
+#        to the replica, so one that fails or is stopped there has left the
+#        replica alone.
+#   33k  one SIGTERM while -test=stall-after-record holds a rebuild still, its
+#        record written and no disk moved, for longer than the cleanup of that
+#        signal takes. A cleanup that did not wait for the rebuild would
+#        cancel the renames that follow, and the replica would stay whole
+#        under a record that calls it half-written and names files that are
+#        not there. So the run sets every disk aside before it ends, under
+#        the stamp the record names. A rebuild then repairs the replica, and
+#        the sync after it is incremental. Like 33i, both phases are made
+#        whether or not the kills of 33f and 33h landed, and both set aside
+#        what they replace.
 #
 # 33c, 33d, 33e, 33f and 33h depend on when a signal lands. 33c is graded when
 # the fifth signal reached the run before it had ended, 33d when the cleanup
@@ -16110,6 +16131,149 @@ stop_signal_sets_aside() {
 		"exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
 }
 
+# stop_signal_set_aside_under STAMP -- the disks of the replica that are NOT
+# set aside on the target under STAMP, the stamp the replica's record of an
+# unfinished copy names. Nothing when every one of them is. A record that names
+# no stamp has every disk listed, since nothing is set aside under no name, and
+# a replica whose disks cannot be read says so in their place: either way what
+# comes back is not nothing.
+#
+# The disks are collected before the target is asked about any of them, for
+# the reason target_disk_paths gives: asked inside a loop that reads them, ssh
+# takes the rest of the list for its own input, and the disks after the first
+# are never looked at.
+stop_signal_set_aside_under() {
+	local stamp="$1" disk aside
+	local -a disks=()
+	mapfile -t disks < <(target_disk_paths)
+	if [ "${#disks[@]}" = 0 ]; then
+		printf 'every one: the disks of the replica could not be read from its definition'
+		return 0
+	fi
+	for disk in "${disks[@]}"; do
+		aside="$(stop_signal_aside_files "$disk")"
+		case "$stamp|"$'\n'"$aside"$'\n' in
+		[0-9]*"|"*$'\n'"$disk.vmsync-replaced-$stamp"$'\n'*) ;;
+		*) printf '%s ' "$disk" ;;
+		esac
+	done
+}
+
+# stop_signal_stopped_rebuild SC -- 33j and 33k: a rebuild that is told to stop
+# before it has set a disk aside.
+#
+# A rebuild records on the replica that a full copy of it has started, and
+# sets its disks aside a moment later. A run that ends between the two leaves
+# the disks of the last sync in place, whole, under a record that calls them
+# half-written and names files that are not there: a promotion is refused over
+# a replica that is intact. So a rebuild finishes with the source first, and
+# from there a stop signal has one of two outcomes. Told to stop before it
+# asks, it writes no record and leaves the replica as it was. Told to stop
+# after, it sets the disks aside before it ends, under the stamp the record
+# names, and the cleanup of the signal waits for that.
+#
+# Each phase holds the rebuild at its place with a fault, because neither
+# place can be met by a signal sent from outside. 33j: between the source and
+# the record a real run spends milliseconds. -test=stall-after-chain-drop holds
+# the rebuild there and lets it go when the signal arrives, so that it comes
+# to its record while the cleanup runs, as a rebuild at work on the source
+# does. 33k: from the record to the first rename a real run takes about a
+# quarter of a second, and the cleanup of a signal takes about as long before
+# it cancels, whether it waits for the rebuild or not. -test=stall-after-record
+# holds the rebuild there for three seconds, so that only a cleanup that waits
+# lets it set its disks aside.
+#
+# Both set aside what they replace, whatever the bench is set to: a rebuild
+# that deletes leaves nothing to look for. The rebuild that repairs the
+# replica after them does what the bench is set to.
+#
+# A function of its own for the reason stop_signal_sets_aside is one: the stage
+# ends in two places, and these phases need a pair that can be rebuilt and
+# nothing else.
+stop_signal_stopped_rebuild() {
+	local sc="$1" ok out watch sent before after own_before own_after record stamp missing saved_action
+	local -a disks=()
+	mapfile -t disks < <(target_disk_paths)
+	if [ "${#disks[@]}" = 0 ]; then
+		ungraded_row "$sc" "rebuild-held: a rebuild told to stop before it marks the replica leaves the target as it was" N/A "the disks of $TARGET_DOMAIN could not be read from its definition, so what a stopped rebuild did with them cannot be told"
+		ungraded_row "$sc" "rebuild-held: that rebuild had finished with the source before it was held" N/A "no rebuild was held"
+		ungraded_row "$sc" "rebuild-marked: a rebuild told to stop once it has marked the replica sets its disks aside before it ends" N/A "no rebuild was stopped"
+		ungraded_row "$sc" "rebuild-marked: a rebuild repairs that replica, and the sync after it is incremental and verifies" N/A "no rebuild was stopped"
+		return 0
+	fi
+	out="$RUN_DIR/stop-signal.sent"
+	saved_action="$REPLACED_DISK_ACTION"
+	REPLACED_DISK_ACTION=rename
+
+	# --- 33j: told to stop before it has marked the replica --------------------
+	# vmsync's own checkpoints, and not every checkpoint of the source: a
+	# rebuild drops its own and leaves another tool's.
+	before="$(interrupted_reinit_state)"
+	own_before="$(source_own_checkpoints | tr '\n' ' ')"
+	rm -f "$out" "$RUN_DIR/logs/$sc.rebuild-held.log"
+	stop_signal_send "$RUN_DIR/logs/$sc.rebuild-held.log" 'TEST FAULT stall-after-chain-drop' "$RUN_DIR/prom/$sc.rebuild-held.prom" 1 "$out" &
+	watch=$!
+	bench_sync "$sc" rebuild-held -reinit -test=stall-after-chain-drop
+	kill "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	sent="$(sed -n 's/^sent=//p' "$out" 2>/dev/null || true)"
+	after="$(interrupted_reinit_state)"
+	own_after="$(source_own_checkpoints | tr '\n' ' ')"
+	if grep_q 'unknown -test fault' "$RUN_LOG"; then
+		fo_check "$sc" "rebuild-held: a rebuild told to stop before it marks the replica leaves the target as it was" 1 \
+			"this vmsync does not know -test=stall-after-chain-drop, so a rebuild cannot be held between its work on the source and the record it writes on the replica. $(log_reason "$RUN_LOG")"
+		ungraded_row "$sc" "rebuild-held: that rebuild had finished with the source before it was held" N/A "no rebuild was held"
+	else
+		# The target is everything of that reading but its last part, the
+		# source's checkpoints, which a rebuild drops first. A reading that
+		# does not name the replica's first disk is no reading: two of those
+		# are equal too. The run says that it ended by the signal in one of
+		# two lines, whichever of the rebuild and the cleanup is over first.
+		if [ "${sent:-0}" = 1 ] && [ "$RUN_RC" != 0 ] &&
+			{ grep_q 'cleanup complete, forcing process exit' "$RUN_LOG" || grep_q 'told to stop before it marked the replica' "$RUN_LOG"; } &&
+			[ -z "${after%%|*}" ] && [ "${after%|*}" = "${before%|*}" ] && [[ "${before%|*}" == *"${disks[0]} "* ]]; then ok=0; else ok=1; fi
+		fo_check "$sc" "rebuild-held: a rebuild told to stop before it marks the replica leaves the target as it was" "$ok" \
+			"${sent:-0} of 1 signal was sent while -test=stall-after-chain-drop held the rebuild, exit=$RUN_RC, and $RUN_LOG has to say 'cleanup complete, forcing process exit' or 'told to stop before it marked the replica'. The replica's record of an unfinished copy is '${after%%|*}' after it, want none. Before it the target was '${before%|*}' and after it '${after%|*}', want them the same and naming ${disks[0]}: each is that record, the checkpoint and the time the replica records, and every disk with what is set aside for it. A replica that is marked while its disks are still in place is refused by a promotion as half-written, whole as it is. $(log_reason "$RUN_LOG")"
+		if [ -n "$own_before" ] && [ -z "$own_after" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "rebuild-held: that rebuild had finished with the source before it was held" "$ok" \
+			"the source's vmsync checkpoints were '$own_before' before that rebuild, want some, and are '$own_after' after it, want none: the hold stands where a rebuild has dropped the source's chain and has touched nothing of the replica, so a rebuild that fails or is stopped on the source has left the replica alone. $(log_reason "$RUN_LOG")"
+	fi
+
+	# --- 33k: told to stop when it has marked the replica ----------------------
+	rm -f "$out" "$RUN_DIR/logs/$sc.rebuild-marked.log"
+	stop_signal_send "$RUN_DIR/logs/$sc.rebuild-marked.log" 'TEST FAULT stall-after-record' "$RUN_DIR/prom/$sc.rebuild-marked.prom" 1 "$out" &
+	watch=$!
+	bench_sync "$sc" rebuild-marked -reinit -test=stall-after-record
+	REPLACED_DISK_ACTION="$saved_action"
+	kill "$watch" 2>/dev/null || true
+	wait "$watch" 2>/dev/null || true
+	sent="$(sed -n 's/^sent=//p' "$out" 2>/dev/null || true)"
+	record="$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")"
+	stamp="$(replica_incomplete_key "$record" aside)"
+	missing="$(stop_signal_set_aside_under "$stamp")"
+	if grep_q 'unknown -test fault' "$RUN_LOG"; then
+		fo_check "$sc" "rebuild-marked: a rebuild told to stop once it has marked the replica sets its disks aside before it ends" 1 \
+			"this vmsync does not know -test=stall-after-record, so a rebuild cannot be held between the record it writes on the replica and the first disk it sets aside. $(log_reason "$RUN_LOG")"
+	else
+		# A record that names no stamp has every disk listed as missing.
+		if [ "${sent:-0}" = 1 ] && [ "$RUN_RC" != 0 ] && [ -z "$missing" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "rebuild-marked: a rebuild told to stop once it has marked the replica sets its disks aside before it ends" "$ok" \
+			"${sent:-0} of 1 signal was sent while -test=stall-after-record held the rebuild past its record, exit=$RUN_RC. The replica's record of an unfinished copy is '$record' after it, want one that names the stamp the disks are set aside under (aside=), and the disks of the replica that are not set aside under that stamp are '$missing', want none. A cleanup that does not wait for the rebuild cancels its renames, and leaves the disks of the last sync in place under a record that calls them half-written and names files that do not exist. $(log_reason "$RUN_LOG")"
+	fi
+
+	# What a stopped rebuild leaves is a rebuild's to repair, and nothing else's.
+	bench_sync "$sc" rebuilt-after-stop -reinit
+	record="$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")"
+	if bench_sync_ok && [ -z "$record" ]; then ok=0; else ok=1; fi
+	# A full copy of every disk for each rebuild above: nothing in this stage
+	# reads them again.
+	sweep_replaced_disks
+	bench_sync "$sc" after-rebuilt-after-stop -verify=fast
+	if [ "$ok" = 0 ] && bench_sync_ok && grep_q 'starting incremental pull backup' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "rebuild-marked: a rebuild repairs that replica, and the sync after it is incremental and verifies" "$ok" \
+		"the rebuild after the stopped ones has to end well and take the record away: the replica's record of an unfinished copy is '$record' after it, want none. The sync after it: exit=$RUN_RC, and it is incremental only if $RUN_LOG says 'starting incremental pull backup'. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+}
+
 # 33g's writer on the TARGET: a qemu-nbd that exports a disk of the replica
 # read-write and serves nobody. It holds the image the way a commit does, with
 # the lock qemu takes on an image it writes, and it writes nothing. A unix
@@ -16324,6 +16488,7 @@ stage_stop_signal() {
 		ungraded_row "$sc" "delta-gone: a rebuild repairs that replica and leaves no delta file beside its disks" N/A "no run was killed in its commit"
 		ungraded_row "$sc" "delta-gone: the rebuilt replica syncs incrementally and compares equal to its source" N/A "no run was killed in its commit"
 		stop_signal_sets_aside "$sc"
+		stop_signal_stopped_rebuild "$sc"
 		return 0
 	fi
 	record="$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replica_committing)"
@@ -16403,6 +16568,9 @@ stage_stop_signal() {
 
 	# --- 33i: a rebuild that sets the disks aside ------------------------------
 	stop_signal_sets_aside "$sc"
+
+	# --- 33j, 33k: a rebuild told to stop before it has set a disk aside -------
+	stop_signal_stopped_rebuild "$sc"
 
 	# A pair that still does not sync would have every stage after this one
 	# stand down at its baseline, for a reason that is this stage's.

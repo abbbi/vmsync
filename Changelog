@@ -3,7 +3,7 @@ Claude: Stop tampering my changelog !!!
 Version 0.60
 -----------
 
-vmsync:
+ vmsync:
  Breaking changes:
  * checkpoint name now contains creation timestamp as well as a salt so we can't
  pickup out of order / other chains leading to corruption
@@ -38,18 +38,25 @@ vmsync:
  Fixes:
  * Fix vmsync could not be used anymore without the bridge helper
  * Fix vmsync should complain when we have VMs with non replicable disks
- * Fix vmsync killed mid-flight cannot resume with -reinit if the last reported checkpoint can't be deleted, now
+ * Fix vmsync killed mid-flight cannot resume with -reinit
+ if the last reported checkpoint can't be deleted, now
  only deleting the checkpoint metadata in that case
- * Fix vmsync killed mid-flight would try to abort **all** blockjobs instead of it's owned ones
- * Fix -reinit-after-failures didn't work when target VM definition didn't exist since reinit counter wouldn't increase
- * Fix quiescing timing where backup started shortly after a thaw preventing perfect coherency in certain scenarios
+ * Fix vmsync killed mid-flight would try to abort **all**
+ blockjobs instead of it's owned ones
+ * Fix -reinit-after-failures didn't work when target VM definition
+ didn't exist since reinit counter wouldn't increase
+ * Fix quiescing timing where backup started shortly after a thaw
+ preventing perfect coherency in certain scenarios
  
  Misc:
- * Default binary paths are now /usr/bin instead of /usr/local/bin since we're supposed to use RPM/DEB packages
- * Compute average thoughput per timeframe for log lines instead of per actual copy process
+ * Default binary paths are now /usr/bin instead of /usr/local/bin
+ since we're supposed to use RPM/DEB packages
+ * Compute average thoughput per timeframe for log lines instead of
+ per actual copy process
  * CTRL+C and SIGTERMs sent from agent now wait for queued cleanup
  * Don't start a backup job nor count it towards failures when
  CTRL+C or SIGTERM is sent to vmsync and job is not started yet
+ * -reinit now starts to cleanup source before trying to check target
 
 Version 0.50 (never officially released, big beta testing)
 -----------

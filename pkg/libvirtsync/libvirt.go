@@ -325,11 +325,46 @@ const (
 	//
 	// It does nothing for a guest that could not be frozen.
 	TestFaultStalledLog = "stalled-log"
+
+	// TestFaultStallAfterChainDrop holds a rebuild still once it has dropped
+	// the source's checkpoint chain and cleared the bitmaps that left behind,
+	// and before it does anything to the replica. The hold ends when the run
+	// is sent a stop signal, and after thirty seconds by itself.
+	//
+	// It exists so that a stop signal can reach a rebuild at the one moment
+	// that tells two things about it: that it finishes with the source before
+	// it records anything on the replica, and that, told to stop there, it
+	// records nothing at all. In a real run that moment lasts milliseconds,
+	// and a signal sent from outside lands on either side of it as it
+	// happens. The rebuild goes on from the hold while the cleanup of that
+	// signal runs, as one at work on the source would. What has to be left is
+	// a replica that is as it was, with no record that a full copy of it was
+	// started.
+	//
+	// Refused for a run that is not a rebuild: nothing else drops a chain.
+	TestFaultStallAfterChainDrop = "stall-after-chain-drop"
+
+	// TestFaultStallAfterRecord holds a rebuild still for three seconds once
+	// it has recorded on the replica that a full copy has started, and before
+	// it sets a disk aside. The hold ends early when the run's commands are
+	// cancelled.
+	//
+	// It exists so that a stop signal finds a rebuild between its record and
+	// its first rename for longer than the cleanup of that signal takes. That
+	// cleanup has to wait for the rebuild to set its disks aside before it
+	// cancels the run's commands. One that does not wait cancels during the
+	// hold, and the replica is left marked with its disks in place. In a real
+	// run the renames are a quarter of a second away, which a cleanup can
+	// outlast without waiting for anything.
+	//
+	// Refused for a run that is not a rebuild: nothing else writes that
+	// record at that place.
+	TestFaultStallAfterRecord = "stall-after-record"
 )
 
 // TestFaults is every accepted -test value, for validation and for the flag's
 // own help text.
-var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap, TestFaultStallAfterBackupStart, TestFaultFailBackupStart, TestFaultSlowBackupStart, TestFaultSlowFreeze, TestFaultLateFreezeAnswer, TestFaultStalledLog}
+var TestFaults = []string{TestFaultFailureDefine, TestFaultCorruptBeforeChecksum, TestFaultCorruptAfterCommit, TestFaultFailLastDisk, TestFaultDieWritingBase, TestFaultStallAfterLock, TestFaultRelayGap, TestFaultStallAfterBackupStart, TestFaultFailBackupStart, TestFaultSlowBackupStart, TestFaultSlowFreeze, TestFaultLateFreezeAnswer, TestFaultStalledLog, TestFaultStallAfterChainDrop, TestFaultStallAfterRecord}
 
 // ValidateTestFault reports whether name is an injectable fault. "" is valid
 // and means no injection.
