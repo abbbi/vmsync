@@ -1309,6 +1309,17 @@ What it asserts, in the order the state moves:
   stamp**. One stamp names one displaced machine; two stamps across a
   multi-disk domain name no coherent set, and the refusal could then tell an
   operator nothing useful about what to put back.
+- **an ordinary sync is refused, by name, and changes nothing** — the sync a
+  scheduler runs next must exit **1** and say *a full copy of this replica was
+  STARTED and never recorded as finished*, with the exact
+  `.vmsync-replaced-<stamp>` suffix. Every check a sync makes of such a
+  replica refuses it, each for a reason of its own, and the first to meet it
+  is the one an operator reads: a half-written base is newer than the last
+  sync, which sends them after the clocks. Exit 1 and not 75, because a sync
+  that stands down is not counted towards `-reinit-after-failures`. And the
+  record, `last_checkpoint`, `last_sync_timestamp`, every disk, every file set
+  aside and the source's checkpoints must read the same after it as before:
+  a sync that refuses is not a rebuild.
 - **`-promote` is refused, by name** — the log must carry the interrupted-copy
   finding *and* the exact `.vmsync-replaced-<stamp>` suffix, and the domain's
   `replication_role` must not have moved. A promote that never ran at all exits

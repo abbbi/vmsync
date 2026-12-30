@@ -1900,43 +1900,77 @@ func planCheckpointRecovery(pending, lastAccepted string, existing []libvirtsync
 	return pending, nil
 }
 
-// incompleteReplicaRefusal refuses an incremental into a replica whose own
-// metadata says a full copy into it did not finish.
+// incompleteReplicaRefusal refuses a sync into a replica whose own metadata
+// says a full copy into it did not end, and says which copy that was.
 //
 // Pure, and separate from run(), for the same reason checkpointChainConsistent
 // below is: run() needs two libvirt connections and an SSH client to enter, and
-// this is the decision that keeps a delta off a half-written image.
+// this is the decision that keeps a sync off a half-written image.
 //
-// The marker means the image on the target is part old and part new with no
-// record of where the join is. A delta computed from a dirty bitmap describes
-// changes since a checkpoint; applied to that image it produces a file
-// consistent with no point in time -- and the run then SUCCEEDS, which clears
-// the marker on the way out, so the evidence goes with it.
+// The record means that what sits under the replica's disk names is whatever
+// that copy left: disks it never displaced, no disks at all, or bases that are
+// part old and part new with no note of where the join is. No sync can go on
+// from any of those. A delta describes changes since a checkpoint; applied to
+// a half-written base it gives a file consistent with no point in time, and
+// the run then SUCCEEDS, which clears the record on the way out and takes the
+// evidence with it.
+//
+// run() asks this twice.
+//
+// First as soon as it holds the target's run lock and has read the record,
+// when the run is not a rebuild itself. Under that lock no other vmsync is
+// working on this replica, so a record that is set is one no running copy is
+// about to clear. This is where an operator's message comes from. Every check
+// that follows would refuse such a replica as well, each for a reason of its
+// own -- a disk that is already there, a disk that is missing, a file newer
+// than the last sync, a delta file that is gone -- and none of those reasons
+// is the true one.
+//
+// Then at the chain check, from the definition that is read there. The first
+// read can fail, and this is the interlock a delta must never get past.
 //
 // Non-empty rather than parsed, exactly as pkg/failover's refusal and the
 // displaced-set sweep treat it: the field's PRESENCE is the finding, so a value
-// this build cannot read still refuses.
+// this build cannot read still refuses, and is quoted as it stands.
 //
-// Reachable without exotic input, which is why it is a refusal and not a
-// warning. A full sync writes no pending_checkpoint, on the reasoning that a
-// failed full sync is followed by another full sync regardless -- true only
-// while checkpoint names do not repeat, and they repeat after a chain drop
-// (CI-04). A full sync that armed the marker, created a fresh
-// vmsync-cpt-000001 and died mid-copy leaves a target whose last_checkpoint is
-// the PREVIOUS generation's vmsync-cpt-000001, which equals the next run's
-// parent -- so the chain check passes and the delta lands.
+// Refused rather than quietly turned into a rebuild: a full copy over the WAN
+// is the operator's decision, or the one they handed to
+// -reinit-after-failures, which counts this refusal like any other failure.
 //
-// Refused rather than quietly converted into a full copy: spending a full copy
-// over the WAN is the operator's decision, and the branch that arms this marker
-// for a parentless run is far above the point where this is checked, so
-// flipping to a full copy here would write base images over the replica with
-// the marker NOT armed -- the state it exists to refuse.
+// It opens with the words the promotion uses for the same record
+// (pkg/failover's replicaIncompleteProblem), so that one entry of the runbook
+// answers both.
 func incompleteReplicaRefusal(targetDomain, replicaIncomplete string) error {
-	if strings.TrimSpace(replicaIncomplete) == "" {
+	raw := strings.TrimSpace(replicaIncomplete)
+	if raw == "" {
 		return nil
 	}
-	return fmt.Errorf("refusing to sync an incremental into %s: it carries replica_incomplete=%q, so a full copy into those disks did not finish and the image is part old and part new. A delta describes changes since a checkpoint and says nothing about where that join is, so applying one would produce a replica consistent with no point in time -- and this run would then report success and clear the marker. Repair it with a full copy (-reinit), or drop the source's checkpoint chain so the next run is parentless; -reinit-after-failures does the former on its own if it is set",
-		targetDomain, replicaIncomplete)
+	ri := failover.ParseReplicaIncomplete(raw)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "refusing to sync into %s: a full copy of this replica was STARTED and never recorded as finished", targetDomain)
+	if ri.Parsed {
+		fmt.Fprintf(&b, " (%s, begun %s", ri.Verb, time.Unix(ri.AtUnix, 0).UTC().Format(time.RFC3339))
+		if ri.Host != "" {
+			fmt.Fprintf(&b, " from %s", ri.Host)
+		}
+		if ri.ActionID != "" {
+			fmt.Fprintf(&b, ", action %s", ri.ActionID)
+		}
+		b.WriteString(")")
+	} else {
+		fmt.Fprintf(&b, ", and the record it left could not be read (%s=%q)", libvirtsync.MetadataFieldReplicaIncomplete, raw)
+	}
+	b.WriteString(" -- so what is under this replica's disk names is whatever that copy left, and no sync can go on from it. Rebuild the replica with -reinit; -reinit-after-failures does that on its own once its count is reached")
+	// Named for the reason the promotion names it: the stamp is recorded
+	// nowhere else on the replica's host. Said of anything that was displaced
+	// and not of "the complete replica", because the record is written before
+	// the first disk is moved: a copy that stopped in between displaced
+	// nothing, and no file carries the stamp.
+	if ri.AsideStamp != "" {
+		fmt.Fprintf(&b, ". Anything that copy displaced is beside the disks, named with the suffix %s%s, and nothing removes it while this record is set", replacedDiskSuffix, ri.AsideStamp)
+	}
+	return errors.New(b.String())
 }
 
 func checkpointChainConsistent(metadataEntryCheckpoint, parent string) bool {
@@ -4914,6 +4948,24 @@ func run(cfg syncConfig) (runErr error) {
 	incompleteFields, incompleteErr := libvirtsync.ReadDomainMetadataFields(tgtMgr, cfg.TargetDomain, libvirtsync.MetadataFieldReplicaIncomplete)
 	replicaIncompleteAtStart := incompleteFields[libvirtsync.MetadataFieldReplicaIncomplete]
 
+	// AN ORDINARY SYNC STOPS HERE AT A REPLICA WHOSE FULL COPY DID NOT END. See
+	// incompleteReplicaRefusal for why this is the first thing asked of the
+	// target, ahead of every check that would refuse the same replica for a
+	// reason that is not the true one.
+	//
+	// Not for a rebuild: a rebuild is what repairs such a replica, and it reads
+	// the record for itself, to keep the one that names what the first copy
+	// displaced (see armReplicaIncomplete).
+	//
+	// A record that could not be read stops nothing here. A target domain that
+	// does not exist yet reads that way, which is every first sync, and the
+	// definition is read again where the chain is checked.
+	if !cfg.Reinit {
+		if err := incompleteReplicaRefusal(cfg.TargetDomain, replicaIncompleteAtStart); err != nil {
+			return err
+		}
+	}
+
 	// The replica's definition as it stands BEFORE this run rewrites it, which
 	// is the only exact record of where each of its disk files is. Read only
 	// when this run excludes a disk, because that is the only thing that needs
@@ -5957,11 +6009,10 @@ func run(cfg syncConfig) (runErr error) {
 	tgtDom, err := tgtMgr.LookupDomain(cfg.TargetDomain)
 	var metadataEntryCheckpoint string
 	var metadataEntryTimestamp string
-	// The target's own record that a full copy into it did not finish. Read
-	// here with the rest because an incremental onto a replica carrying it is
-	// never valid, and until this nothing in the sync path looked at it at all
-	// -- its only readers were the promote refusal, the journal and the
-	// displaced-set sweep.
+	// The target's own record that a full copy into it did not end, as the
+	// definition read below holds it. The run was already asked about it once,
+	// from the read made under the run lock (replicaIncompleteAtStart). That
+	// read can fail, and this one is what the chain check goes by.
 	var metadataEntryReplicaIncomplete string
 	// The checkpoint a previous run recorded that it was about to advance
 	// to, but which the target never accepted. Empty on every healthy
@@ -6298,7 +6349,9 @@ func run(cfg syncConfig) (runErr error) {
 		trace.Info("created initial", "checkpoint", checkpointName)
 	} else {
 		// An incremental onto a replica marked incomplete is never valid, and
-		// the chain check below cannot catch it. See the function.
+		// the chain check below cannot catch it. A run gets this far with the
+		// record set only where the read at its start did not return it. See
+		// the function.
 		if err := incompleteReplicaRefusal(cfg.TargetDomain, metadataEntryReplicaIncomplete); err != nil {
 			return err
 		}

@@ -8712,6 +8712,61 @@ stage_commit_barrier() {
 	return 0
 }
 
+# interrupted_reinit_state -- what a sync that refuses the replica of stage 16
+# has to leave as it found it: the record of the copy that did not end, the
+# checkpoint and the time the replica records, the size and the time of every
+# disk file and of every file set aside beside it, and the checkpoints the
+# source holds.
+#
+# On one line, so that two readings compare as two strings.
+interrupted_reinit_state() {
+	local path files=""
+	while IFS= read -r path; do
+		files="$files '$path' '$path'.vmsync-replaced-*"
+	done < <(target_disk_paths)
+	printf '%s|%s|%s|' "$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")" \
+		"$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_checkpoint)" \
+		"$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" last_sync_timestamp)"
+	# A disk with nothing set aside leaves its pattern unmatched, which stat
+	# says and ends on: neither is this function's to pass on.
+	[ -z "$files" ] || ssh_host_cmd "$TARGET_HOST" "stat -c '%n %s %Y' $files" 2>/dev/null | tr '\n' ';' || true
+	printf '|%s' "$(virsh_uri "$SOURCE_URI" checkpoint-list "$SOURCE_DOMAIN" --name 2>/dev/null | grep -v '^$' | tr '\n' ' ')"
+}
+
+# interrupted_reinit_ordinary_sync SC STAMP -- what a sync that nobody asked
+# to rebuild does with the replica an interrupted rebuild left, which is what
+# a scheduler runs next. STAMP is the one the replica records its disks as
+# set aside with.
+#
+# Such a sync is refused whatever check meets the replica first, and that
+# check decides what an operator reads. A half-written base is newer than the
+# last sync, so the file-time check blames the clocks; where the source's
+# chain is gone the run is parentless, and the preflight speaks of a full
+# sync nobody requested. The record is what is wrong. So the sync has to name
+# it, in the words the promotion uses for it, with the set aside that goes
+# with it -- and exit 1, which is a failure -reinit-after-failures counts:
+# the 75 of a sync that stands down is not.
+#
+# And a sync that is refused changes nothing: not the record, not what the
+# replica says of itself, not a disk or a file set aside, and not the
+# source's chain of checkpoints. The state has to hold a file with STAMP in
+# its name for that to count, so that two readings of a target that does not
+# answer are not taken for two equal states.
+#
+# A function of its own, so that the self-test runs it against a played pair.
+interrupted_reinit_ordinary_sync() {
+	local sc="$1" stamp="$2" ok before after
+	before="$(interrupted_reinit_state)"
+	bench_sync "$sc" ordinary-sync
+	after="$(interrupted_reinit_state)"
+	if [ "$RUN_RC" = 1 ] && grep_q 'a full copy of this replica was STARTED and never recorded as finished' "$RUN_LOG" && grep_q -F ".vmsync-replaced-$stamp" "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "an ordinary sync refuses the interrupted rebuild and names it" "$ok" \
+		"exit=$RUN_RC, want 1, and $RUN_LOG has to say 'a full copy of this replica was STARTED and never recorded as finished' and name what was set aside as '.vmsync-replaced-$stamp'. A sync refused for another reason sends an operator after that reason: the clocks, a disk that is in the way, a file that is gone. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	if [ "$after" = "$before" ] && [[ "$before" == *".vmsync-replaced-$stamp"* ]]; then ok=0; else ok=1; fi
+	fo_check "$sc" "the refused sync changed nothing on the target or the source" "$ok" \
+		"before it: '$before' after it: '$after'. Each is the record; last_checkpoint; last_sync_timestamp; every disk and every file set aside with its size and time; and the source's checkpoints -- and has to hold a file named with '.vmsync-replaced-$stamp'. A sync that refuses this replica is not a rebuild; so it leaves all of that as it was"
+}
+
 # --- Stage 16: an interrupted rebuild ----------------------------------------
 #
 # The stage for the one failure a promotion would otherwise accept without a
@@ -8743,6 +8798,9 @@ stage_commit_barrier() {
 # moment. A fault that exited right after the `mv` would land in a state
 # -promote ALREADY refuses on (disks missing), so the stage would be green
 # precisely when the feature was absent.
+#
+# Before the promotions it asks what an ordinary sync does with that replica:
+# see interrupted_reinit_ordinary_sync.
 stage_interrupted_reinit() {
 	log "=== Stage 16: an interrupted rebuild must not be promotable ==="
 	local sc=interrupted-reinit
@@ -8761,9 +8819,11 @@ stage_interrupted_reinit() {
 		REPLACED_DISK_ACTION=rename
 		bench_sync "$sc" baseline -reinit
 		bench_sync "$sc" fault -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
+		bench_sync "$sc" ordinary-sync
 		REPLACED_DISK_ACTION="$IR_SAVED_REPLACED_DISK_ACTION"
 		fo_check "$sc" "the rebuild dies instead of completing" 0
 		fo_check "$sc" "the interrupted rebuild left a replica_incomplete record" 0
+		fo_check "$sc" "an ordinary sync refuses the interrupted rebuild and names it" 0
 		fo_check "$sc" "promoting an interrupted rebuild is refused" 0
 		fo_check "$sc" "-force-promote still gets through" 0
 		fo_check "$sc" "putting the aside files back restores the complete replica exactly" 0
@@ -9041,6 +9101,11 @@ stage_interrupted_reinit() {
 	if [ "$aside_bad" = 0 ]; then fo_ok=0; else fo_ok=1; fi
 	fo_check "$sc" "every disk has exactly one aside file and they all share that one stamp" "$fo_ok" \
 		"$aside_detail"
+
+	# --- the ordinary sync --------------------------------------------------
+	# Here, while everything the interruption left is where it left it, and
+	# before the promotions below move the replica's role about.
+	interrupted_reinit_ordinary_sync "$sc" "$stamp"
 
 	# --- the refusal --------------------------------------------------------
 	local role_before role_after refuse_log refuse_rc

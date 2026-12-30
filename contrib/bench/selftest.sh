@@ -2211,6 +2211,240 @@ check "two disks set aside and the delta file, all reclaimed: passes" pass "$(s1
 check "a delta file that could not be planted does not pass for one that was reclaimed" fail "$(s19_gate 2 2 0)"
 check "one file left behind fails, and it is the delta file where the sweep cannot date it" fail "$(s19_gate 3 2 1)"
 
+# --- stage 16: what an ordinary sync does with that replica ------------------
+#
+# A scheduler's next sync meets the replica the interrupted rebuild left. Every
+# check it makes of that replica refuses it, each for a reason of its own, and
+# the first to meet it is the one an operator reads. So the stage asks for the
+# refusal that names the rebuild, and for a pair that is left as it was.
+#
+# Where the stage asks is pinned in its text. What it asks is in two functions
+# of their own, and those are run here against a played pair: a replica with
+# two disks, each set aside under one stamp, and a source with one checkpoint.
+check "the stage asks about the ordinary sync once, after it has counted the files set aside and before the first promotion" 1 \
+	"$(s1619_between "$stage16" 'every disk has exactly one aside file and they all share that one stamp' 'refuse-promote' '^	interrupted_reinit_ordinary_sync "\$sc" "\$stamp"$')"
+check "and nowhere else" 1 "$(s1619_code "$stage16" | grep -c 'interrupted_reinit_ordinary_sync')"
+# The dry run is cut out of stage16 above, so it is read here on its own.
+s16o_dry="$(extract "$BENCH" stage_interrupted_reinit | awk '/^\tif \[ "\$DRY_RUN" = yes \]; then/ { on = 1 } on { print } on && /^\tfi$/ { exit }')"
+check "a dry run prints that sync after the interrupted rebuild, and before the stage gives the bench its setting back" \
+	"baseline -reinit|fault -reinit|ordinary-sync|setting back" \
+	"$(printf '%s\n' "$s16o_dry" | sed -n -e 's/^		bench_sync "\$sc" \(baseline -reinit\)$/\1/p' -e 's/^		bench_sync "\$sc" \(fault -reinit\) .*$/\1/p' -e 's/^		bench_sync "\$sc" \(ordinary-sync\)$/\1/p' -e 's/^		REPLACED_DISK_ACTION="\$IR_SAVED_REPLACED_DISK_ACTION"$/setting back/p' | tr '\n' '|' | sed 's/|$//')"
+check "and records the check on it as one that did not run" 1 \
+	"$(printf '%s\n' "$s16o_dry" | grep -c '^		fo_check "\$sc" "an ordinary sync refuses the interrupted rebuild and names it" 0$')"
+
+eval "$(extract "$BENCH" replica_incomplete)"
+eval "$(extract "$BENCH" interrupted_reinit_state)"
+eval "$(extract "$BENCH" interrupted_reinit_ordinary_sync)"
+# What this section plays over, put back when it is done.
+s16o_saved_ssh="$(declare -f ssh_host_cmd)"
+s16o_saved_fo="$(declare -f fo_check)"
+SOURCE_URI=qemu:///system
+TARGET_URI=qemu+ssh://root@target/system
+SOURCE_DOMAIN=s16
+TARGET_DOMAIN=s16-tgt
+TARGET_HOST=target
+
+s16o="$WORK/s16o"
+mkdir -p "$s16o/logs"
+s16o_stamp=1766900123
+s16o_record="verb=reinit,at=$s16o_stamp,action=9f3c1a2b4d5e6f70,host=hv-a,aside=$s16o_stamp"
+# s16o_pair -- the played pair as the interrupted rebuild left it, and nothing
+# noted yet of what is asked of it
+s16o_pair() {
+	printf '%s' "$s16o_record" >"$s16o/record"
+	printf '%s' "vmsync-cpt-2612290917-d774-000004" >"$s16o/checkpoint"
+	printf '%s' "1766899000" >"$s16o/synced"
+	printf '%s\n' "/r/vda.qcow2 4096 1766900130" "/r/vda.qcow2.vmsync-replaced-$s16o_stamp 8192 1766899000" \
+		"/r/vdb.qcow2 2048 1766900131" "/r/vdb.qcow2.vmsync-replaced-$s16o_stamp 16384 1766899001" >"$s16o/files"
+	# virsh ends its list with an empty line
+	printf '%s\n' "vmsync-cpt-2612291010-a1b2-000001" "" >"$s16o/chain"
+	: >"$s16o/read"
+	: >"$s16o/asked"
+	: >"$s16o/virsh"
+	: >"$s16o/did"
+	: >"$s16o/rows"
+}
+s16o_whole="$s16o_record|vmsync-cpt-2612290917-d774-000004|1766899000|/r/vda.qcow2 4096 1766900130;/r/vda.qcow2.vmsync-replaced-$s16o_stamp 8192 1766899000;/r/vdb.qcow2 2048 1766900131;/r/vdb.qcow2.vmsync-replaced-$s16o_stamp 16384 1766899001;|vmsync-cpt-2612291010-a1b2-000001 "
+# S16_PATHS: the disks of the replica, empty when they cannot be listed
+target_disk_paths() {
+	[ -z "${S16_PATHS-set}" ] || printf '%s\n' ${S16_PATHS-/r/vda.qcow2 /r/vdb.qcow2}
+}
+vmsync_meta_field() {
+	echo "$3 of $2 by $1" >>"$s16o/read"
+	case "$3" in
+	replica_incomplete) cat "$s16o/record" ;;
+	last_checkpoint) cat "$s16o/checkpoint" ;;
+	last_sync_timestamp) cat "$s16o/synced" ;;
+	esac
+}
+# S16_TARGET: silent when the target does not answer
+ssh_host_cmd() {
+	echo "$*" >>"$s16o/asked"
+	echo state >>"$s16o/did"
+	[ "${S16_TARGET:-answers}" = answers ] || return 255
+	cat "$s16o/files"
+}
+virsh_uri() {
+	echo "$*" >>"$s16o/virsh"
+	cat "$s16o/chain"
+}
+
+# WHAT A SYNC THAT REFUSES HAS TO LEAVE AS IT FOUND IT.
+s16o_pair
+check "it is the record, the checkpoint and the time the replica records, each disk and each file set aside with its size and its time, and the source's checkpoints" \
+	"$s16o_whole" "$(set -euo pipefail; interrupted_reinit_state)"
+check "the three are read off the replica's own definition" \
+	"replica_incomplete of $TARGET_DOMAIN by $TARGET_URI|last_checkpoint of $TARGET_DOMAIN by $TARGET_URI|last_sync_timestamp of $TARGET_DOMAIN by $TARGET_URI" \
+	"$(s16o_pair; interrupted_reinit_state >/dev/null; tr '\n' '|' <"$s16o/read" | sed 's/|$//')"
+check "the target is asked about every disk file, and about whatever is set aside under its name" \
+	"$TARGET_HOST stat -c '%n %s %Y'  '/r/vda.qcow2' '/r/vda.qcow2'.vmsync-replaced-* '/r/vdb.qcow2' '/r/vdb.qcow2'.vmsync-replaced-*" \
+	"$(s16o_pair; interrupted_reinit_state >/dev/null; cat "$s16o/asked")"
+check "the source is asked for the names of its checkpoints" "$SOURCE_URI checkpoint-list $SOURCE_DOMAIN --name" \
+	"$(s16o_pair; interrupted_reinit_state >/dev/null; cat "$s16o/virsh")"
+check "what the source's libvirt warns of while it lists them is not passed on" "$s16o_whole" \
+	"$(s16o_pair; virsh_uri() { echo "$*" >>"$s16o/virsh"; echo "warning: said on the way" >&2; cat "$s16o/chain"; }; interrupted_reinit_state 2>&1)"
+check "a replica whose disks cannot be listed: the target is not asked, and the rest is read" \
+	"$s16o_record|vmsync-cpt-2612290917-d774-000004|1766899000||vmsync-cpt-2612291010-a1b2-000001 |asked 0" \
+	"$(s16o_pair; S16_PATHS="" interrupted_reinit_state; echo "|asked $(wc -l <"$s16o/asked" | tr -d ' ')")"
+check "a target that does not answer: no file is listed, and the function ends in order under the bench's own shell options" \
+	"$s16o_record|vmsync-cpt-2612290917-d774-000004|1766899000||vmsync-cpt-2612291010-a1b2-000001 |0" \
+	"$(s16o_pair; (set -euo pipefail; S16_TARGET=silent interrupted_reinit_state); echo "|$?")"
+check "a source with no checkpoint: none is listed, and the function ends in order" \
+	"${s16o_whole%|*}||0" \
+	"$(s16o_pair; printf '\n' >"$s16o/chain"; (set -euo pipefail; interrupted_reinit_state); echo "|$?")"
+# And what a target makes of that question, asked of this machine: a disk that
+# is set aside, with a delta file beside it, and a disk that is not.
+s16o_r="$WORK/s16o-r"
+s16o_noise="$WORK/s16o.noise"
+mkdir -p "$s16o_r"
+printf 'half' >"$s16o_r/vda.qcow2"
+printf 'whole!' >"$s16o_r/vda.qcow2.vmsync-replaced-$s16o_stamp"
+printf 'delta' >"$s16o_r/vda.qcow2_vmsync-cpt-1"
+printf 'other' >"$s16o_r/vdb.qcow2"
+touch -d @1700000000 "$s16o_r/vda.qcow2"
+touch -d @1700000007 "$s16o_r/vda.qcow2.vmsync-replaced-$s16o_stamp"
+touch -d @1700000009 "$s16o_r/vdb.qcow2"
+ssh_host_cmd() {
+	shift
+	sh -c "$*"
+}
+: >"$s16o_noise"
+check "a disk and what is set aside under its name are listed with their sizes and times, a delta file beside it is not, and a disk with nothing set aside is listed alone: in order, and with nothing else said" \
+	"$s16o_r/vda.qcow2 4 1700000000;$s16o_r/vda.qcow2.vmsync-replaced-$s16o_stamp 6 1700000007;$s16o_r/vdb.qcow2 5 1700000009;|0|" \
+	"$(s16o_pair; (set -euo pipefail; S16_PATHS="$s16o_r/vda.qcow2 $s16o_r/vdb.qcow2" interrupted_reinit_state | cut -d'|' -f4 | tr -d '\n') 2>"$s16o_noise"; echo "|$?|$(cat "$s16o_noise")")"
+ssh_host_cmd() {
+	echo "$*" >>"$s16o/asked"
+	echo state >>"$s16o/did"
+	[ "${S16_TARGET:-answers}" = answers ] || return 255
+	cat "$s16o/files"
+}
+
+# AND THE PHASE. Played: the sync, by what it says and how it ends (S16_SYNC),
+# and by what it does to the pair (S16_DID).
+s16o_said="ERROR sync failed error=refusing to sync into $TARGET_DOMAIN: a full copy of this replica was STARTED and never recorded as finished (reinit, begun 2025-12-28T05:35:23Z from hv-a, action 9f3c1a2b4d5e6f70) -- so what is under this replica's disk names is whatever that copy left, and no sync can go on from it. Rebuild the replica with -reinit; -reinit-after-failures does that on its own once its count is reached"
+s16o_set=". Anything that copy displaced is beside the disks, named with the suffix .vmsync-replaced-$s16o_stamp, and nothing removes it while this record is set"
+bench_sync() {
+	echo "sync ${*:2}" >>"$s16o/did"
+	echo "$1" >"$s16o/scenario"
+	RUN_LOG="$s16o/logs/$1.$2.log"
+	RUN_RC=1
+	case "${S16_SYNC:-refused}" in
+	refused) echo "$s16o_said$s16o_set" >"$RUN_LOG" ;;
+	ends-well)
+		echo "$s16o_said$s16o_set" >"$RUN_LOG"
+		RUN_RC=0
+		;;
+	stands-down)
+		echo "$s16o_said$s16o_set" >"$RUN_LOG"
+		RUN_RC=75
+		;;
+	bad-flag)
+		echo "$s16o_said$s16o_set" >"$RUN_LOG"
+		RUN_RC=2
+		;;
+	file-time) echo "ERROR sync failed error=target file /r/vda.qcow2 has an mtime 7s newer than the last sync timestamp, beyond the 0s tolerance -- either something wrote to the replica between syncs, or this host's clock and the target's disagree by that much. If it is clock drift, fix NTP or raise -timestamp-tolerance-sec above 7" >"$RUN_LOG" ;;
+	disk-there) echo "ERROR sync failed error=full sync requested but target disk already exists on target host: /r/vda.qcow2" >"$RUN_LOG" ;;
+	other-words) printf '%s\n' "INFO displaced sets beside the replica, which nothing removes on its own sets=2 oldest_path=/r/vda.qcow2.vmsync-replaced-$s16o_stamp" "ERROR sync failed error=refusing to sync an incremental into $TARGET_DOMAIN: it carries replica_incomplete=\"$s16o_record\", so a full copy into those disks did not finish and the image is part old and part new" >"$RUN_LOG" ;;
+	no-set) echo "$s16o_said" >"$RUN_LOG" ;;
+	other-set) echo "$s16o_said${s16o_set/$s16o_stamp/1766900124}" >"$RUN_LOG" ;;
+	no-dot) echo "$s16o_said${s16o_set/.vmsync-replaced-/-vmsync-replaced-}" >"$RUN_LOG" ;;
+	set-only) printf '%s\n' "INFO displaced sets beside the replica, which nothing removes on its own sets=2 oldest_path=/r/vda.qcow2.vmsync-replaced-$s16o_stamp" "ERROR sync failed error=target file /r/vda.qcow2 has an mtime 7s newer than the last sync timestamp" >"$RUN_LOG" ;;
+	quiet) : >"$RUN_LOG" ;;
+	esac
+	case "${S16_DID:-nothing}" in
+	cleared) : >"$s16o/record" ;;
+	rewrote) printf '%s' "verb=full-sync,at=1766900200,host=hv-a" >"$s16o/record" ;;
+	checkpoint) printf '%s' "vmsync-cpt-2612291010-a1b2-000002" >"$s16o/checkpoint" ;;
+	synced) printf '%s' "1766900200" >"$s16o/synced" ;;
+	disk-size) sed -i 's|^/r/vdb.qcow2 2048 |/r/vdb.qcow2 4096 |' "$s16o/files" ;;
+	disk-time) sed -i 's|^/r/vda.qcow2 4096 1766900130$|/r/vda.qcow2 4096 1766900140|' "$s16o/files" ;;
+	aside-gone) sed -i "\\|^/r/vdb.qcow2.vmsync-replaced-|d" "$s16o/files" ;;
+	aside-more) echo "/r/vdb.qcow2.vmsync-replaced-1766900200 2048 1766900131" >>"$s16o/files" ;;
+	source-less) printf '\n' >"$s16o/chain" ;;
+	source-more) printf '%s\n' "vmsync-cpt-2612291010-a1b2-000001" "vmsync-cpt-2612291010-a1b2-000002" "" >"$s16o/chain" ;;
+	esac
+}
+fo_check() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$s16o/rows"; }
+log_reason() { printf 'the last line of %s' "$1"; }
+bench_sync_hint() { printf ' (hint)'; }
+# s16o_phase -- the phase, under the bench's own shell options: what each of
+# its two checks was given, and how it ended when that was not in order
+s16o_phase() {
+	s16o_pair
+	(
+		set -euo pipefail
+		interrupted_reinit_ordinary_sync interrupted-reinit "${S16_STAMP-$s16o_stamp}"
+	) >/dev/null 2>&1 || printf 'ended with %s: ' "$?"
+	awk -F'\t' '{ printf "%s%s", sep, $3; sep = " " }' "$s16o/rows"
+}
+# s16o_why N -- what the Nth check says when it fails
+s16o_why() { awk -F'\t' -v n="$1" 'NR == n { print $4 }' "$s16o/rows"; }
+check "a sync that is refused over the rebuild by name, and leaves the pair as it was: both checks pass" "0 0" "$(s16o_phase)"
+check "they are recorded for the stage's scenario, under these two names" \
+	"interrupted-reinit: an ordinary sync refuses the interrupted rebuild and names it|interrupted-reinit: the refused sync changed nothing on the target or the source" \
+	"$(s16o_phase >/dev/null; awk -F'\t' '{ print $1 ": " $2 }' "$s16o/rows" | tr '\n' '|' | sed 's/|$//')"
+check "the sync is an ordinary one, of the stage's scenario: no flag is given to it" "interrupted-reinit|sync ordinary-sync" \
+	"$(s16o_phase >/dev/null; echo "$(cat "$s16o/scenario")|$(grep '^sync' "$s16o/did")")"
+check "the pair is read once before that sync and once after it" "state|sync ordinary-sync|state" \
+	"$(s16o_phase >/dev/null; tr '\n' '|' <"$s16o/did" | sed 's/|$//')"
+check "one that says so and ends well fails" "1 0" "$(S16_SYNC=ends-well s16o_phase)"
+check "one that says so and stands down fails: that is not a failure a rebuild is counted from" "1 0" "$(S16_SYNC=stands-down s16o_phase)"
+check "one that says so and ends on any other exit than 1 fails" "1 0" "$(S16_SYNC=bad-flag s16o_phase)"
+check "one that is refused on the file time fails: it sends an operator after the clocks" "1 0" "$(S16_SYNC=file-time s16o_phase)"
+check "one that is refused over a disk that is in the way fails" "1 0" "$(S16_SYNC=disk-there s16o_phase)"
+check "one that names the record in other words than the promotion's fails, also where its log names the set" "1 0" "$(S16_SYNC=other-words s16o_phase)"
+check "one that names the rebuild and not what it set aside fails" "1 0" "$(S16_SYNC=no-set s16o_phase)"
+check "one that names a set under another stamp fails" "1 0" "$(S16_SYNC=other-set s16o_phase)"
+check "the stamp is looked for as it is written, with the dot before it" "1 0" "$(S16_SYNC=no-dot s16o_phase)"
+check "one that names the set and is refused for another reason fails" "1 0" "$(S16_SYNC=set-only s16o_phase)"
+check "one that says nothing fails" "1 0" "$(S16_SYNC=quiet s16o_phase)"
+check "a failed check says the exit it got, the one it wants, the log, and what the log has to say" \
+	"exit=75, want 1, and $s16o/logs/interrupted-reinit.ordinary-sync.log has to say 'a full copy of this replica was STARTED and never recorded as finished' and name what was set aside as '.vmsync-replaced-$s16o_stamp'." \
+	"$(S16_SYNC=stands-down s16o_phase >/dev/null; s16o_why 1 | sed 's/\. A sync refused for another reason.*$/./')"
+check "and ends with the last line of that log and the bench's hint" "the last line of $s16o/logs/interrupted-reinit.ordinary-sync.log (hint)" \
+	"$(S16_SYNC=stands-down s16o_phase >/dev/null; s16o_why 1 | sed 's/^.*a file that is gone\. //')"
+check "a sync that takes the record away fails the second check" "0 1" "$(S16_DID=cleared s16o_phase)"
+check "one that writes another record fails it" "0 1" "$(S16_DID=rewrote s16o_phase)"
+check "one that moves the checkpoint the replica records fails it" "0 1" "$(S16_DID=checkpoint s16o_phase)"
+check "one that moves the time it records fails it" "0 1" "$(S16_DID=synced s16o_phase)"
+check "one that changes the size of a disk fails it" "0 1" "$(S16_DID=disk-size s16o_phase)"
+check "one that only touches a disk fails it" "0 1" "$(S16_DID=disk-time s16o_phase)"
+check "one that removes a file that was set aside fails it" "0 1" "$(S16_DID=aside-gone s16o_phase)"
+check "one that sets another file aside fails it" "0 1" "$(S16_DID=aside-more s16o_phase)"
+check "one that removes a checkpoint from the source fails it" "0 1" "$(S16_DID=source-less s16o_phase)"
+check "one that makes a checkpoint on the source fails it" "0 1" "$(S16_DID=source-more s16o_phase)"
+check "a target that does not answer, before and after: two readings that are equal are not a pair that was left alone" "0 1" "$(S16_TARGET=silent s16o_phase)"
+check "a replica whose disks cannot be listed: the same" "0 1" "$(S16_PATHS="" s16o_phase)"
+check "the set has to be the one the replica records: under another stamp, both checks fail" "1 1" "$(S16_STAMP=1766900124 s16o_phase)"
+check "the second check says both readings when it fails" \
+	"before it: '$s16o_whole' after it: '${s16o_whole/$s16o_record|/|}'." \
+	"$(S16_DID=cleared s16o_phase >/dev/null; s16o_why 2 | sed 's/\. Each is the record.*$/./')"
+
+eval "$s16o_saved_ssh"
+eval "$s16o_saved_fo"
+unset -f replica_incomplete interrupted_reinit_state interrupted_reinit_ordinary_sync target_disk_paths vmsync_meta_field virsh_uri bench_sync log_reason bench_sync_hint s16o_pair s16o_phase s16o_why
+unset SOURCE_URI SOURCE_DOMAIN TARGET_URI TARGET_DOMAIN TARGET_HOST s16o s16o_stamp s16o_record s16o_whole s16o_r s16o_noise s16o_said s16o_set s16o_dry s16o_saved_ssh s16o_saved_fo
+
 unset -f s1619_real s1619_code s1619_line s1619_between s16_fake_sweep s16_gate s16_count_fatal s19_gate
 unset stage16 stage19 s16_swept s16_gate_line
 

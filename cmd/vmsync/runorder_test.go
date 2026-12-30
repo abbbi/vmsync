@@ -148,10 +148,23 @@ type runSteps struct {
 	sweep       orderedStep
 	displace    orderedStep
 	createBase  orderedStep
+
+	// What an ordinary sync meets on its way to a replica whose full copy did
+	// not end: the lock it has to hold before it asks, the refusal that names
+	// that copy, and the four checks that would refuse the same replica for a
+	// reason of their own. See
+	// TestRunRefusesAnUnfinishedCopyBeforeAnyOtherCheckCanSpeak.
+	targetLock       orderedStep
+	refuseUnfinished orderedStep
+	preflight        orderedStep
+	finishCommit     orderedStep
+	diskMissing      orderedStep
+	fileTime         orderedStep
 }
 
 func (s *runSteps) all() []*orderedStep {
-	return []*orderedStep{&s.intent, &s.rewind, &s.markerRead, &s.armReinit, &s.armFullSync, &s.sweep, &s.displace, &s.createBase}
+	return []*orderedStep{&s.intent, &s.rewind, &s.markerRead, &s.armReinit, &s.armFullSync, &s.sweep, &s.displace, &s.createBase,
+		&s.targetLock, &s.refuseUnfinished, &s.preflight, &s.finishCommit, &s.diskMissing, &s.fileTime}
 }
 
 // findRunSteps walks run()'s body and reports where each landmark sits.
@@ -188,6 +201,12 @@ func findRunSteps(path string) (runSteps, error) {
 	steps.sweep.what = "the restore-point sweep"
 	steps.displace.what = "displacing the replica's disks"
 	steps.createBase.what = "the first qemu-img create of a base"
+	steps.targetLock.what = "taking the target's run lock"
+	steps.refuseUnfinished.what = "refusing a replica whose full copy did not end"
+	steps.preflight.what = "the full-sync preflight's refusal of a disk that is already there"
+	steps.finishCommit.what = "finishing a commit a previous run left unfinished"
+	steps.diskMissing.what = "the refusal of a replica disk that is missing"
+	steps.fileTime.what = "the refusal of a replica disk newer than the last sync"
 
 	// The three that must precede something are judged on their LAST
 	// occurrence, so an arming left behind in a branch cannot vouch for one
@@ -202,6 +221,12 @@ func findRunSteps(path string) (runSteps, error) {
 	// beside the sweep, and the late one is the value the sweep would then
 	// decide on -- this run's own arm, which is the whole defect.
 	steps.markerRead.latest = true
+	// Both have to come FIRST of their pairs, so both are judged on their last
+	// occurrence: a second lock taken further down, or a second refusal asked
+	// below the checks it has to precede, must not be vouched for by the one
+	// that sits in the right place.
+	steps.targetLock.latest = true
+	steps.refuseUnfinished.latest = true
 
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -222,6 +247,14 @@ func findRunSteps(path string) (runSteps, error) {
 				steps.sweep.note(fset, node.Pos(), "a call to sweepRestorePointsForReinit")
 			case isMethodCallNamed(node, "ReadDomainMetadataFields") && hasSelectorArgNamed(node, "MetadataFieldReplicaIncomplete"):
 				steps.markerRead.note(fset, node.Pos(), "ReadDomainMetadataFields(..., MetadataFieldReplicaIncomplete)")
+			case isMethodCallNamed(node, "AcquireRemoteRunLock") && hasCallArgNamed(node, "targetLockKey"):
+				steps.targetLock.note(fset, node.Pos(), "AcquireRemoteRunLock(..., targetLockKey(...), ...)")
+			// Told from the second place the refusal is asked by the read it
+			// goes by: this one is the read made under the run lock.
+			case isFuncCallNamed(node, "incompleteReplicaRefusal") && hasIdentArg(node, "replicaIncompleteAtStart"):
+				steps.refuseUnfinished.note(fset, node.Pos(), "incompleteReplicaRefusal(..., replicaIncompleteAtStart)")
+			case isFuncCallNamed(node, "finishInterruptedCommit"):
+				steps.finishCommit.note(fset, node.Pos(), "a call to finishInterruptedCommit")
 			}
 		case *ast.Ident:
 			// The suffix the good disks are renamed to. Named as well as the
@@ -254,6 +287,15 @@ func findRunSteps(path string) (runSteps, error) {
 				steps.displace.note(fset, node.Pos(), "the `rm -f` that deletes a replica disk outright")
 			case strings.HasPrefix(text, "qemu-img create"):
 				steps.createBase.note(fset, node.Pos(), "the `qemu-img create` that writes a base")
+			// Three refusals, recognised by the words they open with. Reword
+			// one and it is no longer found, which fails the test: the order
+			// then has to be pinned again on the new words.
+			case strings.HasPrefix(text, "full sync requested but target disk already exists"):
+				steps.preflight.note(fset, node.Pos(), "the message \"full sync requested but target disk already exists\"")
+			case strings.HasPrefix(text, "incremental sync of %s: this replica's disk for %s is missing from the target"):
+				steps.diskMissing.note(fset, node.Pos(), "the message \"this replica's disk for ... is missing from the target\"")
+			case strings.HasPrefix(text, "target file %s has an mtime %s newer than the last sync timestamp"):
+				steps.fileTime.note(fset, node.Pos(), "the message \"target file ... has an mtime ... newer than the last sync timestamp\"")
 			}
 		}
 		return true
@@ -371,6 +413,74 @@ func TestRunArmsTheReplicaBeforeItDisplacesAnything(t *testing.T) {
 	// call is not between the intent and the first write.
 	mustComeBefore(t, steps.intent, steps.createBase,
 		"On a run that never touches the reinit block, the qemu-img create is the first thing that writes to the replica at all. An intent recorded after it cannot mark the start of anything.")
+}
+
+// AN ORDINARY SYNC IS ASKED ABOUT AN UNFINISHED COPY BEFORE ANY OTHER CHECK
+// CAN SPEAK.
+//
+// A replica whose full copy did not end is refused by every check an ordinary
+// sync makes of it, and the first one to meet it ends the run. Which one that
+// is depends on where the copy stopped, and each has a reason of its own that
+// is not the true one. A rebuild that stops leaves one of these:
+//
+//   - its copy failed, or it was killed before it displaced anything: the
+//     source has no chain, so the next run is parentless and the preflight
+//     says a full sync was requested and the target disk already exists;
+//   - killed after it displaced the disks: the disk is missing;
+//   - killed while it copied: the half-written base is newer than the last
+//     sync, and the advice is to fix NTP or raise -timestamp-tolerance-sec;
+//   - the same on a replica whose commit had not ended: the delta file that
+//     would finish it is gone.
+//
+// Below any of the four, the refusal that names the record is reached only
+// by a run that got past them. This pins it above them. It also pins it
+// above the two things an ordinary sync does to a pair before it copies: it
+// finishes a commit a previous run left unfinished, which writes the disks,
+// and it removes a pending checkpoint from the source. A sync that is refused
+// has to have done neither.
+//
+// And below the lock: without it the record could belong to a rebuild that is
+// still running, which is about to clear it.
+//
+// The blind spots are the ones stated at the top of this file. In particular
+// this reads positions, not conditions: that the refusal is for an ordinary
+// sync only is refusalwiring_test.go's to say, and that it is reached at all
+// on a real pair is bench stage 16's.
+func TestRunRefusesAnUnfinishedCopyBeforeAnyOtherCheckCanSpeak(t *testing.T) {
+	steps, err := findRunSteps(runSourceFile)
+	if err != nil {
+		t.Fatalf("this test guards an ordering nothing else can guard, so it must not pass by failing to look: %v", err)
+	}
+	for _, step := range []orderedStep{steps.targetLock, steps.markerRead, steps.refuseUnfinished, steps.preflight, steps.finishCommit, steps.diskMissing, steps.fileTime, steps.rewind, steps.createBase} {
+		if !step.found {
+			t.Fatalf("%s was not found anywhere inside %s(). Either it is gone, or it has moved or been reworded so that this test cannot see it, and the order it stands in has to be pinned again where it now lives. This test looks for it in %s",
+				step.what, runFuncName, runSourceFile)
+		}
+	}
+
+	mustComeBefore(t, steps.targetLock, steps.refuseUnfinished,
+		"The record means a full copy did not END only while no vmsync is working on this replica. A rebuild that is still running has the record set too, and clears it when it is done; asked before the lock is held, an ordinary sync would refuse over a copy that is about to finish, and count a failure toward a rebuild nobody needs.")
+
+	mustComeBefore(t, steps.markerRead, steps.refuseUnfinished,
+		"The refusal goes by the record as it is read under the run lock. Asked above that read, it is asked about nothing.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.preflight,
+		"After a rebuild whose copy failed, the source has no checkpoint chain, so the next sync is parentless and the preflight meets the half-written disk first: \"full sync requested but target disk already exists\". Nobody requested a full sync, and the message names neither the rebuild nor what repairs it.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.finishCommit,
+		"A commit a previous run left unfinished is committed again before anything else is done to the replica. On a replica a rebuild then started on, that either refuses over a delta file the rebuild set aside, or writes disks a rebuild is about to replace. A sync that is refused must have written nothing.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.diskMissing,
+		"After a rebuild that was stopped between displacing the disks and copying, the disk an incremental would extend is not there, and that is what the sync says. The rebuild that took it away is the cause.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.fileTime,
+		"After a rebuild that was stopped while it copied, the half-written base is newer than the last sync on record, so the file-time check refuses it and advises fixing NTP or raising -timestamp-tolerance-sec. Neither is what is wrong, and raising the tolerance is how an operator finds that out.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.rewind,
+		"The rewind removes a checkpoint from the SOURCE. A sync that goes on to be refused over the replica must not have changed the source's chain on the way.")
+
+	mustComeBefore(t, steps.refuseUnfinished, steps.createBase,
+		"Nothing is written to a replica whose full copy did not end by a run that is not a rebuild.")
 }
 
 func mustComeBefore(t *testing.T, first, second orderedStep, why string) {

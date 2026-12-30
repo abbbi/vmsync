@@ -2994,16 +2994,22 @@ func TargetVerifyStateAllowsSync(verifyState, failedAt string) error {
 // THERE IS DELIBERATELY NO TargetReplicaIncompleteAllowsSync, and this is
 // where a reader will come looking for one.
 //
-// MetadataFieldReplicaIncomplete refuses a PROMOTION, never a sync. The two
-// gates above exist because syncing into those domains would destroy
-// something (a paused operator's work, a finding about the replica's
-// contents); this field means the opposite -- a full copy was started and
-// never finished, so the replica on those disks is half-written and a sync is
-// the only thing that repairs it. Gating a sync on it would wedge the one
-// path that heals the replica, and wedge it precisely on the runs that most
-// need to be re-run: the interrupted ones. The next successful sync clears
-// the field as part of recording its own success (see UpdateSyncMetadata), so
-// the refusal lifts itself without anybody having to override anything.
+// The two gates above are asked of every run, a rebuild included, because
+// syncing into those domains in any way would destroy something (a paused
+// operator's work, a finding about the replica's contents).
+// MetadataFieldReplicaIncomplete means the opposite -- a full copy was started
+// and never finished, so the replica on those disks is half-written, and a
+// rebuild is the only thing that repairs it. A gate of that kind would wedge
+// the one path that heals the replica, and wedge it precisely on the runs
+// that most need to be re-run: the interrupted ones. The rebuild that ends
+// well clears the field as part of recording its own success (see
+// UpdateSyncMetadata), so the refusal lifts itself without anybody having to
+// override anything.
+//
+// What the field does refuse is a promotion (pkg/failover), and a sync that
+// is NOT a rebuild, which cannot go on from a half-written image. That second
+// refusal is made in cmd/vmsync, where a run knows which of the two it is: see
+// incompleteReplicaRefusal there.
 
 // TargetRoleAllowsRestore is TargetRoleAllowsSync's counterpart for putting a
 // restore point back over a replica in place.
