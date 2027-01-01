@@ -1117,7 +1117,7 @@ func main() {
 		}
 		cfg.ReclaimLeftoversAfterDur = d
 		trace.Info("reclaiming displaced sets is enabled: runs will remove the disks a -reinit renamed aside, staged copies an interrupted restore left, and restore-point stores a -reinit moved aside, once they are older than this",
-			"older_than", d.String(), "note", "a replica marked incomplete is never reclaimed, because there the aside set is the only complete copy there is")
+			"older_than", d.String(), "note", "a replica marked incomplete is never reclaimed, because what was set aside there may be the only complete copy of a disk")
 	}
 
 	// Fault injection, off in every real run. Validated before anything else
@@ -2539,23 +2539,24 @@ func armReplicaIncomplete(tgtMgr *libvirtsync.Manager, cfg syncConfig, verb, asi
 		// being replaced.
 		return nil
 	}
-	// An existing record that names an aside stamp is never replaced, and that
-	// is a data-recovery rule rather than tidiness: the stamp is the only
-	// thing on this host that says where the last COMPLETE copy went.
+	// A record that is already there is never replaced, and that is a
+	// data-recovery rule rather than tidiness: it is the record of the first
+	// copy that did not end, the one that found the replica complete, so it is
+	// the only thing on this host that says where that replica went.
 	// failover.KeepExistingReplicaIncomplete holds the rule and the whole
 	// argument for it, kept there because it is a decision about evidence and
 	// this file cannot be compiled without libvirt.
 	//
-	// The stamp this run is about to arm does not enter the decision, and the
-	// reason is the sequence that made the rule wrong before: a rebuild
-	// following an interrupted one sets aside the HALF-WRITTEN disks, so
-	// preferring its own fresher stamp aims the pointer at garbage.
+	// Neither the verb nor the stamp this run would write enters the
+	// decision. A rebuild that follows an unfinished copy sets aside, or
+	// removes, what that copy left under the disks' names: its own stamp
+	// names half-written disks wherever that copy had begun to write.
 	existing, readErr := libvirtsync.ReadDomainMetadataField(tgtMgr, cfg.TargetDomain, libvirtsync.MetadataFieldReplicaIncomplete)
 	if readErr != nil {
 		return fmt.Errorf("read the existing interrupted-copy record on %s before replacing it: %w", cfg.TargetDomain, readErr)
 	}
 	if failover.KeepExistingReplicaIncomplete(existing) {
-		trace.Warning("this replica already carries an interrupted-copy record naming the disks a previous rebuild set aside; keeping that record rather than replacing it, because it is the only thing that says where the last complete copy went",
+		trace.Warning("this replica already carries an interrupted-copy record; keeping it rather than replacing it. It is the record of the first copy that did not end, and what this run sets aside or removes is whatever that copy left under the disks' names",
 			"vm", cfg.TargetDomain, libvirtsync.MetadataFieldReplicaIncomplete, existing)
 		return nil
 	}
@@ -6402,8 +6403,9 @@ func run(cfg syncConfig) (runErr error) {
 		//
 		//   - MARKED INCOMPLETE. A previous full copy into those disks did
 		//     not finish, so they are not a replica anybody can use and
-		//     copying over them is the repair. Proceed, re-arming so an
-		//     interruption of THIS copy is survivable too.
+		//     copying over them is the repair. Proceed: the record that is
+		//     there stays (armReplicaIncomplete keeps it), so an
+		//     interruption of THIS copy is refused on as well.
 		//   - NOT MARKED. The disks hold a replica that was complete as of
 		//     some earlier checkpoint. Overwriting it is destructive and
 		//     nobody asked for it, which is exactly what the preflight

@@ -57,8 +57,8 @@ func interruptedExplanation() Explanation {
 		JournalPath:       "/data/replicas/.vmsync-journal/web01.jsonl",
 		ReplicaIncomplete: "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600",
 		ReplicaIncompleteNote: "a reinit started on hv-a at 2026-09-21 08:00:00 UTC and never recorded finishing; " +
-			"the metadata above these disks describes the replica that copy REPLACED, and the complete copy " +
-			"is in the .vmsync-replaced-1758441600 files beside them",
+			"the metadata above these disks describes the replica that copy REPLACED, and what that copy set " +
+			"aside is in the .vmsync-replaced-1758441600 files beside them",
 		Reading: Read(rotated, live),
 		Limit:   10,
 	}

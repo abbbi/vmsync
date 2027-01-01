@@ -680,3 +680,102 @@ func TestTakenAtDescriptionDoesNotInventADate(t *testing.T) {
 		t.Errorf("a negative publish time renders as %q", got)
 	}
 }
+
+// The record a restore writes before it replaces a disk: its own, unless the
+// replica already carries one.
+//
+// A restore started over a replica whose copy did not end copies aside what
+// that copy left under the disks' names. Its own record would name those
+// copies, under its own stamp, as what to put back -- and would take the
+// record of the copy that found the replica complete off the domain.
+func TestRestoreIncompleteRecord(t *testing.T) {
+	const own = "verb=restore,at=1758445200,action=c0ffee1234567890,host=hv-b,aside=1758445200"
+	for _, tc := range []struct {
+		name     string
+		existing string
+		want     string
+	}{
+		{"a replica that carries no record gets the restore's own", "", own},
+		{"blanks are no record", " \t", own},
+		{
+			"a rebuild that set the disks aside did not end: its record stays",
+			"verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600",
+			"verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600",
+		},
+		{
+			"a rebuild that kept nothing did not end: its record stays",
+			"verb=reinit,at=1758441600,host=hv-a",
+			"verb=reinit,at=1758441600,host=hv-a",
+		},
+		{
+			"an earlier restore did not end: its record stays",
+			"verb=restore,at=1758441600,host=hv-b,aside=1758441600",
+			"verb=restore,at=1758441600,host=hv-b,aside=1758441600",
+		},
+		{"a record this build cannot read stays", "written by something newer", "written by something newer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := restoreIncompleteRecord(tc.existing, own); got != tc.want {
+				t.Errorf("restoreIncompleteRecord(%q, own) = %q, want %q", tc.existing, got, tc.want)
+			}
+		})
+	}
+}
+
+// Whether what a restore writes is the record the replica already carried.
+func TestKeptFoundRecord(t *testing.T) {
+	const own = "verb=restore,at=1758445200,host=hv-b,aside=1758445200"
+	const found = "verb=reinit,at=1758441600,host=hv-a,aside=1758441600"
+	for _, tc := range []struct {
+		name           string
+		found, written string
+		want           bool
+	}{
+		{"the record that was found is the one written", found, found, true},
+		{"nothing was found, the restore's own is written", "", own, false},
+		{"something was found and the restore's own is written all the same", found, own, false},
+		{"nothing was found and nothing is written", "", "", false},
+	} {
+		if got := keptFoundRecord(tc.found, tc.written); got != tc.want {
+			t.Errorf("%s: keptFoundRecord(%q, %q) = %v, want %v", tc.name, tc.found, tc.written, got, tc.want)
+		}
+	}
+}
+
+// The assessment's row for replica_incomplete says whose record the value is.
+// A record the replica already carried is shown as that: read as "set by this
+// restore", the row would attribute a rebuild that did not end to the restore
+// the operator is about to confirm.
+func TestAnnotateRestoreFieldSaysWhoseRecordItIs(t *testing.T) {
+	const own = "verb=restore,at=1758445200,action=c0ffee1234567890,host=hv-b,aside=1758445200"
+	const found = "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600"
+
+	kept := annotateRestoreField(restorepoint.FieldReplicaIncomplete, found, found)
+	for _, want := range []string{found, "already on this replica", "a full copy into it did not end", "withdrawn once every disk is in place"} {
+		if !strings.Contains(kept, want) {
+			t.Errorf("the row for a record that was kept is %q, want it to contain %q", kept, want)
+		}
+	}
+
+	fresh := annotateRestoreField(restorepoint.FieldReplicaIncomplete, own, "")
+	if !strings.Contains(fresh, own) || !strings.Contains(fresh, "set while the disks are being swapped") {
+		t.Errorf("the row for the restore's own record is %q, want the value and that it is set for the swap", fresh)
+	}
+	if strings.Contains(fresh, "already on this replica") {
+		t.Errorf("the row for the restore's own record is %q: it says the replica already carried it", fresh)
+	}
+
+	// A value that is not the one that was found is the restore's own,
+	// whatever was found.
+	if other := annotateRestoreField(restorepoint.FieldReplicaIncomplete, own, found); strings.Contains(other, "already on this replica") {
+		t.Errorf("the row is %q: it calls a value the replica did not carry \"already on this replica\"", other)
+	}
+
+	// Every other row is as it is without a record on the replica.
+	if got := annotateRestoreField(restorepoint.FieldRestoredFrom, "vmsync-rp-1", found); got != "vmsync-rp-1" {
+		t.Errorf("the row for restored_from is %q, want the bare value", got)
+	}
+	if got := annotateRestoreField(restorepoint.FieldLastSync, "1758441600", found); !strings.Contains(got, "2025-09-21 08:00:00 UTC") {
+		t.Errorf("the row for last_sync_timestamp is %q, want its date", got)
+	}
+}

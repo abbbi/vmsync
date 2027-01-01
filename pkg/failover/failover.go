@@ -119,7 +119,7 @@ type TargetState struct {
 	// It is unlike every other field here, and the difference is why CI-02
 	// existed. The others are read to work out whether the metadata
 	// CORROBORATES a replica; this one says the metadata describes a
-	// DIFFERENT replica -- the one the interrupted copy renamed aside and was
+	// DIFFERENT replica -- the one the interrupted copy displaced and was
 	// part-way through replacing. So last_checkpoint, last_sync_timestamp,
 	// replica_source and failure_count all read perfectly healthy while the
 	// disks underneath them hold a half-written image, and without this field
@@ -431,54 +431,46 @@ func ParseReplicaIncomplete(raw string) ReplicaIncomplete {
 }
 
 // KeepExistingReplicaIncomplete answers whether a record already on the
-// target must be left where it is rather than overwritten by the one an
-// engine is about to arm.
+// target must be left where it is rather than overwritten by the one a full
+// copy is about to write. Every writer of the field asks it: a rebuild and a
+// full sync through armReplicaIncomplete, a restore through
+// restoreIncompleteRecord, both in cmd/vmsync.
 //
-// The rule is one line and it is about RECOVERY, not tidiness: a record
-// naming an aside stamp is never replaced.
+// The rule is one line: a record that is there is never replaced.
 //
-// What the stamp is. A -reinit renames the good disks to
-// .vmsync-replaced-<stamp> and arms verb=reinit carrying that number. The
-// number exists nowhere else on the replica's host -- not in the domain XML,
-// not in the disks' own names -- so it is the single thing that turns an
-// interrupted rebuild from "this replica is unusable" into a one-line
-// recovery.
+// What such a record is. A full copy writes its record before it touches the
+// replica, and the write that records a copy as finished removes it. So a
+// record that is there when a copy starts is that of a copy that did not end,
+// and of the FIRST such copy since the last one that ended: the one that
+// found the replica complete. What that copy displaced is the complete
+// replica, set aside under the suffix its record names, or removed when it
+// names none. Every copy that comes after it displaces what the one before it
+// left under the disks' names.
 //
-// What would eat it. If that reinit dies, the next ordinary sync finds no
-// checkpoint chain, concludes it must do a full copy, and arms verb=full-sync
-// -- which carries no stamp, because a full sync renames nothing aside.
-// Overwriting would change nothing about the promotion, which is refused on
-// either record, and would cost the operator the only line that says where
-// the last COMPLETE copy went. Keeping the older one is free: the field is
-// single-valued, a successful sync clears it either way, and refusing on a
-// stale verb name is no weaker than refusing on a fresh one.
+// What replacing would cost. The field holds one value, and a stamp is
+// recorded nowhere else on the replica's host. A later record in its place
+// names a later suffix, and what lies under that one is what the earlier copy
+// left: half-written disks, wherever that copy had begun to write. The
+// promotion would name them as what to put back. This holds whether or not
+// the first record names a suffix itself: a rebuild that deletes what it
+// replaces names none, and the rebuild that follows it sets that one's
+// half-written disks aside.
 //
-// The decision rests on the stamp ALONE and deliberately not on Parsed. A
-// value this build cannot make sense of -- written by a newer engine, or
-// truncated -- that still carries a readable aside= is still the only pointer
-// to those files, and discarding it because the rest of the line is unreadable
-// would throw away recovery information over a vocabulary difference. Same
-// failing-closed instinct as the refusal itself, applied to the evidence.
+// A value this build cannot read is kept like any other. It is still the
+// record of the first copy that did not end, and the refusals rest on the
+// field's presence, not on its contents.
 //
-// An incoming record is not preferred even when it names files of its own.
-// That exception existed, on the reasoning that such a caller "is arming a
-// rebuild that is itself setting a complete copy aside" -- and that premise is
-// false in the one sequence where the answer matters. A second interrupted
-// rebuild sets aside the HALF-WRITTEN disks the first one left behind, so
-// replacing would aim the only pointer there is at garbage and discard the
-// stamp naming the last complete copy. The field is single-valued and the
-// stamp is nowhere else on the host, so there is no second place to look, and
-// an operator who follows it copies a half-written machine over the disks.
-//
-// A record naming NO stamp is still replaced by one that does: there was no
-// pointer to lose, and where an interrupted full copy wrote the bases directly
-// there is no complete copy anywhere to be misdirected away from.
+// What keeping costs: the record does not say that more copies came after
+// the first. The journal beside the disks does (-explain-domain lists every
+// run that recorded no outcome), and the sentences that describe this record
+// say of the files under its suffix only what that first copy proves; see
+// replicaIncompleteProblem.
 //
 // Pure and stdlib-only like the rest of this package, so the engine's call
-// site is a lookup and a branch, and the rule itself is exercised here on a
+// sites are a lookup and a branch, and the rule itself is exercised here on a
 // machine with no libvirt at all.
 func KeepExistingReplicaIncomplete(existingRaw string) bool {
-	return ParseReplicaIncomplete(existingRaw).AsideStamp != ""
+	return strings.TrimSpace(existingRaw) != ""
 }
 
 // evidenceProblems lists the reasons this target does not look like a
@@ -549,14 +541,32 @@ func evidenceProblems(st TargetState) []string {
 //     REPLACED, because otherwise the obvious reading of a domain whose every
 //     other field is healthy is that this refusal is spurious and should be
 //     forced past;
-//   - the ASIDE SUFFIX, spelled out, because the complete replica is sitting
-//     in those files and nothing else on this host records their names. That
-//     is what turns "this replica is unusable" into one rename.
+//   - the ASIDE SUFFIX, spelled out, because what that copy set aside is
+//     sitting in those files and nothing else on this host records their
+//     names. That is what turns "this replica is unusable" into one rename
+//     for each disk.
+//
+// It says of those files what the record proves, and no more. The record is
+// that of the first copy that did not end (KeepExistingReplicaIncomplete), so
+// a file under its suffix is a disk of the replica as that copy found it. The
+// record does not prove that every disk has such a file: a copy that stopped
+// between two disks set aside the first only, and a copy that came after it
+// then moved or removed the other. Those later copies are not in the record.
+// They are in the journal, which is why the sentence sends to -explain-domain
+// and to the runbook for a disk that has no file under the suffix.
+//
+// A rebuild that was told to delete what it replaces writes no suffix, and is
+// said to have set nothing aside: a file with a later stamp beside such a
+// replica is what a later rebuild found under the disk's name.
 //
 // An unreadable value is worded differently rather than dropped: the finding
 // survives, the raw text is quoted so somebody can work out what wrote it,
-// and the recovery is described by its shape ("the sibling files carrying
-// the suffix") since no stamp can be read out of it.
+// and the recovery is described by its shape ("the files carrying a suffix")
+// since no stamp can be read out of it.
+//
+// Where it names what repairs the replica, that is the rebuild: an ordinary
+// sync is refused while the record stands (incompleteReplicaRefusal in
+// cmd/vmsync).
 func replicaIncompleteProblem(raw string) string {
 	ri := ParseReplicaIncomplete(raw)
 
@@ -574,20 +584,27 @@ func replicaIncompleteProblem(raw string) string {
 	} else {
 		fmt.Fprintf(&b, ", and the record it left could not be read (%s=%q)", FieldReplicaIncomplete, raw)
 	}
-	b.WriteString(" -- so these disk files are a HALF-WRITTEN image, while last_checkpoint, last_sync_timestamp and replica_source on this domain still describe the replica that copy replaced, which is why every other check here looks healthy")
+	b.WriteString(" -- so these disk files may be a HALF-WRITTEN image, while last_checkpoint, last_sync_timestamp and replica_source on this domain still describe the replica that copy replaced, which is why every other check here looks healthy")
 
 	switch {
 	case ri.AsideStamp != "":
-		fmt.Fprintf(&b, ". That complete replica was not destroyed: it is in the files beside each disk named with the suffix %s%s, and putting them back over the disks is the recovery",
+		fmt.Fprintf(&b, ". What that copy set aside is beside the disks, in the files named with the suffix %s%s: each of them is a disk of the replica as that copy found it, and putting it back under the disk's own name is the recovery for that disk. A disk with no such file was not set aside by that copy: it is still under its own name, unless a copy that came after has moved or removed it. -explain-domain lists those copies; read this refusal's entry in docs/RUNBOOK.md before putting anything back for such a disk",
 			ReplicaReplacedSuffix, ri.AsideStamp)
+	case ri.Parsed && (ri.Verb == "reinit" || ri.Verb == "force-clean"):
+		// A rebuild writes no suffix into its record only when it was told to
+		// delete what it replaces. Files with a later stamp can still lie
+		// beside such a replica: a rebuild that came after it set aside what
+		// it found, and that is what this one had written.
+		fmt.Fprintf(&b, ". That rebuild was told to delete the disks it replaced (-replaced-disk-action=delete), so it set nothing aside and there is nothing of its own to put back. A file beside a disk with a %s<unix> suffix later than that rebuild was set aside by a rebuild that came after it, and holds whatever was under the disk's name by then: a half-written disk, unless that first rebuild ended before it had removed that disk. Run the rebuild again (-reinit), which is what repairs this replica",
+			ReplicaReplacedSuffix)
 	case ri.Parsed && ri.Verb == "full-sync":
 		// Nothing was renamed aside because there was nothing there to
 		// rename: a full sync only runs against a target whose disk files do
 		// not exist. Saying "look for the aside files" here would send an
 		// operator hunting for something that was never created.
-		b.WriteString(". No previous contents were renamed aside on this path -- a full sync writes bases where no disk file existed -- so there is nothing to put back: re-run the sync, which is what repairs it")
+		b.WriteString(". No previous contents were renamed aside on this path -- a full sync writes bases where no disk file existed -- so there is nothing to put back: run the rebuild (-reinit), which is what repairs it, because an ordinary sync is refused while this record stands")
 	default:
-		fmt.Fprintf(&b, ". If that copy renamed the previous contents aside, they are in the files beside each disk carrying a %s<unix> suffix, and putting them back over the disks is the recovery; if it was run with -replaced-disk-action=delete there are none, and re-running the sync is",
+		fmt.Fprintf(&b, ". If that copy renamed the previous contents aside, they are in the files beside each disk carrying a %s<unix> suffix, and putting them back over the disks is the recovery; if it was run with -replaced-disk-action=delete there are none, and running the rebuild (-reinit) is",
 			ReplicaReplacedSuffix)
 	}
 	return b.String()

@@ -293,7 +293,7 @@ func sweepDisplacedSets(ctx context.Context, cfg syncConfig, runner remoteRunner
 	// replica is gone.
 	if markerErr != nil {
 		sweep.Refused = "could not read the target's replica_incomplete marker"
-		trace.Warning("not reclaiming any displaced set: the target's replica_incomplete marker could not be read, and while it might be set these asides are the only complete replica there is",
+		trace.Warning("not reclaiming any displaced set: the target's replica_incomplete marker could not be read, and while it might be set these asides may hold the only complete copy of a disk",
 			"sets", len(found), "error", markerErr)
 		return sweep
 	}
@@ -302,7 +302,7 @@ func sweepDisplacedSets(ctx context.Context, cfg syncConfig, runner remoteRunner
 	reclaim, keep, unstamped := decided.Reclaim, decided.Keep, decided.Unstamped
 	if decided.Refused != "" {
 		sweep.Refused = decided.Refused
-		trace.Warning("REFUSING to reclaim displaced sets: this replica is marked incomplete, so a full copy did not finish and these aside files are the complete replica it replaced -- putting them back over the disks is the recovery. Clear the finding (re-run the sync, which repairs it) and the next run will reclaim them",
+		trace.Warning("REFUSING to reclaim displaced sets: this replica is marked incomplete, so a full copy did not finish, and what that copy set aside may be the only complete copy of a disk. Nothing that was set aside is removed while the record stands. A rebuild that runs to its end (-reinit) clears it, and the next run will reclaim them",
 			"sets", len(found), "bytes", sweep.FoundBytes, "replica_incomplete", replicaIncomplete)
 		return sweep
 	}

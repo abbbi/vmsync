@@ -8,8 +8,8 @@ replica_incomplete
   verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600
   a reinit started on hv-a at 2026-09-21 08:00:00 UTC and never recorded
   finishing; the metadata above these disks describes the replica that copy
-  REPLACED, and the complete copy is in the .vmsync-replaced-1758441600 files
-  beside them
+  REPLACED, and what that copy set aside is in the .vmsync-replaced-1758441600
+  files beside them
 
 recent actions, oldest first (3 of 3)
   STARTED              VERB                   OUTCOME     EXIT  ACTION
@@ -22,7 +22,10 @@ recent actions, oldest first (3 of 3)
   a signal (vmsync's handler exits the process, so nothing deferred runs), a dropped
   link, or a lost power feed. If one of them was a full copy, the disks beside this
   journal may be the half-written set it left behind -- replica_incomplete above is
-  what refuses to promote them, and it names the aside files holding the good copy.
+  what refuses to promote them. It is the record of the FIRST full copy that did not
+  end, and where that copy set the disks aside it names their suffix. A full copy
+  listed here after that one found what it had left under the disks' names:
+  replaced_disk says whether it set that aside or deleted it.
     2025-09-21 08:00:00  sync  action=9f3c1a2b4d5e6f70 seq=1 host=hv-a pid=4242 {mode=reinit}
 
 1 action(s) ended other than "ok":

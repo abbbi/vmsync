@@ -6096,6 +6096,42 @@ fs_free_bytes() {
 # target-side flags is itself part of what this stage checks -- an operator
 # reaching for a restore point may have a source that is gone.
 
+# restore_assessment_keeps_record SC TAG -- what the assessment of a restore
+# says of a replica that already carries the record of a copy that did not end
+# (replica_incomplete): that the record is there, and that the restore keeps it.
+#
+# A restore is the other writer of that record, beside the full copies. A
+# record that is there is that of the copy that found the replica complete, and
+# a restore started over such a replica copies aside what that copy left under
+# the disks' names: its own record would name those copies, under its own
+# stamp, as what to put back. So the restore writes the record it found, and
+# the plan it prints before it touches a disk has to show that one.
+#
+# The record is a fixture, planted with vmsync_meta_set_field: the engine only
+# writes one by failing, which stage 16 does for a rebuild. An assessment
+# writes nothing, so the element is put back as it was once the assessment has
+# been read, and the stage goes on with the replica it had.
+#
+# A function of its own, so that the self-test runs it against a played target.
+restore_assessment_keeps_record() {
+	local sc="$1" tag="$2" ok was left
+	local planted="verb=reinit,at=1700000000,action=bench-planted,host=${SOURCE_HOST:-source},aside=1700000000"
+	if ! was="$(vmsync_meta_set_field "$TARGET_URI" "$TARGET_DOMAIN" replica_incomplete "$planted")"; then
+		warn "SKIP: could not give $TARGET_DOMAIN a replica_incomplete record to assess a restore over, so nothing here says that a restore keeps one"
+		results_row "$CSV" "$sc" restore_keeps_a_record "" "" "" "" "" "" "SKIP the record could not be planted"
+		return 0
+	fi
+	vmsync_verb "$sc" assess-marked -restore-restore-point "$tag" || true
+	if grep_q -F "$planted  (already on this replica" "$RUN_LOG" && ! grep_q -E 'replica_incomplete +verb=restore' "$RUN_LOG"; then ok=0; else ok=1; fi
+	fo_check "$sc" "a restore keeps the record of a copy that did not end and its assessment says so" "$ok" \
+		"$RUN_LOG has to show '$planted' in its replica_incomplete row as 'already on this replica' and must not show a record of the restore's own there. A restore that writes its own record over that one names copies of half-written disks as what to put back. $(log_reason "$RUN_LOG")"
+	vmsync_meta_restore "$TARGET_URI" "$TARGET_DOMAIN" "$was"
+	left="$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")"
+	if [ -z "$left" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "the record planted for that assessment is taken off again" "$ok" \
+		"replica_incomplete is '$left' after the fixture was put back and every promotion of this replica is refused while it stands. Take it off by hand: virsh metadata $TARGET_DOMAIN --uri $VMSYNC_METADATA_URI --config --edit"
+}
+
 # --- Stage 10: -restore-restore-point (rolling a replica back) ---------------
 #
 # Stage 9 proves restore points get taken. This proves one can be put back, and
@@ -6120,6 +6156,7 @@ stage_restore() {
 		bench_sync "$sc" baseline -reinit "-retention=3,0"
 		bench_sync "$sc" second "-retention=3,0"
 		fo_check "$sc" "the assessment changes nothing" 0
+		fo_check "$sc" "a restore keeps the record of a copy that did not end and its assessment says so" 0
 		fo_check "$sc" "the restore rolls the replica back" 0
 		fo_check "$sc" "the next sync refuses" 0
 		return 0
@@ -6260,6 +6297,11 @@ stage_restore() {
 	fi
 	fo_check "$sc" "the assessment leaves replication metadata untouched" "$fo_ok" \
 		"last_checkpoint or replication_role moved during an assessment"
+
+	# --- a restore over a replica whose copy did not end ---------------------
+	# Here, while the replica is the one the two syncs left and before the
+	# promotions below: a record on it would have each of those refused.
+	restore_assessment_keeps_record "$sc" "$rp_old"
 
 	# --- role gating ---------------------------------------------------------
 	# A domain failed over to and then shut down for maintenance passes every
@@ -8767,6 +8809,139 @@ interrupted_reinit_ordinary_sync() {
 		"before it: '$before' after it: '$after'. Each is the record; last_checkpoint; last_sync_timestamp; every disk and every file set aside with its size and time; and the source's checkpoints -- and has to hold a file named with '.vmsync-replaced-$stamp'. A sync that refuses this replica is not a rebuild; so it leaves all of that as it was"
 }
 
+# interrupted_reinit_refusal_words SC LOG -- what a refused promotion says of
+# the files under the suffix its record names. LOG is that promotion's log.
+#
+# It may say what the record proves: the rebuild set those files aside. The
+# record does not show that the rebuild came to every disk, nor what a rebuild
+# after it did to the others. One that stops between two disks sets aside the
+# first only, and the next may remove the second. So the refusal has to speak
+# of each file and of a disk that has none, and must not say that the complete
+# replica is there.
+#
+# A function of its own, so that the self-test runs it against played logs.
+interrupted_reinit_refusal_words() {
+	local sc="$1" log="$2" ok
+	if grep_q -F 'What that copy set aside is beside the disks' "$log" \
+		&& grep_q -F 'A disk with no such file was not set aside by that copy' "$log" \
+		&& ! grep_q -F 'complete replica was not destroyed' "$log"; then ok=0; else ok=1; fi
+	fo_check "$sc" "the refusal says of those files that the rebuild set them aside and no more" "$ok" \
+		"$log has to say 'What that copy set aside is beside the disks' and 'A disk with no such file was not set aside by that copy' and must not say 'complete replica was not destroyed'. A refusal that calls the files under the suffix the complete replica is false where a rebuild stopped between two disks. $(log_reason "$log")"
+}
+
+# interrupted_reinit_aside_stamps -- the stamps of the files that are set aside
+# beside the replica's disks, one a line, in the order of the disks. A disk
+# with nothing set aside gives no line, and a delta file that was set aside
+# with its disk gives none either: its name goes on after the stamp.
+interrupted_reinit_aside_stamps() {
+	local path
+	while IFS= read -r path; do
+		ssh_host_cmd "$TARGET_HOST" "ls -1 '${path}'.vmsync-replaced-* 2>/dev/null || true" 2>/dev/null \
+			| sed -n 's/^.*\.vmsync-replaced-\([0-9][0-9]*\)$/\1/p' || true
+	done < <(target_disk_paths)
+}
+
+# interrupted_reinit_later_rebuild SC LOCAL_URI -- two rebuilds that do not
+# end, one after the other. The first keeps nothing of what it replaces
+# (-replaced-disk-action=delete), the second sets aside.
+#
+# The second one finds, under the disks' names, what the first had written by
+# the time it was killed, and sets THAT aside under a stamp of its own. A
+# record naming this stamp would send whoever has to recover to put
+# half-written disks back, and the promotion would call them the replica. So
+# the record has to stay that of the first rebuild, which names nothing: the
+# second one keeps it and says so, and a promotion is refused in words that
+# say the first rebuild kept nothing, without naming the second one's suffix.
+#
+# The replica is a healthy one when this begins, and it is rebuilt when this
+# ends. The complete copy does not survive the first of the two rebuilds,
+# which is what -replaced-disk-action=delete means.
+#
+# A function of its own, so that the self-test runs it against a played pair.
+interrupted_reinit_later_rebuild() {
+	local sc="$1" local_uri="$2" ok was first="" second="" stamps="" stamp="" first_log second_log refuse_log refuse_rc
+
+	# --- the first of the two: it keeps nothing, and is killed ---------------
+	was="$REPLACED_DISK_ACTION"
+	REPLACED_DISK_ACTION=delete
+	bench_sync "$sc" fault-keeps-nothing -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
+	# From here on what a rebuild replaces is set aside, whatever the bench's
+	# own setting is: the phase asks what the second rebuild sets aside.
+	REPLACED_DISK_ACTION=rename
+	first_log="$RUN_LOG"
+	# As after the stage's own fault: the run ended without unwinding anything.
+	kill_orphaned_target_exports
+	abort_orphaned_source_backup
+	first="$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")"
+	stamps="$(interrupted_reinit_aside_stamps)"
+	if grep_q -F "$VMSYNC_TEST_DIE_WRITING_BASE: killing this process NOW" "$first_log" \
+		&& [ "$(replica_incomplete_key "$first" verb)" = reinit ] \
+		&& [ -z "$(replica_incomplete_key "$first" aside)" ] && [ -z "$stamps" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "a rebuild that keeps nothing is interrupted and its record names nothing set aside" "$ok" \
+		"the record is '$first' and the stamps of what is set aside are '$(printf '%s' "$stamps" | tr '\n' ' ')'. Wanted: the fault's own line in $first_log; the record of a reinit with no aside key; and nothing set aside. That is what -replaced-disk-action=delete leaves and the checks after this one are only worth asking of it. $(log_reason "$first_log")$(bench_sync_hint)"
+
+	if [ "$ok" = 0 ]; then
+		# --- the second: it sets aside, and is killed too -----------------
+		bench_sync "$sc" fault-sets-aside -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
+		second_log="$RUN_LOG"
+		kill_orphaned_target_exports
+		abort_orphaned_source_backup
+		second="$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")"
+		stamps="$(interrupted_reinit_aside_stamps | sort -u)"
+		stamp="$(printf '%s\n' "$stamps" | sed -n '1p')"
+		if grep_q -F "$VMSYNC_TEST_DIE_WRITING_BASE: killing this process NOW" "$second_log" \
+			&& [ -n "$stamp" ] && [ "$stamps" = "$stamp" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "the rebuild after it is interrupted too and has set aside what it found under one stamp" "$ok" \
+			"the stamps of what is set aside are '$(printf '%s' "$stamps" | tr '\n' ' ')'. Wanted: the fault's own line in $second_log and one stamp for every file that is set aside. Without that there is no suffix a record or a promotion could name by mistake. $(log_reason "$second_log")$(bench_sync_hint)"
+	fi
+
+	if [ "$ok" = 0 ]; then
+		if [ "$second" = "$first" ]; then ok=0; else ok=1; fi
+		fo_check "$sc" "the later rebuild leaves the record of the first one as it was" "$ok" \
+			"before it: '$first' after it: '$second'. The record is that of the first copy that did not end; the one that found the replica complete. What the later rebuild set aside under '.vmsync-replaced-$stamp' is what that first copy had written; so a record that names this stamp sends an operator to put half-written disks back"
+
+		if grep_q -F 'keeping it rather than replacing it' "$second_log"; then ok=0; else ok=1; fi
+		fo_check "$sc" "the later rebuild says that it keeps that record" "$ok" \
+			"$second_log does not say 'keeping it rather than replacing it'. That line is what tells whoever reads the second rebuild's log that the suffix it names further down is not the one to go back to"
+
+		vmsync_on_host "$TARGET_HOST" no "$TARGET_VMSYNC_BIN" "$sc" refuse-promote-later \
+			-promote -target-uri "$local_uri" -target-domain "$TARGET_DOMAIN" \
+			-promote-mode forced -promoted-by bench-harness
+		refuse_log="$RUN_LOG"
+		refuse_rc="$RUN_RC"
+		if [ "$refuse_rc" != 0 ] \
+			&& grep_q -F 'a full copy of this replica was STARTED and never recorded as finished' "$refuse_log" \
+			&& grep_q -F 'told to delete the disks it replaced' "$refuse_log" \
+			&& ! grep_q -F ".vmsync-replaced-$stamp" "$refuse_log"; then ok=0; else ok=1; fi
+		fo_check "$sc" "a promotion is refused and does not name what the later rebuild set aside" "$ok" \
+			"exit=$refuse_rc, want a refusal, and $refuse_log has to say 'a full copy of this replica was STARTED and never recorded as finished' and 'told to delete the disks it replaced' and must not name '.vmsync-replaced-$stamp'. The files under that suffix are half-written disks; a refusal that names them tells an operator to put them back. $(log_reason "$refuse_log")"
+		# A promotion that was not refused has made this copy the primary. The
+		# role goes back, or the rebuild below is refused as well.
+		if [ "$refuse_rc" = 0 ]; then
+			IR_PROMOTED=yes
+			retarget_promoted_target "$sc" role-back-later "$local_uri"
+			if [ "$(vmsync_meta_field "$TARGET_URI" "$TARGET_DOMAIN" replication_role)" = target ]; then
+				IR_PROMOTED=no
+			fi
+		fi
+	else
+		results_row "$CSV" "$sc" later_rebuild_record_checks "" "" "" "" "" "" "SKIP the two rebuilds did not leave the state the checks are asked of"
+	fi
+
+	# --- and a rebuild that runs to its end ----------------------------------
+	bench_sync "$sc" heal-later -reinit
+	if [ "$RUN_RC" = 0 ] && [ -z "$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")" ]; then ok=0; else ok=1; fi
+	fo_check "$sc" "a rebuild that runs to its end repairs that replica and clears the record" "$ok" \
+		"exit=$RUN_RC, want 0, and the record after it is '$(replica_incomplete "$TARGET_URI" "$TARGET_DOMAIN")', want none. $(log_reason "$RUN_LOG")$(bench_sync_hint)"
+	# What the two rebuilds and this one set aside is half-written, or the
+	# replica this one has just replaced. Removed only once it has ended well:
+	# until then nothing says which of those files could still be wanted.
+	if [ "$ok" = 0 ]; then
+		sweep_replaced_disks
+	fi
+	REPLACED_DISK_ACTION="$was"
+}
+
 # --- Stage 16: an interrupted rebuild ----------------------------------------
 #
 # The stage for the one failure a promotion would otherwise accept without a
@@ -8820,6 +8995,11 @@ stage_interrupted_reinit() {
 		bench_sync "$sc" baseline -reinit
 		bench_sync "$sc" fault -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
 		bench_sync "$sc" ordinary-sync
+		REPLACED_DISK_ACTION=delete
+		bench_sync "$sc" fault-keeps-nothing -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
+		REPLACED_DISK_ACTION=rename
+		bench_sync "$sc" fault-sets-aside -reinit "-test=$VMSYNC_TEST_DIE_WRITING_BASE"
+		bench_sync "$sc" heal-later -reinit
 		REPLACED_DISK_ACTION="$IR_SAVED_REPLACED_DISK_ACTION"
 		fo_check "$sc" "the rebuild dies instead of completing" 0
 		fo_check "$sc" "the interrupted rebuild left a replica_incomplete record" 0
@@ -8828,6 +9008,8 @@ stage_interrupted_reinit() {
 		fo_check "$sc" "-force-promote still gets through" 0
 		fo_check "$sc" "putting the aside files back restores the complete replica exactly" 0
 		fo_check "$sc" "a completed rebuild clears the record" 0
+		fo_check "$sc" "the later rebuild leaves the record of the first one as it was" 0
+		fo_check "$sc" "a promotion is refused and does not name what the later rebuild set aside" 0
 		return 0
 	fi
 
@@ -9133,6 +9315,7 @@ stage_interrupted_reinit() {
 	if grep -qF ".vmsync-replaced-$stamp" "$refuse_log" 2>/dev/null; then fo_ok=0; else fo_ok=1; fi
 	fo_check "$sc" "the refusal names the aside files by their exact stamp" "$fo_ok" \
 		"'.vmsync-replaced-$stamp' does not appear in $refuse_log. That suffix is the entire recovery and it exists nowhere else on this host: without it an operator is told their replica is unusable and not that the complete one is lying beside it"
+	interrupted_reinit_refusal_words "$sc" "$refuse_log"
 
 	# Refused has to mean nothing was written. A domain left promoted by a run
 	# that called itself refused is worse than either outcome alone: the
@@ -9325,6 +9508,17 @@ stage_interrupted_reinit() {
 	# interrupted_reinit_cleanup, which runs on every way out of this stage.
 	if [ "$heal_sync_rc" = 0 ]; then
 		sweep_replaced_disks
+	fi
+
+	# --- a rebuild that keeps nothing, and the rebuild after it --------------
+	# On a replica the heal above has rebuilt and that has its role back, and
+	# on no other: the phase interrupts two more rebuilds, and on a replica
+	# that is half-written or promoted each of its checks would answer for
+	# something else.
+	if [ "$heal_sync_rc" = 0 ] && [ "$IR_PROMOTED" = no ]; then
+		interrupted_reinit_later_rebuild "$sc" "$local_uri"
+	else
+		results_row "$CSV" "$sc" later_rebuild "" "" "" "" "" "" "SKIP the replica was not rebuilt and given its role back"
 	fi
 
 	if [ "$FAILOVER_FAILURES" -eq 0 ]; then

@@ -334,6 +334,20 @@ func TestAssessInterruptedRebuildIsCritical(t *testing.T) {
 	if !strings.Contains(got.Reasons[0], "partial copy") {
 		t.Errorf("the interrupted-rebuild finding is not the first reason: %v", got.Reasons)
 	}
+	// What repairs it is the rebuild: a sync that is not one is refused while
+	// the record stands. And the reason does not say where the previous
+	// replica went -- a rebuild told to delete what it replaces renames
+	// nothing aside -- it sends to the refusal that reads the value.
+	for _, want := range []string{"Run the rebuild to its end (-reinit)", "-promote refuses it", "may be a partial copy"} {
+		if !strings.Contains(got.Reasons[0], want) {
+			t.Errorf("the interrupted-rebuild reason does not say %q: %s", want, got.Reasons[0])
+		}
+	}
+	for _, claim := range []string{"Re-run the sync", "was renamed aside", "are a partial copy"} {
+		if strings.Contains(got.Reasons[0], claim) {
+			t.Errorf("the interrupted-rebuild reason says %q, which the value alone does not prove: %s", claim, got.Reasons[0])
+		}
+	}
 }
 
 // TestAssessInterruptedRebuildSurvivesEveryEarlyReturn walks every path

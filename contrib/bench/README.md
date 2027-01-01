@@ -96,7 +96,9 @@ stage stands down, and says why, where it is not.
   rebuild part-way through**, with `-test=die-writing-base`, and leaves the
   target holding a half-written replica on purpose. It then promotes that
   replica with `-force-promote`, puts the complete copy back from the
-  `.vmsync-replaced-<unixtime>` files, promotes again, and rebuilds. The role
+  `.vmsync-replaced-<unixtime>` files, promotes again, and rebuilds. It then
+  kills two more rebuilds, the first of which **deletes** the replica it
+  replaces, and rebuilds once more. The role
   goes back after each promotion and an `EXIT` trap does the same on a die or a
   Ctrl+C — but a `kill -9` leaves the target `promoted`, and a promoted target
   refuses **every** sync in the estate until somebody runs
@@ -990,7 +992,12 @@ without replacing the disks in the middle of a stage whose own restore has not
 run yet.
 
 The rest: the assessment (no `-force-restore`) changes neither the replica nor
-its metadata; the metadata
+its metadata; asked of a replica that carries the record of a copy that did
+not end (`replica_incomplete`, which the stage plants for this one assessment
+and takes off again), the assessment shows **that** record as already on the
+replica, because a restore keeps it: the copies the restore makes of such a
+replica's disks are copies of what that copy left, and a record of the
+restore's own would name them as what to put back; the metadata
 afterwards names the restored point's checkpoint and `checkpoint_at`, has
 `source_stopped_at_sync` cleared and `replication_role=paused`; the three
 fields `pkg/failover` reads as promotion evidence are all still satisfied
@@ -1324,7 +1331,10 @@ What it asserts, in the order the state moves:
   finding *and* the exact `.vmsync-replaced-<stamp>` suffix, and the domain's
   `replication_role` must not have moved. A promote that never ran at all exits
   non-zero too; accepting that would record the interlock as working on a run
-  where it was never consulted.
+  where it was never consulted. What it says of the files under that suffix
+  is asked as well: that the rebuild set them aside, and what a disk with no
+  such file is. It must not say that the complete replica is there, which a
+  rebuild that stopped between two disks makes false.
 - **`-force-promote` still gets through, loudly** — it must succeed, say
   `promoted despite` *and* name the finding, and report the data-loss window as
   **unknown**. A figure there would be computed from a checkpoint describing
@@ -1342,10 +1352,22 @@ What it asserts, in the order the state moves:
   **measured** window. Without this the stage would pass just as happily
   against a build that refused every promotion in the estate, which would teach
   operators to type `-force-promote` without reading what it said.
+- **a later rebuild does not replace the record** — on the replica that was
+  just rebuilt, two more rebuilds are killed: one that keeps nothing of what
+  it replaces (`-replaced-disk-action=delete`), then one that sets aside. The
+  second sets aside what the first had written, under a stamp of its own. The
+  record must read after it exactly as it did before it, the second rebuild's
+  log must say *keeping it rather than replacing it*, and `-promote` must be
+  refused in words that say the first rebuild was told to delete, without
+  naming the second one's suffix: the files under it are half-written disks,
+  and a refusal that names them tells an operator to put them back. A
+  rebuild that runs to its end then repairs the replica and clears the
+  record.
 
 It forces `-replaced-disk-action=rename` for its own syncs whatever
 `REPLACED_DISK_ACTION` says, because with `delete` there are no aside files and
-three of those assertions have nothing to look at; the setting is restored on
+three of those assertions have nothing to look at (the one exception is the
+first of the two later rebuilds, which has to delete); the setting is restored on
 the way out, and the stage deletes its own aside set when it finishes — **only
 when the closing rebuild succeeded**. A `-reinit` renames each replica disk
 aside *before* writing its new base, so a rebuild that died after the rename
@@ -1356,7 +1378,9 @@ baseline that failed, a fault that did not fire, a missing `replica_incomplete`
 record, or a `Ctrl+C` anywhere between the fault and the recovery — the files
 are **reported and kept**, with the `mv` that puts them back, in `report.md` as
 well as the log. The three sweeps in the body sit at the only three moments
-where a set is provably litter, which is why there is no fourth. Needs
+where a set is provably litter, which is why there is no fourth there; the
+phase of the two later rebuilds has one of its own, once the rebuild that
+ends it has ended well. Needs
 `TARGET_VMSYNC_BIN` (vmsync on the *target* host) because `-promote` refuses a
 remote libvirt URI by design, and skips rather than failing without it.
 
@@ -1478,7 +1502,7 @@ on the DR host that fails a commit for every VM on it.
 | an aside older than the duration is reclaimed | that it does anything at all — the negative tests above all pass trivially against a sweep that is broken. A delta file is planted beside the first aged aside, under the name a rebuild sets one aside with (`<disk>.vmsync-replaced-<stamp>_vmsync-cpt-...`), and has to go with it: counted before the reclaim, so that a file that could not be planted does not pass for one that was reclaimed |
 | a co-located domain's aside is left alone | **stage 18's lesson in a new reader.** Replicas normally share one images directory, so a sweep reading the DIRECTORY rather than this domain's own disks charges every machine's asides to every machine, and offers one VM's only good copy as another's reclaimable space |
 | a restore point store moved aside is reclaimed | the sub-case nothing could previously name: these directories sit *beside* the per-domain stores, so `-list-restore-points` cannot see them and every point inside them is outside every store. Recorded as SKIP rather than PASS when `-reinit` had no store to move aside |
-| nothing is reclaimed while the replica is marked incomplete | **the interlock this feature could not ship without.** While `replica_incomplete` is set, the aside files *are* the complete replica the rebuild replaced and putting them back is the documented recovery; a sweep that took them would leave a half-written image whose metadata still reads healthy. Asserted by NAME, not by count: the measuring `-reinit` sets a fresh set aside of its own, so a count is satisfied by that set standing in for the aged one a broken sweep just deleted — D files before, D after |
+| nothing is reclaimed while the replica is marked incomplete | **the interlock this feature could not ship without.** While `replica_incomplete` is set, what the rebuild set aside may be the only complete copy of a disk and putting it back is the documented recovery; a sweep that took them would leave a half-written image whose metadata still reads healthy. Asserted by NAME, not by count: the measuring `-reinit` sets a fresh set aside of its own, so a count is satisfied by that set standing in for the aged one a broken sweep just deleted — D files before, D after |
 | the sweep said it was standing down | that the check above is reading a refusal and not a sweep that never ran. Until 2026-10-22 the measuring run was a plain sync, which with the marker set is refused ~2,000 lines before the sweep: "nothing was reclaimed" held because nothing could have been, and this is the check that caught it |
 | the stand-down does not fail the sync | that standing down is a warning. The run it happens inside is the one repairing the replica, so failing it would turn a protection into an outage |
 | the same sets are reclaimed once the replica is complete | the control. An incremental after the repair must take exactly the files the refusal protected — otherwise "nothing was reclaimed" is satisfied by a sweep that never takes those files at all, and says nothing about the marker |

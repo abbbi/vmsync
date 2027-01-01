@@ -748,8 +748,11 @@ func explainReplicaIncomplete(raw string) string {
 		b.WriteString("A full copy was started and never recorded finishing; the record it left could not be read, which changes nothing about what it means.")
 	}
 	b.WriteString(" These disk files may therefore be a half-written image, while every other field on this domain still describes the replica that copy replaced.")
+	// Said of what that copy set aside, and not of "the complete replica": the
+	// record does not say that the copy reached every disk, nor what the runs
+	// after it did. Those runs are in the action list this note stands above.
 	if ri.AsideStamp != "" {
-		fmt.Fprintf(&b, " The complete replica is in the sibling files carrying the suffix %s%s.",
+		fmt.Fprintf(&b, " What that copy set aside is in the sibling files carrying the suffix %s%s.",
 			failover.ReplicaReplacedSuffix, ri.AsideStamp)
 	}
 	b.WriteString(" -promote refuses this domain and prints the full recovery; run it to see exactly what it says.")

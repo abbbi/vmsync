@@ -190,8 +190,16 @@ func (e Explanation) Render(w io.Writer) {
 			fmt.Fprintf(w, "  that, because there is no domain above them: -promote reports only that there is\n")
 			fmt.Fprintf(w, "  nothing here to promote, which is true and is not the whole story.\n")
 		} else {
+			// The record on the domain is kept by every full copy that finds
+			// it (failover.KeepExistingReplicaIncomplete), so it says nothing
+			// of the copies that came after the first. This list is where
+			// they are, and replaced_disk is the key a sync's intent carries
+			// for -replaced-disk-action (syncIntent in cmd/vmsync).
 			fmt.Fprintf(w, "  journal may be the half-written set it left behind -- replica_incomplete above is\n")
-			fmt.Fprintf(w, "  what refuses to promote them, and it names the aside files holding the good copy.\n")
+			fmt.Fprintf(w, "  what refuses to promote them. It is the record of the FIRST full copy that did not\n")
+			fmt.Fprintf(w, "  end, and where that copy set the disks aside it names their suffix. A full copy\n")
+			fmt.Fprintf(w, "  listed here after that one found what it had left under the disks' names:\n")
+			fmt.Fprintf(w, "  replaced_disk says whether it set that aside or deleted it.\n")
 		}
 		for _, a := range unfinished {
 			fmt.Fprintf(w, "    %s  %s  action=%s seq=%d host=%s pid=%d%s\n",

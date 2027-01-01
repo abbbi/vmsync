@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"vmsync/pkg/disk"
+	"vmsync/pkg/failover"
 	"vmsync/pkg/libvirtsync"
 	"vmsync/pkg/restorepoint"
 	"vmsync/pkg/trace"
@@ -83,6 +84,11 @@ type restorePlan struct {
 	domXML           string
 	replicaSource    string
 	lastReplicatedAt string
+	// replicaIncomplete is the record a full copy that did not end left on
+	// this domain, as found in the same definition; empty on a replica that
+	// carries none. It decides which record this restore writes: see
+	// restoreIncompleteRecord.
+	replicaIncomplete string
 	// disks, in sidecar order, as absolute replica paths.
 	disks []string
 	// asides parallels disks: where each displaced replica goes.
@@ -386,6 +392,12 @@ func checkRestoreTargetState(tgtMgr *libvirtsync.Manager, cfg syncConfig, plan *
 	plan.domXML = xml
 	plan.replicaSource, _ = libvirtsync.ParseMetadataField(xml, libvirtsync.MetadataFieldReplicaSource)
 	plan.lastReplicatedAt, _ = libvirtsync.ParseMetadataField(xml, libvirtsync.MetadataFieldLastReplicatedAt)
+	// Read here with the other two, from the definition this run reads again
+	// once it holds the target's run lock: under that lock no copy is writing
+	// the field, so what is found is what the restore's own write meets. A
+	// definition that cannot be parsed yields no value here and is refused by
+	// checkRestoreIdentity before anything is written.
+	plan.replicaIncomplete, _ = libvirtsync.ParseMetadataField(xml, libvirtsync.MetadataFieldReplicaIncomplete)
 	return nil
 }
 
@@ -615,9 +627,38 @@ func loadRestorePlan(ctx context.Context, client remoteRunner, cfg syncConfig, p
 	if err != nil {
 		return fmt.Errorf("restore: %w -- nothing has been staged or changed", err)
 	}
-	plan.provenance.ReplicaIncomplete = incomplete
+	plan.provenance.ReplicaIncomplete = restoreIncompleteRecord(plan.replicaIncomplete, incomplete)
 	plan.updates, plan.removals = restorepoint.MetadataPlan(status, plan.provenance)
 	return nil
+}
+
+// restoreIncompleteRecord is the record a restore writes before it replaces a
+// disk: its own, unless the replica already carries one.
+//
+// A restore is the other writer of the field, beside the full copies that go
+// through armReplicaIncomplete, and it follows the same rule for the same
+// reason (failover.KeepExistingReplicaIncomplete). A record that is already
+// there is that of the first copy that did not end, the one that found the
+// replica complete. A restore started over such a replica copies aside what
+// that copy left under the disks' names, so its own stamp would name
+// half-written disks as what to put back.
+//
+// Either record refuses a promotion while the disks are being swapped, and the
+// restore's second write removes whichever one is there once every disk is in
+// place: the replica is then the restore point, whole.
+func restoreIncompleteRecord(existing, own string) string {
+	if failover.KeepExistingReplicaIncomplete(existing) {
+		return existing
+	}
+	return own
+}
+
+// keptFoundRecord says whether the record a restore writes is the one the
+// replica already carried. found is that record, empty when it carried none;
+// written is what restoreIncompleteRecord answered. The assessment and the
+// restore's own log both say whose record it is, from this one answer.
+func keptFoundRecord(found, written string) bool {
+	return found != "" && written == found
 }
 
 // printRestoreAssessment says what is about to happen, in the terms an operator
@@ -671,7 +712,7 @@ func printRestoreAssessment(cfg syncConfig, plan restorePlan) {
 	fmt.Printf("\n  replication metadata afterwards:\n")
 	for _, f := range restoreFieldOrder {
 		if v, ok := plan.updates[f]; ok {
-			fmt.Printf("    %-24s %s\n", f, annotateRestoreField(f, v))
+			fmt.Printf("    %-24s %s\n", f, annotateRestoreField(f, v, plan.replicaIncomplete))
 			continue
 		}
 		for _, r := range plan.removals {
@@ -708,7 +749,10 @@ var restoreFieldOrder = []string{
 	restorepoint.FieldRestoredBy,
 }
 
-func annotateRestoreField(field, value string) string {
+// annotateRestoreField says what a field's value means on the assessment's
+// row. found is the replica_incomplete record the replica carried before this
+// restore, empty when it carried none; it matters to that field's row alone.
+func annotateRestoreField(field, value, found string) string {
 	switch field {
 	case restorepoint.FieldCheckpointAt, restorepoint.FieldLastSync, restorepoint.FieldRestoredAt:
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
@@ -717,6 +761,13 @@ func annotateRestoreField(field, value string) string {
 	case restorepoint.FieldReplicaIncomplete:
 		// The raw value is a machine-readable line; what an operator needs
 		// from this row is what it DOES, and that it goes away by itself.
+		//
+		// A record the replica already carried is kept and shown as that
+		// (restoreIncompleteRecord), because the row would otherwise read as
+		// if this restore had started the copy the value names.
+		if keptFoundRecord(found, value) {
+			return value + "  (already on this replica: a full copy into it did not end. Kept while the disks are being swapped, so a restore that dies half-way cannot be promoted; withdrawn once every disk is in place)"
+		}
 		return value + "  (set while the disks are being swapped, so a restore that dies half-way cannot be promoted; withdrawn once every disk is in place)"
 	}
 	return value
@@ -873,6 +924,10 @@ func applyRestore(ctx context.Context, client remoteRunner, tgtMgr *libvirtsync.
 	}
 	trace.Info("restore: replication metadata now describes the restored point, and replication is paused",
 		"tag", plan.tag.String(), "was_role", orNone(plan.role))
+	if keptFoundRecord(plan.replicaIncomplete, plan.provenance.ReplicaIncomplete) {
+		trace.Warning("restore: this replica already carries an interrupted-copy record; keeping it rather than replacing it with this restore's own. It is the record of the first copy that did not end, and what this restore copies aside is whatever that copy left under the disks' names",
+			"vm", cfg.TargetDomain, libvirtsync.MetadataFieldReplicaIncomplete, plan.replicaIncomplete)
+	}
 
 	// --- 3. swap -------------------------------------------------------------
 	// Aside first for ALL disks, then promote for all: after this loop every
@@ -959,7 +1014,7 @@ func applyRestore(ctx context.Context, client remoteRunner, tgtMgr *libvirtsync.
 	// disks were actually in place.
 	if err := libvirtsync.SetDomainMetadataFields(tgtMgr, cfg.TargetDomain, nil,
 		libvirtsync.MetadataFieldReplicaIncomplete); err != nil {
-		trace.Warning("restore: the disks are fully restored, but the record saying a restore was in flight could not be withdrawn. This replica is healthy and -promote will nonetheless refuse it until a successful sync clears the field; force the promotion if you need it now, or clear it by hand",
+		trace.Warning("restore: the disks are fully restored, but the record saying a full copy into this replica is in flight could not be withdrawn. This replica is healthy and -promote will nonetheless refuse it until a successful sync clears the field; force the promotion if you need it now, or clear it by hand",
 			"vm", cfg.TargetDomain, "field", libvirtsync.MetadataFieldReplicaIncomplete, "error", err)
 	}
 	if !ownershipOK {
@@ -1055,6 +1110,6 @@ func undoRestore(client remoteRunner, tgtMgr *libvirtsync.Manager, cfg syncConfi
 	// copy of the pre-restore contents. They are named so they are not a leak
 	// nobody can find: full-size files, one per disk, that share extents now and
 	// stop sharing them as the replica is written.
-	trace.Warning("restore: a disk could not be replaced, so every disk already replaced was put back. The replica is as it was before this ran, but its replication metadata was already invalidated -- it is paused, its metadata describes the restore point rather than its contents, and the record saying a restore was in flight is deliberately left armed so -promote refuses it. Re-run the restore, or run -update-role=target followed by a -reinit full sync. The pre-restore contents are kept in the aside files listed here; remove them once this replica has been confirmed good",
+	trace.Warning("restore: a disk could not be replaced, so every disk already replaced was put back. The replica is as it was before this ran, but its replication metadata was already invalidated -- it is paused, its metadata describes the restore point rather than its contents, and the record saying a full copy into it is in flight is deliberately left armed so -promote refuses it. Re-run the restore, or run -update-role=target followed by a -reinit full sync. The pre-restore contents are kept in the aside files listed here; remove them once this replica has been confirmed good",
 		"disks", len(plan.disks), "asides", plan.asides)
 }

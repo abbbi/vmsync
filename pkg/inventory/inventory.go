@@ -397,10 +397,15 @@ func Assess(d Domain, now time.Time, cadence time.Duration) Assessment {
 	// first: "wrong" still describes a whole copy of something, while this
 	// describes disks that were being overwritten when the writer died and
 	// are not a consistent image of any point in time.
+	//
+	// It does not say where the previous replica went. That depends on what
+	// the value holds -- a rebuild told to delete what it replaces sets
+	// nothing aside -- and reading the value is pkg/failover's, so the reason
+	// sends to the refusal -promote prints (replicaIncompleteProblem there).
 	if d.ReplicaIncomplete != "" {
 		a.Status = Worse(a.Status, StatusCritical)
 		a.Reasons = append([]string{fmt.Sprintf(
-			"a full rebuild of this replica was STARTED and never recorded as finished (replica_incomplete=%s), so these disks are a partial copy: the previous complete replica was renamed aside as .vmsync-replaced-<unix> and new base images were being written over it when the run stopped. Everything else recorded here -- last_checkpoint, last_sync_timestamp, failure_count -- describes the sync BEFORE that rebuild and must not be read as describing what is on disk now. Re-run the sync to completion, or recover the set-aside copy; do NOT promote this domain",
+			"a full rebuild of this replica was STARTED and never recorded as finished (replica_incomplete=%s), so these disks may be a partial copy: that run was replacing them with new base images when it stopped. Everything else recorded here -- last_checkpoint, last_sync_timestamp, failure_count -- describes the sync BEFORE that rebuild and must not be read as describing what is on disk now. Run the rebuild to its end (-reinit), which is what repairs it. Do NOT promote this domain: -promote refuses it, and its refusal says what that rebuild set aside and where",
 			d.ReplicaIncomplete)}, a.Reasons...)
 	}
 

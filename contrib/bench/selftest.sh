@@ -2394,7 +2394,12 @@ s16o_phase() {
 	(
 		set -euo pipefail
 		interrupted_reinit_ordinary_sync interrupted-reinit "${S16_STAMP-$s16o_stamp}"
-	) >/dev/null 2>&1 || printf 'ended with %s: ' "$?"
+	) >/dev/null 2>&1
+	# Its status is read here and not after `||`: on the left of `||` bash
+	# runs a subshell with errexit ignored for everything inside it, and a
+	# line that would end the bench there would pass unnoticed.
+	local ended=$?
+	[ "$ended" = 0 ] || printf 'ended with %s: ' "$ended"
 	awk -F'\t' '{ printf "%s%s", sep, $3; sep = " " }' "$s16o/rows"
 }
 # s16o_why N -- what the Nth check says when it fails
@@ -2445,8 +2450,517 @@ eval "$s16o_saved_fo"
 unset -f replica_incomplete interrupted_reinit_state interrupted_reinit_ordinary_sync target_disk_paths vmsync_meta_field virsh_uri bench_sync log_reason bench_sync_hint s16o_pair s16o_phase s16o_why
 unset SOURCE_URI SOURCE_DOMAIN TARGET_URI TARGET_DOMAIN TARGET_HOST s16o s16o_stamp s16o_record s16o_whole s16o_r s16o_noise s16o_said s16o_set s16o_dry s16o_saved_ssh s16o_saved_fo
 
+# TWO REBUILDS THAT DO NOT END, ONE AFTER THE OTHER. The first keeps nothing of
+# what it replaces, the second sets aside: what it sets aside is what the first
+# had written, under a stamp of its own. The record on the replica has to stay
+# the first rebuild's, and a promotion must not name the second one's suffix.
+#
+# Where the stage asks is pinned in its text. What it asks is in functions of
+# their own, and those are run here against a played pair: a replica with two
+# disks.
+check "the stage asks about the two rebuilds once, after its own heal is swept and before it says that every assertion passed" 1 \
+	"$(s1619_between "$stage16" "$s16_gate_line" 'every interrupted-rebuild assertion passed' '^		interrupted_reinit_later_rebuild "\$sc" "\$local_uri"$')"
+check "and nowhere else" 1 "$(s1619_code "$stage16" | grep -c 'interrupted_reinit_later_rebuild')"
+s16l_gate_line='^	if \[ "\$heal_sync_rc" = 0 \] && \[ "\$IR_PROMOTED" = no \]; then$'
+check "only of a replica that its heal has rebuilt and that has its role back" 1 \
+	"$(s1619_code "$stage16" | grep -c -- "$s16l_gate_line")"
+check "that gate wraps the call" 1 \
+	"$(s1619_code "$stage16" | grep -A1 -- "$s16l_gate_line" | grep -c '^		interrupted_reinit_later_rebuild "\$sc" "\$local_uri"$')"
+check "and any other replica has the phase recorded as one that did not run" 1 \
+	"$(s1619_code "$stage16" | grep -A3 -- "$s16l_gate_line" | grep -c '^		results_row "\$CSV" "\$sc" later_rebuild "" "" "" "" "" "" "SKIP the replica was not rebuilt and given its role back"$')"
+# The gate retyped and driven, as the closing sweep's is above.
+s16l_gate() {
+	local heal_sync_rc="$1" IR_PROMOTED="$2"
+	if [ "$heal_sync_rc" = 0 ] && [ "$IR_PROMOTED" = no ]; then
+		echo asked
+	else
+		echo not-asked
+	fi
+}
+check "a replica that was rebuilt and has its role back is asked" asked "$(s16l_gate 0 no)"
+check "one whose heal failed is not" not-asked "$(s16l_gate 1 no)"
+check "one that is still promoted is not" not-asked "$(s16l_gate 0 yes)"
+
+s16l_dry="$(extract "$BENCH" stage_interrupted_reinit | awk '/^\tif \[ "\$DRY_RUN" = yes \]; then/ { on = 1 } on { print } on && /^\tfi$/ { exit }')"
+check "a dry run prints the phase's three syncs after the ordinary one: the first with what it replaces deleted, the others with it set aside, and then the stage gives the bench its setting back" \
+	"rename|ordinary-sync|delete|fault-keeps-nothing|rename|fault-sets-aside|heal-later|setting back" \
+	"$(printf '%s\n' "$s16l_dry" | sed -n -e 's/^		REPLACED_DISK_ACTION=\(rename\)$/\1/p' -e 's/^		REPLACED_DISK_ACTION=\(delete\)$/\1/p' -e 's/^		bench_sync "\$sc" \(ordinary-sync\)$/\1/p' -e 's/^		bench_sync "\$sc" \(fault-keeps-nothing\) -reinit "-test=\$VMSYNC_TEST_DIE_WRITING_BASE"$/\1/p' -e 's/^		bench_sync "\$sc" \(fault-sets-aside\) -reinit "-test=\$VMSYNC_TEST_DIE_WRITING_BASE"$/\1/p' -e 's/^		bench_sync "\$sc" \(heal-later\) -reinit$/\1/p' -e 's/^		REPLACED_DISK_ACTION="\$IR_SAVED_REPLACED_DISK_ACTION"$/setting back/p' | tr '\n' '|' | sed 's/|$//')"
+check "and records the phase's checks on the record and on the promotion as ones that did not run" "1 1" \
+	"$(printf '%s\n' "$s16l_dry" | grep -c '^		fo_check "\$sc" "the later rebuild leaves the record of the first one as it was" 0$') $(printf '%s\n' "$s16l_dry" | grep -c '^		fo_check "\$sc" "a promotion is refused and does not name what the later rebuild set aside" 0$')"
+
+check "the stage asks what the refused promotion says of the files under the suffix once, after it has found the suffix in the refusal and before it asks whether the refusal wrote anything" 1 \
+	"$(s1619_between "$stage16" 'the refusal names the aside files by their exact stamp' 'the refused promotion wrote nothing' '^	interrupted_reinit_refusal_words "\$sc" "\$refuse_log"$')"
+check "and nowhere else" 1 "$(s1619_code "$stage16" | grep -c 'interrupted_reinit_refusal_words')"
+
+# What this section plays over, put back when it is done.
+s16l_names="ssh_host_cmd fo_check results_row vmsync_on_host retarget_promoted_target kill_orphaned_target_exports abort_orphaned_source_backup sweep_replaced_disks target_disk_paths vmsync_meta_field bench_sync log_reason bench_sync_hint replica_incomplete replica_incomplete_key"
+s16l_saved=""
+for s16l_f in $s16l_names; do
+	s16l_saved="$s16l_saved$(declare -f "$s16l_f" || true)
+"
+done
+s16l_fault_was="${VMSYNC_TEST_DIE_WRITING_BASE-}"
+eval "$(extract "$BENCH" replica_incomplete)"
+eval "$(extract "$BENCH" replica_incomplete_key)"
+eval "$(extract "$BENCH" interrupted_reinit_refusal_words)"
+eval "$(extract "$BENCH" interrupted_reinit_aside_stamps)"
+eval "$(extract "$BENCH" interrupted_reinit_later_rebuild)"
+eval "$(grep -m1 '^VMSYNC_TEST_DIE_WRITING_BASE=' "$BENCH")"
+TARGET_URI=qemu+ssh://root@target/system
+TARGET_DOMAIN=s16-tgt
+TARGET_HOST=target
+TARGET_VMSYNC_BIN=/usr/bin/vmsync
+
+s16l="$WORK/s16l"
+mkdir -p "$s16l/logs"
+s16l_first="verb=reinit,at=1766900123,action=9f3c1a2b4d5e6f70,host=hv-a"
+s16l_stamp=1766900200
+s16l_second="verb=reinit,at=$s16l_stamp,action=1a2b3c4d5e6f7081,host=hv-a,aside=$s16l_stamp"
+s16l_fired="WARNING TEST FAULT $VMSYNC_TEST_DIE_WRITING_BASE: killing this process NOW"
+s16l_kept="WARNING this replica already carries an interrupted-copy record; keeping it rather than replacing it. It is the record of the first copy that did not end, and what this run sets aside or removes is whatever that copy left under the disks' names vm=$TARGET_DOMAIN replica_incomplete=$s16l_first"
+s16l_armed="INFO recorded on the target that a full copy is starting, so an interrupted one cannot be promoted as a healthy replica vm=$TARGET_DOMAIN replica_incomplete=$s16l_second"
+s16l_refusal="ERROR promote error=refusing to promote $TARGET_DOMAIN: no usable replica found on this target: a full copy of this replica was STARTED and never recorded as finished (reinit, begun 2025-12-28T05:35:23Z from hv-a, action 9f3c1a2b4d5e6f70) -- so these disk files may be a HALF-WRITTEN image"
+s16l_deleted=". That rebuild was told to delete the disks it replaced (-replaced-disk-action=delete), so it set nothing aside and there is nothing of its own to put back. A file beside a disk with a .vmsync-replaced-<unix> suffix later than that rebuild was set aside by a rebuild that came after it"
+s16l_named=". What that copy set aside is beside the disks, in the files named with the suffix .vmsync-replaced-$s16l_stamp: each of them is a disk of the replica as that copy found it. A disk with no such file was not set aside by that copy"
+s16l_old=". That complete replica was not destroyed: it is in the files beside each disk named with the suffix .vmsync-replaced-$s16l_stamp, and putting them back over the disks is the recovery"
+
+# s16l_pair -- the played pair before the phase: a replica that carries no
+# record, with nothing set aside, whose role is target; and nothing noted yet
+s16l_pair() {
+	: >"$s16l/record"
+	: >"$s16l/files"
+	printf '%s' target >"$s16l/role"
+	: >"$s16l/did"
+	: >"$s16l/asked"
+	: >"$s16l/rows"
+	: >"$s16l/not-run"
+	: >"$s16l/left"
+}
+# S16L_PATHS: the disks of the replica, empty when they cannot be listed
+target_disk_paths() {
+	[ -z "${S16L_PATHS-set}" ] || printf '%s\n' ${S16L_PATHS-/r/vda.qcow2 /r/vdb.qcow2}
+}
+vmsync_meta_field() {
+	case "$3" in
+	replica_incomplete) cat "$s16l/record" ;;
+	replication_role) cat "$s16l/role" ;;
+	esac
+}
+# The target lists what is set aside under one disk's name. S16L_TARGET: silent
+# when it does not answer.
+ssh_host_cmd() {
+	echo "$*" >>"$s16l/asked"
+	[ "${S16L_TARGET:-answers}" = answers ] || return 255
+	local p
+	p="$(printf '%s' "$2" | sed -n "s/^ls -1 '\\([^']*\\)'.*\$/\\1/p")"
+	grep -F -- "$p.vmsync-replaced-" "$s16l/files" || true
+}
+# The three syncs of the phase, each by what it leaves and what it says:
+# S16L_FIRST, S16L_SECOND, S16L_HEAL.
+bench_sync() {
+	echo "sync ${*:2} with what is replaced: $REPLACED_DISK_ACTION" >>"$s16l/did"
+	echo "$1" >"$s16l/scenario"
+	RUN_LOG="$s16l/logs/$1.$2.log"
+	RUN_RC=137
+	case "$2" in
+	fault-keeps-nothing)
+		printf '%s' "$s16l_first" >"$s16l/record"
+		: >"$s16l/files"
+		echo "$s16l_fired" >"$RUN_LOG"
+		case "${S16L_FIRST:-keeps-nothing}" in
+		not-fired)
+			echo "ERROR invalid -test" >"$RUN_LOG"
+			RUN_RC=2
+			;;
+		no-record) : >"$s16l/record" ;;
+		sets-aside)
+			printf '%s' "$s16l_first,aside=1766900123" >"$s16l/record"
+			printf '%s\n' "/r/vda.qcow2.vmsync-replaced-1766900123" "/r/vdb.qcow2.vmsync-replaced-1766900123" >"$s16l/files"
+			;;
+		names-a-stamp) printf '%s' "$s16l_first,aside=1766900123" >"$s16l/record" ;;
+		leaves-a-file) printf '%s\n' "/r/vdb.qcow2.vmsync-replaced-1766900000" >"$s16l/files" ;;
+		full-sync) printf '%s' "verb=full-sync,at=1766900123,host=hv-a" >"$s16l/record" ;;
+		esac
+		;;
+	fault-sets-aside)
+		printf '%s\n' "/r/vda.qcow2.vmsync-replaced-$s16l_stamp" "/r/vdb.qcow2.vmsync-replaced-$s16l_stamp" >"$s16l/files"
+		printf '%s\n' "$s16l_kept" "$s16l_fired" >"$RUN_LOG"
+		case "${S16L_SECOND:-keeps}" in
+		replaces)
+			printf '%s' "$s16l_second" >"$s16l/record"
+			printf '%s\n' "$s16l_armed" "$s16l_fired" >"$RUN_LOG"
+			;;
+		clears) : >"$s16l/record" ;;
+		says-nothing) echo "$s16l_fired" >"$RUN_LOG" ;;
+		not-fired)
+			echo "$s16l_kept" >"$RUN_LOG"
+			RUN_RC=1
+			;;
+		two-stamps) printf '%s\n' "/r/vda.qcow2.vmsync-replaced-$s16l_stamp" "/r/vdb.qcow2.vmsync-replaced-1766900201" >"$s16l/files" ;;
+		nothing-aside) : >"$s16l/files" ;;
+		with-a-delta-file) echo "/r/vda.qcow2.vmsync-replaced-${s16l_stamp}_vmsync-cpt-2612290917-d774-000004" >>"$s16l/files" ;;
+		esac
+		;;
+	heal-later)
+		RUN_RC=0
+		: >"$s16l/record"
+		echo "INFO sync completed" >"$RUN_LOG"
+		case "${S16L_HEAL:-ends-well}" in
+		fails)
+			RUN_RC=1
+			printf '%s' "$s16l_first" >"$s16l/record"
+			;;
+		leaves-the-record) printf '%s' "$s16l_first" >"$s16l/record" ;;
+		fails-with-no-record) RUN_RC=1 ;;
+		esac
+		;;
+	esac
+}
+# The promotion, by what it says and how it ends: S16L_PROMOTE.
+vmsync_on_host() {
+	echo "on $1: $5 ${*:6}" >>"$s16l/did"
+	RUN_LOG="$s16l/logs/$4.$5.log"
+	RUN_RC=1
+	case "${S16L_PROMOTE:-refused}" in
+	refused) echo "$s16l_refusal$s16l_deleted" >"$RUN_LOG" ;;
+	names-the-suffix) echo "$s16l_refusal$s16l_old" >"$RUN_LOG" ;;
+	names-it-as-well) echo "$s16l_refusal$s16l_deleted; see .vmsync-replaced-$s16l_stamp" >"$RUN_LOG" ;;
+	not-told) echo "$s16l_refusal" >"$RUN_LOG" ;;
+	other-reason) echo "ERROR promote error=refusing to promote $TARGET_DOMAIN: failure_count is 3; a rebuild was told to delete the disks it replaced" >"$RUN_LOG" ;;
+	says-nothing) : >"$RUN_LOG" ;;
+	accepted)
+		echo "$s16l_refusal$s16l_deleted" >"$RUN_LOG"
+		RUN_RC=0
+		printf '%s' promoted >"$s16l/role"
+		;;
+	esac
+}
+# S16L_ROLE_BACK: fails when the role does not go back
+retarget_promoted_target() {
+	echo "role back: $2 by $3" >>"$s16l/did"
+	[ "${S16L_ROLE_BACK:-takes}" = takes ] || return 0
+	printf '%s' target >"$s16l/role"
+}
+kill_orphaned_target_exports() { echo "exports killed" >>"$s16l/did"; }
+abort_orphaned_source_backup() { echo "backup aborted" >>"$s16l/did"; }
+sweep_replaced_disks() { echo "swept" >>"$s16l/did"; }
+fo_check() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$s16l/rows"; }
+results_row() { echo "$2 $3: ${10}" >>"$s16l/not-run"; }
+log_reason() { printf 'the last line of %s' "$1"; }
+bench_sync_hint() { printf ' (hint)'; }
+
+# WHAT IS SET ASIDE, BY ITS STAMPS.
+s16l_pair
+printf '%s\n' "/r/vda.qcow2.vmsync-replaced-111" "/r/vda.qcow2.vmsync-replaced-111_vmsync-cpt-1" "/r/vdb.qcow2.vmsync-replaced-222" >"$s16l/files"
+check "one stamp a line for each file that is set aside, in the order of the disks; a delta file that was set aside with its disk gives none" "111|222" \
+	"$( (set -euo pipefail; interrupted_reinit_aside_stamps) | tr '\n' '|' | sed 's/|$//')"
+check "the target is asked once for each disk, for what is set aside under its name" \
+	"$TARGET_HOST ls -1 '/r/vda.qcow2'.vmsync-replaced-* 2>/dev/null || true|$TARGET_HOST ls -1 '/r/vdb.qcow2'.vmsync-replaced-* 2>/dev/null || true" \
+	"$(: >"$s16l/asked"; interrupted_reinit_aside_stamps >/dev/null; tr '\n' '|' <"$s16l/asked" | sed 's/|$//')"
+check "a target that does not answer: no stamp, and the function ends in order under the bench's own shell options" "|0" \
+	"$( (set -euo pipefail; S16L_TARGET=silent interrupted_reinit_aside_stamps); echo "|$?")"
+check "a replica whose disks cannot be listed: the target is not asked" 0 \
+	"$(: >"$s16l/asked"; S16L_PATHS="" interrupted_reinit_aside_stamps; wc -l <"$s16l/asked" | tr -d ' ')"
+check "what the way to the target says beside its answer is not passed on" "111|222|" \
+	"$(ssh_host_cmd() { echo "warning: said on the way" >&2; grep -F -- "$(printf '%s' "$2" | sed -n "s/^ls -1 '\\([^']*\\)'.*\$/\\1/p").vmsync-replaced-" "$s16l/files" || true; }; interrupted_reinit_aside_stamps 2>&1 | tr '\n' '|')"
+# And what a target makes of that question, asked of this machine.
+s16l_r="$WORK/s16l-r"
+s16l_noise="$WORK/s16l.noise"
+mkdir -p "$s16l_r"
+: >"$s16l_r/vda.qcow2"
+: >"$s16l_r/vda.qcow2.vmsync-replaced-1700000007"
+: >"$s16l_r/vda.qcow2.vmsync-replaced-1700000007_vmsync-cpt-1"
+: >"$s16l_r/vdb.qcow2"
+: >"$s16l_noise"
+check "a disk with a file set aside and a delta file set aside with it gives that one stamp, a disk with nothing set aside gives none: in order, and with nothing else said" "1700000007|0|" \
+	"$(ssh_host_cmd() { shift; sh -c "$*"; }; (set -euo pipefail; S16L_PATHS="$s16l_r/vda.qcow2 $s16l_r/vdb.qcow2" interrupted_reinit_aside_stamps | tr '\n' ' ' | sed 's/ $//') 2>"$s16l_noise"; echo "|$?|$(cat "$s16l_noise")")"
+
+# WHAT A REFUSED PROMOTION SAYS OF THE FILES UNDER THE SUFFIX.
+# s16l_words LINE -- the check, run on a log that holds LINE: how it ended
+s16l_words() {
+	: >"$s16l/rows"
+	printf '%s\n' "$1" >"$s16l/logs/words.log"
+	(
+		set -euo pipefail
+		interrupted_reinit_refusal_words interrupted-reinit "$s16l/logs/words.log"
+	) >/dev/null 2>&1
+	# Read on a line of its own, as in s16o_phase: not after `||`.
+	local ended=$?
+	[ "$ended" = 0 ] || printf 'ended with %s: ' "$ended"
+	awk -F'\t' '{ printf "%s", $3 }' "$s16l/rows"
+}
+check "a refusal that says what the rebuild set aside, and what a disk with no such file is: the check passes" 0 "$(s16l_words "$s16l_refusal$s16l_named")"
+check "one that calls those files the complete replica fails" 1 "$(s16l_words "$s16l_refusal$s16l_old")"
+check "one that says both fails" 1 "$(s16l_words "$s16l_refusal$s16l_named$s16l_old")"
+check "one that does not speak of a disk with no such file fails" 1 \
+	"$(s16l_words "$s16l_refusal. What that copy set aside is beside the disks, in the files named with the suffix .vmsync-replaced-$s16l_stamp")"
+check "one that speaks of such a disk and not of what was set aside fails" 1 \
+	"$(s16l_words "$s16l_refusal. A disk with no such file was not set aside by that copy")"
+check "a log that says nothing fails" 1 "$(s16l_words "")"
+check "it is recorded for the stage's scenario, under this name" \
+	"interrupted-reinit: the refusal says of those files that the rebuild set them aside and no more" \
+	"$(s16l_words "$s16l_refusal$s16l_named" >/dev/null; awk -F'\t' '{ print $1 ": " $2 }' "$s16l/rows")"
+check "a failed check names the log, what it has to say and what it must not say" \
+	"$s16l/logs/words.log has to say 'What that copy set aside is beside the disks' and 'A disk with no such file was not set aside by that copy' and must not say 'complete replica was not destroyed'." \
+	"$(s16l_words "" >/dev/null; awk -F'\t' '{ print $4 }' "$s16l/rows" | sed 's/\. A refusal that calls.*$/./')"
+check "and ends with the last line of that log" "the last line of $s16l/logs/words.log" \
+	"$(s16l_words "" >/dev/null; awk -F'\t' '{ print $4 }' "$s16l/rows" | sed 's/^.*stopped between two disks\. //')"
+
+# AND THE PHASE.
+# s16l_phase -- the phase, under the bench's own shell options: what each of
+# its checks was given, and how it ended when that was not in order.
+# S16L_SETTING is the bench's setting when the phase begins.
+s16l_phase() {
+	s16l_pair
+	(
+		set -euo pipefail
+		CSV="$s16l/results.csv"
+		IR_PROMOTED=no
+		REPLACED_DISK_ACTION="${S16L_SETTING:-rename}"
+		interrupted_reinit_later_rebuild interrupted-reinit qemu:///system
+		printf '%s %s' "$IR_PROMOTED" "$REPLACED_DISK_ACTION" >"$s16l/left"
+	) >/dev/null 2>&1
+	# Read on a line of its own, as in s16o_phase: not after `||`.
+	local ended=$?
+	[ "$ended" = 0 ] || printf 'ended with %s: ' "$ended"
+	awk -F'\t' '{ printf "%s%s", sep, $3; sep = " " }' "$s16l/rows"
+}
+# s16l_why NAME -- what the check of that name says when it fails
+s16l_why() { awk -F'\t' -v n="$1" '$2 == n { print $4 }' "$s16l/rows"; }
+s16l_did() { tr '\n' '|' <"$s16l/did" | sed 's/|$//'; }
+s16l_c1="a rebuild that keeps nothing is interrupted and its record names nothing set aside"
+s16l_c2="the rebuild after it is interrupted too and has set aside what it found under one stamp"
+s16l_c3="the later rebuild leaves the record of the first one as it was"
+s16l_c4="the later rebuild says that it keeps that record"
+s16l_c5="a promotion is refused and does not name what the later rebuild set aside"
+s16l_c6="a rebuild that runs to its end repairs that replica and clears the record"
+s16l_steps="sync fault-keeps-nothing -reinit -test=$VMSYNC_TEST_DIE_WRITING_BASE with what is replaced: delete|exports killed|backup aborted|sync fault-sets-aside -reinit -test=$VMSYNC_TEST_DIE_WRITING_BASE with what is replaced: rename|exports killed|backup aborted|on $TARGET_HOST: refuse-promote-later -promote -target-uri qemu:///system -target-domain $TARGET_DOMAIN -promote-mode forced -promoted-by bench-harness|sync heal-later -reinit with what is replaced: rename|swept"
+
+check "a second rebuild that keeps the first one's record, a promotion that is refused without naming what the second set aside, and a rebuild that repairs: all six checks pass" "0 0 0 0 0 0" "$(s16l_phase)"
+check "they are recorded for the stage's scenario, under these names" \
+	"interrupted-reinit: $s16l_c1|interrupted-reinit: $s16l_c2|interrupted-reinit: $s16l_c3|interrupted-reinit: $s16l_c4|interrupted-reinit: $s16l_c5|interrupted-reinit: $s16l_c6" \
+	"$(s16l_phase >/dev/null; awk -F'\t' '{ print $1 ": " $2 }' "$s16l/rows" | tr '\n' '|' | sed 's/|$//')"
+check "the first rebuild is told to delete what it replaces and the two after it to set it aside; what each of the two that are killed left running is stopped; the promotion is asked on the target's own libvirt; and what was set aside is swept once the last rebuild has ended well" \
+	"$s16l_steps" "$(s16l_phase >/dev/null; s16l_did)"
+check "the syncs are of the stage's scenario, and nothing is recorded as not run" "interrupted-reinit|0" \
+	"$(s16l_phase >/dev/null; echo "$(cat "$s16l/scenario")|$(wc -l <"$s16l/not-run" | tr -d ' ')")"
+check "the bench's setting is what it was when the phase ends, and the replica is not noted as promoted" "no rename" "$(s16l_phase >/dev/null; cat "$s16l/left")"
+check "a bench that deletes what is replaced: the second and the third rebuild set aside all the same, and the setting is given back" \
+	"0 0 0 0 0 0|$s16l_steps|no delete" "$(echo "$(S16L_SETTING=delete s16l_phase)|$(s16l_did)|$(cat "$s16l/left")")"
+check "a delta file that was set aside with a disk is not taken for a second stamp" "0 0 0 0 0 0" "$(S16L_SECOND=with-a-delta-file s16l_phase)"
+
+# The first of the two rebuilds.
+s16l_only_heal="sync fault-keeps-nothing -reinit -test=$VMSYNC_TEST_DIE_WRITING_BASE with what is replaced: delete|exports killed|backup aborted|sync heal-later -reinit with what is replaced: rename|swept"
+check "a first rebuild whose fault did not fire: its check fails, the checks that rest on it are recorded as not run, and the replica is rebuilt all the same" \
+	"1 0|$s16l_only_heal|interrupted-reinit later_rebuild_record_checks: SKIP the two rebuilds did not leave the state the checks are asked of" \
+	"$(echo "$(S16L_FIRST=not-fired s16l_phase)|$(s16l_did)|$(cat "$s16l/not-run")")"
+check "one that left no record fails it" "1 0" "$(S16L_FIRST=no-record s16l_phase)"
+check "one that set the disks aside fails it" "1 0" "$(S16L_FIRST=sets-aside s16l_phase)"
+check "one whose record names a stamp fails it, also with nothing set aside" "1 0" "$(S16L_FIRST=names-a-stamp s16l_phase)"
+check "one that left a file set aside fails it, also with a record that names none" "1 0" "$(S16L_FIRST=leaves-a-file s16l_phase)"
+check "a record that is not a rebuild's fails it" "1 0" "$(S16L_FIRST=full-sync s16l_phase)"
+check "that check says the record it found, and the stamps of what is set aside" \
+	"the record is '$s16l_first,aside=1766900123' and the stamps of what is set aside are '1766900123 1766900123'." \
+	"$(S16L_FIRST=sets-aside s16l_phase >/dev/null; s16l_why "$s16l_c1" | sed 's/\. Wanted:.*$/./')"
+check "and names the log of that rebuild, then ends with its last line and the bench's hint" \
+	"the fault's own line in $s16l/logs/interrupted-reinit.fault-keeps-nothing.log;|the last line of $s16l/logs/interrupted-reinit.fault-keeps-nothing.log (hint)" \
+	"$(S16L_FIRST=not-fired s16l_phase >/dev/null; echo "$(s16l_why "$s16l_c1" | sed -e 's/^.*Wanted: //' -e 's/; the record of a reinit.*$/;/')|$(s16l_why "$s16l_c1" | sed 's/^.*only worth asking of it\. //')")"
+
+# The second.
+s16l_no_promotion="sync fault-keeps-nothing -reinit -test=$VMSYNC_TEST_DIE_WRITING_BASE with what is replaced: delete|exports killed|backup aborted|sync fault-sets-aside -reinit -test=$VMSYNC_TEST_DIE_WRITING_BASE with what is replaced: rename|exports killed|backup aborted|sync heal-later -reinit with what is replaced: rename|swept"
+check "a second rebuild whose fault did not fire: its check fails, no promotion is asked, the three checks after it are recorded as not run, and the replica is rebuilt" \
+	"0 1 0|$s16l_no_promotion|interrupted-reinit later_rebuild_record_checks: SKIP the two rebuilds did not leave the state the checks are asked of" \
+	"$(echo "$(S16L_SECOND=not-fired s16l_phase)|$(s16l_did)|$(cat "$s16l/not-run")")"
+check "one that set the disks aside under two stamps fails it" "0 1 0" "$(S16L_SECOND=two-stamps s16l_phase)"
+check "one that set nothing aside fails it" "0 1 0" "$(S16L_SECOND=nothing-aside s16l_phase)"
+check "that check says the stamps it found" "the stamps of what is set aside are '$s16l_stamp 1766900201'." \
+	"$(S16L_SECOND=two-stamps s16l_phase >/dev/null; s16l_why "$s16l_c2" | sed 's/\. Wanted:.*$/./')"
+check "and names the log of that rebuild, then ends with its last line and the bench's hint" \
+	"the fault's own line in $s16l/logs/interrupted-reinit.fault-sets-aside.log|the last line of $s16l/logs/interrupted-reinit.fault-sets-aside.log (hint)" \
+	"$(S16L_SECOND=not-fired s16l_phase >/dev/null; echo "$(s16l_why "$s16l_c2" | sed -e 's/^.*Wanted: //' -e 's/ and one stamp for every file.*$//')|$(s16l_why "$s16l_c2" | sed 's/^.*could name by mistake\. //')")"
+
+# The record, and what the second rebuild says of it.
+check "a second rebuild that puts its own record in the place of the first one's fails the check on the record, and the one on what it says" "0 0 1 1 0 0" "$(S16L_SECOND=replaces s16l_phase)"
+check "with a promotion that then names what it set aside, the three fail: this is a build that replaces the record" "0 0 1 1 1 0" "$(S16L_SECOND=replaces S16L_PROMOTE=names-the-suffix s16l_phase)"
+check "one that takes the record away fails the check on the record" "0 0 1 0 0 0" "$(S16L_SECOND=clears s16l_phase)"
+check "one that keeps the record and does not say so fails the check on what it says" "0 0 0 1 0 0" "$(S16L_SECOND=says-nothing s16l_phase)"
+check "the check on the record says both records, and the suffix the second rebuild set aside under" \
+	"before it: '$s16l_first' after it: '$s16l_second'.|'.vmsync-replaced-$s16l_stamp'" \
+	"$(S16L_SECOND=replaces s16l_phase >/dev/null; echo "$(s16l_why "$s16l_c3" | sed 's/\. The record is that of.*$/./')|$(s16l_why "$s16l_c3" | grep -o "'\\.vmsync-replaced-[0-9]*'")")"
+check "the check on what it says names the log of the second rebuild" "$s16l/logs/interrupted-reinit.fault-sets-aside.log does not say 'keeping it rather than replacing it'." \
+	"$(S16L_SECOND=says-nothing s16l_phase >/dev/null; s16l_why "$s16l_c4" | sed 's/\. That line is what.*$/./')"
+
+# The promotion.
+check "a promotion that names what the second rebuild set aside as the complete replica fails" "0 0 0 0 1 0" "$(S16L_PROMOTE=names-the-suffix s16l_phase)"
+check "one that says the first rebuild deleted, and names that suffix as well, fails" "0 0 0 0 1 0" "$(S16L_PROMOTE=names-it-as-well s16l_phase)"
+check "one that does not say that the first rebuild was told to delete fails" "0 0 0 0 1 0" "$(S16L_PROMOTE=not-told s16l_phase)"
+check "one that is refused for another reason fails, also where its log speaks of a rebuild told to delete" "0 0 0 0 1 0" "$(S16L_PROMOTE=other-reason s16l_phase)"
+check "one that says nothing fails" "0 0 0 0 1 0" "$(S16L_PROMOTE=says-nothing s16l_phase)"
+check "one that is not refused fails, whatever it says; the role is put back before the last rebuild, and the replica is not left noted as promoted" \
+	"0 0 0 0 1 0|${s16l_steps/|sync heal-later/|role back: role-back-later by qemu:///system|sync heal-later}|no rename" \
+	"$(echo "$(S16L_PROMOTE=accepted s16l_phase)|$(s16l_did)|$(cat "$s16l/left")")"
+check "a role that does not go back leaves the replica noted as promoted, for the stage's cleanup" "yes rename" \
+	"$(S16L_PROMOTE=accepted S16L_ROLE_BACK=fails s16l_phase >/dev/null; cat "$s16l/left")"
+check "a promotion that is refused does not have the role put back" 0 "$(s16l_phase >/dev/null; grep -c '^role back' "$s16l/did")"
+check "that check says the exit it got, the log, what the log has to say and the suffix it must not name" \
+	"exit=0, want a refusal, and $s16l/logs/interrupted-reinit.refuse-promote-later.log has to say 'a full copy of this replica was STARTED and never recorded as finished' and 'told to delete the disks it replaced' and must not name '.vmsync-replaced-$s16l_stamp'." \
+	"$(S16L_PROMOTE=accepted s16l_phase >/dev/null; s16l_why "$s16l_c5" | sed 's/\. The files under that suffix.*$/./')"
+check "and ends with the last line of that log" "the last line of $s16l/logs/interrupted-reinit.refuse-promote-later.log" \
+	"$(S16L_PROMOTE=accepted s16l_phase >/dev/null; s16l_why "$s16l_c5" | sed 's/^.*tells an operator to put them back\. //')"
+
+# The rebuild that runs to its end.
+check "a last rebuild that fails: its check fails, and nothing that is set aside is swept" "0 0 0 0 0 1|${s16l_steps%|swept}" \
+	"$(echo "$(S16L_HEAL=fails s16l_phase)|$(s16l_did)")"
+check "one that ends well and leaves the record: the same" "0 0 0 0 0 1|${s16l_steps%|swept}" \
+	"$(echo "$(S16L_HEAL=leaves-the-record s16l_phase)|$(s16l_did)")"
+check "one that fails on a replica that carries no record: the same" "0 0 0 0 0 1|${s16l_steps%|swept}" \
+	"$(echo "$(S16L_HEAL=fails-with-no-record s16l_phase)|$(s16l_did)")"
+check "that check says the exit it got and the record that is left, then ends with the last line of its log and the bench's hint" \
+	"exit=1, want 0, and the record after it is '$s16l_first', want none. the last line of $s16l/logs/interrupted-reinit.heal-later.log (hint)" \
+	"$(S16L_HEAL=fails s16l_phase >/dev/null; s16l_why "$s16l_c6")"
+check "the setting is given back when the last rebuild fails, too" "no delete" "$(S16L_SETTING=delete S16L_HEAL=fails s16l_phase >/dev/null; cat "$s16l/left")"
+
+unset -f $s16l_names interrupted_reinit_refusal_words interrupted_reinit_aside_stamps interrupted_reinit_later_rebuild s16l_pair s16l_phase s16l_why s16l_did s16l_words s16l_gate
+eval "$s16l_saved"
+if [ -n "$s16l_fault_was" ]; then VMSYNC_TEST_DIE_WRITING_BASE="$s16l_fault_was"; else unset VMSYNC_TEST_DIE_WRITING_BASE; fi
+unset TARGET_URI TARGET_DOMAIN TARGET_HOST TARGET_VMSYNC_BIN s16l s16l_names s16l_saved s16l_f s16l_fault_was s16l_first s16l_stamp s16l_second s16l_fired s16l_kept s16l_armed s16l_refusal s16l_deleted s16l_named s16l_old s16l_r s16l_noise s16l_dry s16l_gate_line s16l_steps s16l_only_heal s16l_no_promotion s16l_c1 s16l_c2 s16l_c3 s16l_c4 s16l_c5 s16l_c6
+
+
 unset -f s1619_real s1619_code s1619_line s1619_between s16_fake_sweep s16_gate s16_count_fatal s19_gate
 unset stage16 stage19 s16_swept s16_gate_line
+
+echo
+echo "=== stage 10: a restore asked of a replica that carries the record of a copy that did not end ==="
+
+# A restore writes replica_incomplete before it swaps a disk. Asked of a
+# replica that already carries one, it has to keep that one: the stage plants a
+# record, reads the restore's assessment, and puts the replica's metadata back.
+# Where the stage asks is pinned in its text; what it asks is a function of its
+# own, run here against a played target.
+s10k_stage="$(extract "$BENCH" stage_restore | grep -v '^[[:space:]]*#')"
+s10k_at() { printf '%s\n' "$s10k_stage" | grep -n -- "$1" | sed -n '1s/:.*//p'; }
+check "the stage asks once" 1 "$(printf '%s\n' "$s10k_stage" | grep -c '^	restore_assessment_keeps_record "\$sc" "\$rp_old"$')"
+check "after it has seen that an assessment leaves the replica's metadata as it was, and before it promotes the replica" yes \
+	"$([ "$(s10k_at 'the assessment leaves replication metadata untouched')" -lt "$(s10k_at '^	restore_assessment_keeps_record ')" ] && [ "$(s10k_at '^	restore_assessment_keeps_record ')" -lt "$(s10k_at 'a restore is refused on a promoted domain')" ] && echo yes || echo no)"
+check "and a dry run records the check as one that did not run" 1 \
+	"$(printf '%s\n' "$s10k_stage" | grep -c '^		fo_check "\$sc" "a restore keeps the record of a copy that did not end and its assessment says so" 0$')"
+
+s10k_names="vmsync_meta_set_field vmsync_meta_restore vmsync_meta_field vmsync_verb fo_check results_row warn log_reason replica_incomplete"
+s10k_saved=""
+for s10k_f in $s10k_names; do
+	s10k_saved="$s10k_saved$(declare -f "$s10k_f" || true)
+"
+done
+eval "$(extract "$BENCH" replica_incomplete)"
+eval "$(extract "$BENCH" restore_assessment_keeps_record)"
+TARGET_URI=qemu+ssh://root@target/system
+TARGET_DOMAIN=s10-tgt
+VMSYNC_METADATA_URI=http://vmsync.org/xmlns/libvirt/domain/1.0
+s10k="$WORK/s10k"
+mkdir -p "$s10k/logs"
+s10k_planted="verb=reinit,at=1700000000,action=bench-planted,host=hv-a,aside=1700000000"
+s10k_was="<vmsync><last_checkpoint id=\"vmsync-cpt-1\"/></vmsync>"
+s10k_kept="    replica_incomplete       $s10k_planted  (already on this replica: a full copy into it did not end. Kept while the disks are being swapped, so a restore that dies half-way cannot be promoted; withdrawn once every disk is in place)"
+s10k_own="    replica_incomplete       verb=restore,at=1766900300,host=target,aside=1766900300  (set while the disks are being swapped, so a restore that dies half-way cannot be promoted; withdrawn once every disk is in place)"
+# S10_PLANT: refused when the replica's metadata cannot be edited
+vmsync_meta_set_field() {
+	echo "plant $3=$4 on $2 by $1" >>"$s10k/did"
+	[ "${S10_PLANT:-takes}" = takes ] || return 1
+	printf '%s' "$4" >"$s10k/record"
+	printf '%s\n' "$s10k_was"
+}
+# S10_BACK: fails when the metadata does not go back
+vmsync_meta_restore() {
+	echo "back $3 on $2 by $1" >>"$s10k/did"
+	[ "${S10_BACK:-takes}" = takes ] || return 0
+	: >"$s10k/record"
+}
+vmsync_meta_field() {
+	case "$3" in
+	replica_incomplete) cat "$s10k/record" ;;
+	esac
+}
+# The assessment, by what its replica_incomplete row shows: S10_ASSESS.
+vmsync_verb() {
+	echo "verb ${*:2}" >>"$s10k/did"
+	echo "$1" >"$s10k/scenario"
+	RUN_LOG="$s10k/logs/$1.$2.log"
+	case "${S10_ASSESS:-keeps}" in
+	keeps) echo "$s10k_kept" >"$RUN_LOG" ;;
+	keeps-and-fails)
+		echo "$s10k_kept" >"$RUN_LOG"
+		return 1
+		;;
+	own) echo "$s10k_own" >"$RUN_LOG" ;;
+	both) printf '%s\n' "$s10k_kept" "$s10k_own" >"$RUN_LOG" ;;
+	not-said) echo "    replica_incomplete       $s10k_planted  (set while the disks are being swapped, so a restore that dies half-way cannot be promoted; withdrawn once every disk is in place)" >"$RUN_LOG" ;;
+	another) echo "${s10k_kept/action=bench-planted/action=9f3c1a2b4d5e6f70}" >"$RUN_LOG" ;;
+	nothing) : >"$RUN_LOG" ;;
+	esac
+}
+fo_check() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$s10k/rows"; }
+results_row() { echo "$2 $3: ${10}" >>"$s10k/not-run"; }
+warn() { echo "$*" >>"$s10k/warned"; }
+log_reason() { printf 'the last line of %s' "$1"; }
+# s10k_run -- the function, under the bench's own shell options: what each of
+# its checks was given, and how it ended when that was not in order.
+# S10_SOURCE_HOST: unset for a bench whose conf names no source host
+s10k_run() {
+	: >"$s10k/record"
+	: >"$s10k/did"
+	: >"$s10k/rows"
+	: >"$s10k/not-run"
+	: >"$s10k/warned"
+	(
+		set -euo pipefail
+		CSV="$s10k/results.csv"
+		[ "${S10_SOURCE_HOST-hv-a}" = "" ] || SOURCE_HOST="${S10_SOURCE_HOST-hv-a}"
+		restore_assessment_keeps_record restore 1766899000-vmsync-cpt-2612290917-d774-000004
+	) >/dev/null 2>&1
+	# Read on a line of its own, as in s16o_phase: not after `||`.
+	local ended=$?
+	[ "$ended" = 0 ] || printf 'ended with %s: ' "$ended"
+	awk -F'\t' '{ printf "%s%s", sep, $3; sep = " " }' "$s10k/rows"
+}
+s10k_why() { awk -F'\t' -v n="$1" 'NR == n { print $4 }' "$s10k/rows"; }
+s10k_did() { tr '\n' '|' <"$s10k/did" | sed 's/|$//'; }
+s10k_steps="plant replica_incomplete=$s10k_planted on $TARGET_DOMAIN by $TARGET_URI|verb assess-marked -restore-restore-point 1766899000-vmsync-cpt-2612290917-d774-000004|back $s10k_was on $TARGET_DOMAIN by $TARGET_URI"
+
+check "an assessment that shows the planted record as already on the replica, and a record that is taken off again: both checks pass" "0 0" "$(s10k_run)"
+check "they are recorded for the stage's scenario, under these names" \
+	"restore: a restore keeps the record of a copy that did not end and its assessment says so|restore: the record planted for that assessment is taken off again" \
+	"$(s10k_run >/dev/null; awk -F'\t' '{ print $1 ": " $2 }' "$s10k/rows" | tr '\n' '|' | sed 's/|$//')"
+check "the record of a rebuild is planted on the replica, the restore of the stage's restore point is assessed and not carried out, and the replica's metadata is put back as it was" \
+	"$s10k_steps|restore" "$(s10k_run >/dev/null; echo "$(s10k_did)|$(cat "$s10k/scenario")")"
+check "a bench whose conf names no source host plants a record all the same" \
+	"plant replica_incomplete=${s10k_planted/host=hv-a/host=source} on $TARGET_DOMAIN by $TARGET_URI" \
+	"$(S10_SOURCE_HOST="" S10_ASSESS=nothing s10k_run >/dev/null; sed -n 1p "$s10k/did")"
+check "an assessment that ends badly and shows the record as kept passes: what it printed is what counts, and the function goes on" "0 0|$s10k_steps" \
+	"$(echo "$(S10_ASSESS=keeps-and-fails s10k_run)|$(s10k_did)")"
+check "an assessment that shows a record of the restore's own fails" "1 0" "$(S10_ASSESS=own s10k_run)"
+check "one that shows both fails" "1 0" "$(S10_ASSESS=both s10k_run)"
+check "one that shows the planted record without saying that it was already there fails" "1 0" "$(S10_ASSESS=not-said s10k_run)"
+check "one that shows another record as already there fails" "1 0" "$(S10_ASSESS=another s10k_run)"
+check "one that shows nothing fails" "1 0" "$(S10_ASSESS=nothing s10k_run)"
+check "the metadata is put back whatever the assessment showed" "$s10k_steps" "$(S10_ASSESS=own s10k_run >/dev/null; s10k_did)"
+check "that check names the log, the record it has to show and what it must not show" \
+	"$s10k/logs/restore.assess-marked.log has to show '$s10k_planted' in its replica_incomplete row as 'already on this replica' and must not show a record of the restore's own there." \
+	"$(S10_ASSESS=own s10k_run >/dev/null; s10k_why 1 | sed 's/\. A restore that writes its own record.*$/./')"
+check "and ends with the last line of that log" "the last line of $s10k/logs/restore.assess-marked.log" \
+	"$(S10_ASSESS=own s10k_run >/dev/null; s10k_why 1 | sed 's/^.*as what to put back\. //')"
+check "a record that stays after the metadata was put back fails the second check" "0 1" "$(S10_BACK=fails s10k_run)"
+check "which says the record that is left, and how to take it off" \
+	"replica_incomplete is '$s10k_planted' after the fixture was put back and every promotion of this replica is refused while it stands. Take it off by hand: virsh metadata $TARGET_DOMAIN --uri $VMSYNC_METADATA_URI --config --edit" \
+	"$(S10_BACK=fails s10k_run >/dev/null; s10k_why 2)"
+check "a replica whose metadata cannot be edited: no assessment is asked, nothing is put back, no check is recorded, and the function ends in order" \
+	"|plant replica_incomplete=$s10k_planted on $TARGET_DOMAIN by $TARGET_URI" "$(echo "$(S10_PLANT=refused s10k_run)|$(s10k_did)")"
+check "it is recorded as not run, and said" \
+	"restore restore_keeps_a_record: SKIP the record could not be planted|SKIP: could not give $TARGET_DOMAIN a replica_incomplete record to assess a restore over, so nothing here says that a restore keeps one" \
+	"$(S10_PLANT=refused s10k_run >/dev/null; echo "$(cat "$s10k/not-run")|$(cat "$s10k/warned")")"
+
+unset -f $s10k_names restore_assessment_keeps_record s10k_at s10k_run s10k_why s10k_did
+eval "$s10k_saved"
+unset TARGET_URI TARGET_DOMAIN VMSYNC_METADATA_URI s10k s10k_stage s10k_names s10k_saved s10k_f s10k_planted s10k_was s10k_kept s10k_own s10k_steps
 
 
 echo
@@ -5869,10 +6383,10 @@ s33_stage() {
 			read -r rc sent how <<<"${S33_MARKED:-1 1 aside}"
 			stamp=1766900300
 			said "WARNING reinit requested: discarding checkpoint chain and existing target state domain=s33"
-			# A rebuild keeps a record that is there and names a stamp, and says
-			# so in place of the line that it wrote one.
-			if grep -q 'aside=' "$incf"; then
-				said "WARNING this replica already carries an interrupted-copy record naming the disks a previous rebuild set aside; keeping that record rather than replacing it vm=s33-tgt"
+			# A rebuild keeps a record that is there, and says so in place of
+			# the line that it wrote one.
+			if [ -s "$incf" ]; then
+				said "WARNING this replica already carries an interrupted-copy record; keeping it rather than replacing it. It is the record of the first copy that did not end, and what this run sets aside or removes is whatever that copy left under the disks' names vm=s33-tgt"
 			else
 				said "INFO recorded on the target that a full copy is starting, so an interrupted one cannot be promoted as a healthy replica vm=s33-tgt replica_incomplete=verb=reinit,at=$stamp,action=a2,host=s33,aside=$stamp"
 				case "$how" in

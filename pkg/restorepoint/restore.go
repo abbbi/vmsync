@@ -235,6 +235,10 @@ type Provenance struct {
 	// this plan wants and what the restore's own second write does once the
 	// swap and the ownership pass have both succeeded.
 	//
+	// It is this restore's own record, or the record the replica already
+	// carried: a record that is there is kept (restoreIncompleteRecord in
+	// cmd/vmsync), and writing it again changes nothing.
+	//
 	// Passed in already formatted rather than built here, because the value's
 	// grammar belongs to libvirtsync.ReplicaIncompleteValue and this package
 	// must not import libvirtsync: that would drag in cgo libvirt and make

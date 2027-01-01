@@ -606,11 +606,12 @@ func TestParseReplicaIncomplete(t *testing.T) {
 	}
 }
 
-// The keep-the-aside rule, enumerated. Every shape the engine can be holding
-// when it is about to arm, because the one that goes wrong costs the operator
-// the location of the last complete copy of a production machine -- and it
-// goes wrong silently, since the promotion stays refused on either record and
-// nothing else would ever say the stamp had been dropped.
+// The keep rule, enumerated: a record that is there is never replaced. Every
+// shape the field can hold when a full copy is about to write its own,
+// because the one that goes wrong costs the operator the location of the last
+// complete copy of a production machine -- and it goes wrong silently, since
+// the promotion stays refused on either record and nothing else would ever
+// say the first one had been dropped.
 func TestKeepExistingReplicaIncomplete(t *testing.T) {
 	const asideStamp = "1758441600"
 	for _, tc := range []struct {
@@ -620,60 +621,64 @@ func TestKeepExistingReplicaIncomplete(t *testing.T) {
 		why      string
 	}{
 		{
-			// THE case this exists for, and it does not depend on what runs
-			// next: a full sync that renames nothing, or another rebuild that
-			// sets the half-written disks aside under a stamp of its own.
-			// Neither may take the pointer off the last complete copy.
-			name:     "existing names files aside",
+			// A rebuild that sets aside did not end. Whatever runs next sets
+			// aside, or removes, what that rebuild left under the disks'
+			// names; it may not take the pointer off what the first one found.
+			name:     "a rebuild's record that names files aside",
 			existing: "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=" + asideStamp,
 			want:     true,
-			why:      "the stamp is the only pointer to the .vmsync-replaced files that hold the last complete copy",
+			why:      "the stamp is the only pointer to the .vmsync-replaced files that first copy set aside",
 		},
 		{
-			// An interrupted full sync, then another. Neither record points
-			// anywhere, so the fresher one is strictly better: same refusal,
-			// but the action id and host of the run that is actually running.
-			name:     "existing names nothing aside",
+			// A rebuild that was told to delete what it replaces did not end.
+			// The next rebuild sets ITS half-written disks aside under a stamp
+			// of its own: a record naming that stamp would send an operator to
+			// put half-written disks back.
+			name:     "a rebuild's record that names nothing aside",
+			existing: "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a",
+			want:     true,
+			why:      "it says that the first copy kept nothing, which a later record naming a suffix would contradict",
+		},
+		{
+			name:     "a full sync's record, which never names anything aside",
 			existing: "verb=full-sync,at=1758441600,action=abc123,host=hv-a",
-			want:     false,
-			why:      "there is no stamp to protect, so the newer record wins on freshness",
+			want:     true,
+			why:      "it is the record of the first copy that did not end, and it says there was no replica before it",
 		},
 		{
 			name:     "no existing record at all",
 			existing: "",
 			want:     false,
-			why:      "an unarmed replica has nothing to keep",
+			why:      "a replica that carries no record has nothing to keep",
 		},
 		{
-			// DECIDED DELIBERATELY: keep. The value is unreadable as a whole
-			// -- no verb, no time, so ParseReplicaIncomplete leaves Parsed
-			// false -- yet the aside= field itself is intact. A stamp this
-			// build can still read is a stamp an operator can still use, and
-			// the rule is built on the stamp's presence rather than on the
-			// record parsing, exactly as the refusal is built on the field's
-			// presence rather than on its contents.
+			// Blanks are what a field looks like once its value has been
+			// emptied by hand. That is no record, and keeping it would leave
+			// the copy that is starting with no record of its own.
+			name:     "nothing but blanks",
+			existing: " \t\n",
+			want:     false,
+			why:      "blanks name no copy, so the copy that is starting must write its own record",
+		},
+		{
+			// Kept whether or not this build can read it, exactly as the
+			// refusals rest on the field's presence and not on its contents.
 			name:     "unparsable existing value that still carries an aside",
 			existing: "written by something newer,aside=" + asideStamp + ",,,",
 			want:     true,
-			why:      "the stamp is readable even though the record is not, and it is still the only pointer to the displaced disks",
+			why:      "it is still the record of the first copy that did not end, and its stamp is still readable",
 		},
 		{
-			// The other half of that: unreadable AND carrying nothing worth
-			// keeping. "aside" appears in the text but never as its own
-			// field, so there is no stamp here, only the word.
 			name:     "unparsable existing value with no aside field",
 			existing: "aside from that it is not the grammar at all",
-			want:     false,
-			why:      "nothing here is a usable stamp, so there is nothing to protect",
+			want:     true,
+			why:      "a record this build cannot read is still the record of the first copy that did not end",
 		},
 		{
-			// An empty stamp written out longhand by a newer engine is not a
-			// stamp. It names no files, so there is nothing to recover from
-			// and nothing to keep the record for.
 			name:     "existing carries an empty aside",
 			existing: "verb=reinit,at=1758441600,host=hv-a,aside=",
-			want:     false,
-			why:      "an empty stamp names no files",
+			want:     true,
+			why:      "an empty stamp is what a copy that set nothing aside looks like, and that copy was still the first",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -685,33 +690,43 @@ func TestKeepExistingReplicaIncomplete(t *testing.T) {
 	}
 }
 
-// The sequence the rule used to get wrong, pinned on its own because the table
-// above cannot show it: the inputs are identical and only the story differs.
+// The two sequences the rule exists for, pinned on their own because the table
+// above shows the values and not the story.
 //
-// A rebuild arming its own stamp used to win, on the reasoning that it "is
-// itself setting a complete copy aside". It is not. The first interrupted
-// rebuild moved the good disks to .vmsync-replaced-<s1> and left half-written
-// bases in their place; the second one sets THOSE aside, under <s2>. The files
-// <s1> names are untouched -- a different stamp, and `mv -n` -- so they are
-// still the only complete copy of the machine, and the single-valued field is
-// the only thing on the host that names them. Preferring <s2> aimed an
-// operator at a half-written machine and called it the recovery.
-func TestASecondInterruptedRebuildDoesNotRepointTheStamp(t *testing.T) {
-	const firstRebuild = "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600"
-	if !KeepExistingReplicaIncomplete(firstRebuild) {
+// Sets aside, then sets aside. The first rebuild moved the disks of the last
+// sync to .vmsync-replaced-<s1> and left half-written bases in their place;
+// the second one sets THOSE aside, under <s2>. The files <s1> names are
+// untouched -- a different stamp, and `mv -n` -- so they are still the only
+// complete copy of the machine, and the field is the only thing on the host
+// that names them.
+//
+// Deletes, then sets aside. The first rebuild removed the disks of the last
+// sync and left half-written bases; the second one sets those aside under
+// <s2>. There is no complete copy any more, and a record naming <s2> would
+// say that there is one and where.
+func TestALaterRebuildDoesNotReplaceTheFirstRecord(t *testing.T) {
+	const setsAside = "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600"
+	if !KeepExistingReplicaIncomplete(setsAside) {
 		t.Error("the record naming the first rebuild's aside set was replaced; the disks it names are the last complete copy, and nothing else on the host says where they went")
+	}
+	const deletes = "verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a"
+	if !KeepExistingReplicaIncomplete(deletes) {
+		t.Error("the record of a first rebuild that kept nothing was replaced; the record that takes its place names the suffix of the half-written disks the next rebuild set aside, and the promotion then calls those the copy to put back")
 	}
 }
 
-// The decision never depends on WHICH verb is already there, and that is
-// worth pinning separately: a future reader looking at the call site sees it
-// invoked on the full-sync path and could reasonably decide to narrow the
-// rule to "keep only a reinit record". That would drop a restore's stamp,
-// which names exactly the same kind of displaced-aside files.
+// The decision never depends on WHICH verb is already there, nor on whether
+// that record names a suffix, and that is worth pinning separately: a future
+// reader looking at one call site could reasonably decide to narrow the rule
+// to "keep only a reinit record", or to "keep only a record with a stamp".
+// Either drops the record of a first copy and lets a later one stand for it.
 func TestKeepExistingReplicaIncompleteIgnoresTheVerb(t *testing.T) {
-	for _, verb := range []string{"reinit", "force-clean", "restore", "rebase-from-cold"} {
-		if !KeepExistingReplicaIncomplete("verb=" + verb + ",at=1758441600,host=hv-a,aside=1758441600") {
-			t.Errorf("a record with verb=%q and an aside stamp was not kept; the stamp is what matters, whatever wrote it", verb)
+	for _, verb := range []string{"reinit", "force-clean", "full-sync", "restore", "rebase-from-cold"} {
+		for _, aside := range []string{",aside=1758441600", ""} {
+			existing := "verb=" + verb + ",at=1758441600,host=hv-a" + aside
+			if !KeepExistingReplicaIncomplete(existing) {
+				t.Errorf("the record %q was not kept; a record that is there is that of the first copy that did not end, whatever wrote it and whatever it set aside", existing)
+			}
 		}
 	}
 }
@@ -809,10 +824,129 @@ func TestAnInterruptedFullCopyRefusesPromotion(t *testing.T) {
 		if strings.Contains(p, ReplicaReplacedSuffix) {
 			t.Errorf("problem = %q, want it NOT to name aside files a full sync never creates", p)
 		}
-		if !strings.Contains(p, "re-run the sync") {
+		if !strings.Contains(p, "run the rebuild (-reinit)") {
 			t.Errorf("problem = %q, want it to name the recovery that does exist", p)
 		}
 	})
+}
+
+// What the refusal says of the files under the record's suffix, and of the
+// disks that have none.
+//
+// The record proves one thing about those files: the copy it names set them
+// aside, and being the first copy that did not end, it found the replica
+// complete. It does not prove that every disk has one. A rebuild that stopped
+// between two disks set aside the first only, and the copies that came after
+// it -- which the record does not hold -- then moved or removed the other. So
+// the sentence speaks of each file, sends to the journal for a disk that has
+// none, and never says that the complete replica is there.
+func TestTheRefusalSaysOfTheSuffixOnlyWhatTheRecordProves(t *testing.T) {
+	for _, raw := range []string{
+		"verb=reinit,at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a,aside=1758441600",
+		"verb=force-clean,at=1758441600,host=hv-a,aside=1758441600",
+		"verb=restore,at=1758441600,host=hv-b,aside=1758441600",
+		// Unreadable as a whole, its stamp intact: the same files, the same
+		// claim.
+		"written by something newer,aside=1758441600",
+	} {
+		p := replicaIncompleteProblem(raw)
+		for _, want := range []string{
+			"What that copy set aside is beside the disks, in the files named with the suffix " + ReplicaReplacedSuffix + "1758441600",
+			"each of them is a disk of the replica as that copy found it",
+			"putting it back under the disk's own name is the recovery for that disk",
+			"A disk with no such file was not set aside by that copy",
+			"unless a copy that came after has moved or removed it",
+			"-explain-domain lists those copies",
+			"docs/RUNBOOK.md",
+		} {
+			if !strings.Contains(p, want) {
+				t.Errorf("replicaIncompleteProblem(%q) =\n%s\nwant it to contain %q", raw, p, want)
+			}
+		}
+		for _, claim := range []string{
+			"complete replica was not destroyed",
+			"beside each disk",
+			"putting them back over the disks is the recovery",
+		} {
+			if strings.Contains(p, claim) {
+				t.Errorf("replicaIncompleteProblem(%q) =\n%s\nit says %q, which the record does not prove: a disk the first copy never reached has no file under its suffix, and a later copy may have removed it", raw, p, claim)
+			}
+		}
+	}
+}
+
+// A rebuild told to delete what it replaces writes a record with no suffix.
+// The refusal has to say so in as many words, because files with a
+// .vmsync-replaced-<unix> suffix can lie beside such a replica all the same:
+// the rebuild that came next set aside what this one had written. Said as "if
+// that copy renamed the previous contents aside, they are in the files
+// carrying a suffix", it would send an operator to put half-written disks back.
+func TestARebuildThatDeletesIsSaidToHaveSetNothingAside(t *testing.T) {
+	for _, verb := range []string{"reinit", "force-clean"} {
+		raw := "verb=" + verb + ",at=1758441600,action=9f3c1a2b4d5e6f70,host=hv-a"
+		p := replicaIncompleteProblem(raw)
+		for _, want := range []string{
+			"That rebuild was told to delete the disks it replaced (-replaced-disk-action=delete)",
+			"it set nothing aside and there is nothing of its own to put back",
+			"A file beside a disk with a " + ReplicaReplacedSuffix + "<unix> suffix later than that rebuild was set aside by a rebuild that came after it",
+			"a half-written disk, unless that first rebuild ended before it had removed that disk",
+			"Run the rebuild again (-reinit)",
+		} {
+			if !strings.Contains(p, want) {
+				t.Errorf("replicaIncompleteProblem(%q) =\n%s\nwant it to contain %q", raw, p, want)
+			}
+		}
+		for _, claim := range []string{
+			"If that copy renamed the previous contents aside",
+			"putting them back over the disks is the recovery",
+		} {
+			if strings.Contains(p, claim) {
+				t.Errorf("replicaIncompleteProblem(%q) =\n%s\nit says %q of a rebuild whose record shows that it kept nothing", raw, p, claim)
+			}
+		}
+	}
+}
+
+// Where the refusal names what repairs the replica, that is the rebuild. An
+// ordinary sync is refused while the record stands, so "re-run the sync" names
+// a command that does nothing but print the same refusal.
+func TestTheRefusalNamesTheRebuildAsTheRepair(t *testing.T) {
+	for name, raw := range map[string]string{
+		"a full sync":                 "verb=full-sync,at=1758441600,host=hv-a",
+		"a rebuild that kept nothing": "verb=reinit,at=1758441600,host=hv-a",
+		"an unreadable record":        "who wrote this",
+	} {
+		p := replicaIncompleteProblem(raw)
+		if !strings.Contains(p, "(-reinit)") {
+			t.Errorf("%s: replicaIncompleteProblem(%q) =\n%s\nwant it to name the rebuild (-reinit) as what repairs the replica", name, raw, p)
+		}
+		for _, stale := range []string{"re-run the sync", "re-running the sync"} {
+			if strings.Contains(p, stale) {
+				t.Errorf("%s: replicaIncompleteProblem(%q) =\n%s\nit says %q, and a sync that is not a rebuild is refused on this record", name, raw, p, stale)
+			}
+		}
+	}
+}
+
+// The record says a full copy STARTED. It does not say how far that copy got:
+// one that stopped before it had moved a disk leaves every disk whole under its
+// own name, and one that stopped between two disks leaves the second so. The
+// refusal therefore says the disk files MAY be a half-written image.
+func TestTheRefusalDoesNotCallEveryDiskHalfWritten(t *testing.T) {
+	for _, raw := range []string{
+		"verb=reinit,at=1758441600,host=hv-a,aside=1758441600",
+		"verb=reinit,at=1758441600,host=hv-a",
+		"verb=full-sync,at=1758441600,host=hv-a",
+		"who wrote this",
+	} {
+		p := replicaIncompleteProblem(raw)
+		if !strings.Contains(p, "these disk files may be a HALF-WRITTEN image") {
+			t.Errorf("replicaIncompleteProblem(%q) =\n%s\nwant it to say the disk files MAY be a half-written image", raw, p)
+		}
+		if strings.Contains(p, "these disk files are a HALF-WRITTEN image") {
+			t.Errorf("replicaIncompleteProblem(%q) =\n%s\nit says every disk file IS half-written, which a copy that stopped before it reached a disk makes false for that disk", raw, p)
+		}
+	}
 }
 
 // It is an EVIDENCE problem, not a role one, and the difference is the whole

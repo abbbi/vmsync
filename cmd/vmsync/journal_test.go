@@ -612,6 +612,26 @@ func TestExplainReplicaIncompleteSaysWhatItMeans(t *testing.T) {
 	}
 }
 
+// What the note says of the files under the record's suffix is what the
+// record proves: that copy set them aside. It does not call them the complete
+// replica, because the record cannot say that the copy reached every disk, nor
+// what the runs listed under the note did to the others.
+func TestExplainReplicaIncompleteSaysOfTheSuffixOnlyWhatTheRecordProves(t *testing.T) {
+	raw, err := libvirtsync.ReplicaIncompleteValue(libvirtsync.ReplicaIncompleteVerbReinit,
+		1758441600, "9f3c1a2b4d5e6f70", "hv-a", "1758441600")
+	if err != nil {
+		t.Fatalf("ReplicaIncompleteValue: %v", err)
+	}
+	note := explainReplicaIncomplete(raw)
+	want := "What that copy set aside is in the sibling files carrying the suffix " + failover.ReplicaReplacedSuffix + "1758441600."
+	if !strings.Contains(note, want) {
+		t.Errorf("the note does not say %q:\n%s", want, note)
+	}
+	if strings.Contains(note, "The complete replica is in") {
+		t.Errorf("the note calls the files under the record's suffix the complete replica, which the record does not prove:\n%s", note)
+	}
+}
+
 // Fail closed, exactly as the refusal does: the field's PRESENCE is the
 // finding, so a value this build cannot read still means a copy was started
 // here and never finished.

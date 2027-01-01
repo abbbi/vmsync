@@ -105,24 +105,32 @@ func TestTheSweepDecidesOnTheMarkerReadBeforeThisRunArmedIt(t *testing.T) {
 	}
 }
 
-// The other half: the rule that decides whether an interrupted rebuild's
-// pointer to the last complete copy survives.
+// The other half: the rule that decides whether the record of the first copy
+// that did not end survives the copies that come after it.
 //
-// KeepExistingReplicaIncomplete used to take the stamp this run was about to
-// arm and prefer the incoming record whenever it had one. That was wrong in
-// the sequence that matters -- a rebuild following an interrupted one sets the
-// HALF-WRITTEN disks aside, so its stamp names garbage -- and the pure test
-// for it in pkg/failover now pins the corrected rule. Conjoining the old
-// condition back on at the call site reinstates the defect exactly, compiles,
-// and leaves that pure test green, because the function still answers
-// correctly and the caller ignores half of the answer.
-func TestTheArmKeepsAnExistingStampWithoutConsultingItsOwn(t *testing.T) {
-	body := funcBodyNamed(reclaimWiringFile(t, runSourceFile), "armReplicaIncomplete")
-	if body == nil {
-		t.Fatalf("no func armReplicaIncomplete() with a body in %s", runSourceFile)
-	}
+// The rule is pure and pinned in pkg/failover: a record that is there is never
+// replaced. Its two callers are what no test there can reach -- a full copy
+// (armReplicaIncomplete) and a restore (restoreIncompleteRecord). Each has to
+// ask with the record it found and nothing else, and has to do what the answer
+// says. A condition joined on at either call site (`&& asideStamp == ""`,
+// `&& verb != ...`) compiles, leaves the pure tests green, and lets a later
+// copy's record stand for the first: the promotion then names the suffix of
+// half-written disks as what to put back.
 
-	found := 0
+// restoreSourceFile holds the restore's side of that rule.
+const restoreSourceFile = "restore.go"
+
+// keepRuleCallsIn counts the `if` statements of funcName whose whole condition
+// is a call to the rule. For each it fails the test unless the rule is asked
+// about asked -- the record that was found, and nothing else -- and unless the
+// branch taken on a yes ends by returning returned, which is how the caller
+// leaves the record where it is.
+func keepRuleCallsIn(t *testing.T, file, funcName, asked, returned string) (conditions int) {
+	t.Helper()
+	body := funcBodyNamed(reclaimWiringFile(t, file), funcName)
+	if body == nil {
+		t.Fatalf("no func %s() with a body in %s", funcName, file)
+	}
 	ast.Inspect(body, func(n ast.Node) bool {
 		stmt, ok := n.(*ast.IfStmt)
 		if !ok {
@@ -131,16 +139,107 @@ func TestTheArmKeepsAnExistingStampWithoutConsultingItsOwn(t *testing.T) {
 		call, ok := stmt.Cond.(*ast.CallExpr)
 		if !ok || !isMethodCallNamed(call, "KeepExistingReplicaIncomplete") {
 			// Not this if, or the call is buried in a larger condition --
-			// which is the mutation. Checked below by the count.
+			// which is the mutation. Checked by the caller's count.
 			return true
 		}
-		found++
+		conditions++
 		if len(call.Args) != 1 {
-			t.Errorf("KeepExistingReplicaIncomplete is called with %d arguments, want 1. The rule rests on the record already on the target and nothing else; a second argument is how the aside stamp this run is about to write got back into a decision it must not influence", len(call.Args))
+			t.Errorf("%s calls KeepExistingReplicaIncomplete with %d arguments, want 1. The rule rests on the record already on the target and nothing else; a second argument is how the record this run is about to write gets into a decision it must not influence", funcName, len(call.Args))
+			return true
+		}
+		if got := exprText(call.Args[0]); got != asked {
+			t.Errorf("%s asks KeepExistingReplicaIncomplete about %s, want %s: asked about anything but the record that was found on the replica, the rule answers for a record that is not there", funcName, got, asked)
+		}
+		// What a yes leads to. A branch that logs and goes on writes the
+		// caller's own record over the one it has just said it keeps.
+		var last ast.Stmt
+		if n := len(stmt.Body.List); n > 0 {
+			last = stmt.Body.List[n-1]
+		}
+		ret, ok := last.(*ast.ReturnStmt)
+		if !ok || len(ret.Results) != 1 || exprText(ret.Results[0]) != returned {
+			t.Errorf("in %s, the branch taken when the rule says to keep the record does not end with `return %s`: the statements after it write this caller's own record in its place", funcName, returned)
 		}
 		return true
 	})
-	if found != 1 {
-		t.Errorf("armReplicaIncomplete has %d `if` statements whose whole condition is a call to KeepExistingReplicaIncomplete, want exactly 1.\n\nEither the call is gone -- in which case an interrupted rebuild's record is overwritten by the next one and the only thing on the host naming the last complete copy is lost -- or the call is now one term of a larger condition. `&& asideStamp == \"\"` is the specific edit this guards: it restores the rule this tree had, where a second interrupted rebuild aimed the pointer at the half-written disks it had just set aside.", found)
+	return conditions
+}
+
+func TestTheArmKeepsARecordThatIsThereWithoutConsultingItsOwn(t *testing.T) {
+	if found := keepRuleCallsIn(t, runSourceFile, "armReplicaIncomplete", "existing", "nil"); found != 1 {
+		t.Errorf("armReplicaIncomplete has %d `if` statements whose whole condition is a call to KeepExistingReplicaIncomplete, want exactly 1.\n\nEither the call is gone -- in which case the record of the first copy that did not end is overwritten by the next one, and the only thing on the host that says where the complete replica went is lost -- or the call is now one term of a larger condition, which lets some later copy's record replace it.", found)
+	}
+
+	// `existing` has to be the record read off the target domain.
+	body := funcBodyNamed(reclaimWiringFile(t, runSourceFile), "armReplicaIncomplete")
+	read := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) == 0 || exprText(assign.Lhs[0]) != "existing" || len(assign.Rhs) != 1 {
+			return true
+		}
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if ok && isMethodCallNamed(call, "ReadDomainMetadataField") && hasSelectorArgNamed(call, "MetadataFieldReplicaIncomplete") {
+			read++
+		}
+		return true
+	})
+	if read != 1 {
+		t.Errorf("armReplicaIncomplete assigns `existing` from ReadDomainMetadataField(..., MetadataFieldReplicaIncomplete) %d times, want exactly 1: the rule must be asked about the record that is on the target when this copy starts", read)
+	}
+}
+
+// The restore's side of the same rule. restoreIncompleteRecord must ask it of
+// the record it is given, and loadRestorePlan must give it the record that
+// checkRestoreTargetState read from the domain -- not an empty string, and not
+// the value this restore built for itself.
+func TestTheRestoreKeepsARecordThatIsThere(t *testing.T) {
+	if found := keepRuleCallsIn(t, restoreSourceFile, "restoreIncompleteRecord", "existing", "existing"); found != 1 {
+		t.Errorf("restoreIncompleteRecord has %d `if` statements whose whole condition is a call to KeepExistingReplicaIncomplete, want exactly 1: a restore started over a replica whose copy did not end would write its own record in place of that copy's, and its stamp names copies of half-written disks", found)
+	}
+
+	plan := funcBodyNamed(reclaimWiringFile(t, restoreSourceFile), "loadRestorePlan")
+	if plan == nil {
+		t.Fatalf("no func loadRestorePlan() with a body in %s", restoreSourceFile)
+	}
+	assigned := 0
+	ast.Inspect(plan, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 || exprText(assign.Lhs[0]) != "plan.provenance.ReplicaIncomplete" {
+			return true
+		}
+		assigned++
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if !ok || !isFuncCallNamed(call, "restoreIncompleteRecord") {
+			t.Errorf("loadRestorePlan sets plan.provenance.ReplicaIncomplete to %s, not to what restoreIncompleteRecord answers: the restore would write a record without asking whether the replica already carries one", exprText(assign.Rhs[0]))
+			return true
+		}
+		if len(call.Args) != 2 || exprText(call.Args[0]) != "plan.replicaIncomplete" {
+			t.Errorf("loadRestorePlan calls %s; its first argument must be plan.replicaIncomplete, the record read from the domain under the run lock. Anything else and the rule is asked about a record that is not the one on the replica", exprText(call))
+		}
+		return true
+	})
+	if assigned != 1 {
+		t.Errorf("loadRestorePlan assigns plan.provenance.ReplicaIncomplete %d times, want exactly 1: this test can only vouch for the one it checked", assigned)
+	}
+
+	state := funcBodyNamed(reclaimWiringFile(t, restoreSourceFile), "checkRestoreTargetState")
+	if state == nil {
+		t.Fatalf("no func checkRestoreTargetState() with a body in %s", restoreSourceFile)
+	}
+	read := 0
+	ast.Inspect(state, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) == 0 || exprText(assign.Lhs[0]) != "plan.replicaIncomplete" || len(assign.Rhs) != 1 {
+			return true
+		}
+		call, ok := assign.Rhs[0].(*ast.CallExpr)
+		if ok && isMethodCallNamed(call, "ParseMetadataField") && hasSelectorArgNamed(call, "MetadataFieldReplicaIncomplete") {
+			read++
+		}
+		return true
+	})
+	if read != 1 {
+		t.Errorf("checkRestoreTargetState reads replica_incomplete into plan.replicaIncomplete %d times, want exactly 1: without that read the restore always finds no record and writes its own over the one that is there", read)
 	}
 }
